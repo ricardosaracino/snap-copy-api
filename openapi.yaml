@@ -1,0 +1,377 @@
+openapi: 3.0.3
+info:
+  title: Snap Copy File API
+  version: 0.0.1
+  description: |
+    Upload, list, preview, download, and delete files grouped by an arbitrary identifier.
+    Use this contract to generate a UI API client with uploadFile, listFiles,
+    downloadFile, getThumbnail, and deleteFile operations.
+
+    Pass the original UUID value to the client and URL-encode it as one path
+    segment. UUIDs are arbitrary nonempty strings; they are not restricted to
+    the UUID format. The server handles Base64URL encoding of directory names.
+    filename is the original display name. Reuse encFilename tokens returned
+    by uploadFile or listFiles when downloading, previewing, or deleting a file,
+    without decoding or Base64URL-encoding them again. Resolve thumbnailUrl
+    against the API origin; it is a relative URL for an image response.
+
+    The API requires no authentication. Configure the generated client's base
+    URL for the deployment. Browser clients need a same-origin deployment or
+    a development/reverse proxy because the server does not enable CORS.
+servers:
+  - url: http://localhost:3000
+    description: Local development; override the client base URL for other deployments.
+security: [ ]
+tags:
+  - name: Files
+    description: Upload, list, preview, download, and delete files for a grouping identifier.
+paths:
+  /upload/{uuid}:
+    post:
+      tags:
+        - Files
+      operationId: uploadFile
+      summary: Upload or replace one file
+      description: |
+        Send one file in the multipart field named file, with its original
+        filename. File contents are sent as binary data, including zero-byte
+        files. Let the HTTP client set the multipart boundary.
+
+        Uploading the same original filename under the same UUID overwrites
+        the existing file. filename is the original UTF-8 name, including its
+        extension, and encFilename is its unpadded Base64URL encoding.
+        Supported image previews are generated before success is returned.
+        Unsupported or corrupt images still upload successfully without a preview.
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UploadFileRequest'
+      responses:
+        '200':
+          description: File saved successfully, including when replacing an existing file.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadFileResponse'
+              example:
+                encFilename: cmVwb3J0LnBkZg
+                filename: report.pdf
+        '400':
+          $ref: '#/components/responses/UploadBadRequest'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /upload/{uuid}/{encFilename}:
+    delete:
+      tags:
+        - Files
+      operationId: deleteFile
+      summary: Delete one uploaded file
+      description: |
+        Use the original UUID and an encFilename token returned by uploadFile
+        or listFiles. Removes the selected original and thumbnail, retaining
+        the UUID directory and all other files. No request body is required.
+
+        Returns 204 with no response body only after the file is removed.
+        A missing file, including a repeated deletion, returns 404. An encFilename
+        identifying a directory also returns 404; directories are not deleted.
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+        - $ref: '#/components/parameters/EncFilename'
+      responses:
+        '204':
+          description: File deleted successfully; no response body.
+        '400':
+          $ref: '#/components/responses/InvalidEncFilename'
+        '404':
+          $ref: '#/components/responses/FileNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /download/{uuid}:
+    get:
+      tags:
+        - Files
+      operationId: listFiles
+      summary: List files, sizes, and thumbnail URLs for an identifier
+      description: |
+        Returns objects with encFilename, original filename, size in bytes,
+        and thumbnailUrl, sorted by filesystem creation time, oldest first.
+        Equal creation times are ordered by encFilename. Reuploading a file
+        uses the replacement file's creation time and may change its position.
+        Only regular files with canonical
+        UTF-8 Base64URL storage names are included. A missing storage directory, missing
+        UUID directory, or empty directory returns an empty files array with
+        status 200. Listing does not create directories or render images.
+        size is the current original file size, including zero for empty files.
+        Files removed before their metadata is read are omitted from the list.
+        thumbnailUrl is null when no preview exists. Preview URLs remain the
+        same when a file is overwritten and always serve the current preview.
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      responses:
+        '200':
+          description: Sorted file entries, or an empty array when no files are available.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListFilesResponse'
+              examples:
+                filesAvailable:
+                  summary: A stored report.pdf file
+                  value:
+                    files:
+                      - encFilename: cmVwb3J0LnBkZg
+                        filename: report.pdf
+                        size: 16384
+                        thumbnailUrl: null
+                noFiles:
+                  summary: Missing or empty directory
+                  value:
+                    files: [ ]
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /download/{uuid}/{encFilename}:
+    get:
+      tags:
+        - Files
+      operationId: downloadFile
+      summary: Download one file as binary data
+      description: |
+        Use an encFilename token returned by uploadFile or listFiles. The response
+        streams the original bytes as application/octet-stream, including
+        zero-byte files. Configure the UI client to consume a binary response
+        such as a Blob and retain response headers when the attachment name
+        is needed. Separate files can be downloaded with independent requests.
+
+        The Content-Disposition header supplies the attachment name and
+        supports Unicode names through filename*. Error responses use
+        application/json rather than the successful response's binary format.
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+        - $ref: '#/components/parameters/EncFilename'
+      responses:
+        '200':
+          description: The original file bytes.
+          headers:
+            Content-Disposition:
+              description: Attachment filename formatted by Express; Unicode names may include filename*.
+              schema:
+                type: string
+              example: attachment; filename=report.pdf
+            Content-Length:
+              description: File size in bytes, including zero for an empty file.
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              example: 1024
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/InvalidEncFilename'
+        '404':
+          $ref: '#/components/responses/FileNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /thumbnail/{uuid}/{encFilename}:
+    get:
+      tags:
+        - Files
+      operationId: getThumbnail
+      summary: Fetch a generated image thumbnail
+      description: |
+        Returns a WebP preview generated during upload from JPEG, PNG, WebP,
+        or GIF content. Previews fit within 256 by 256 pixels without enlargement,
+        preserve aspect ratio, correct orientation, and use the first animation
+        frame. Other file types and undecodable images have no thumbnail.
+
+        A missing original or preview returns 404. This endpoint never renders
+        images on demand. Responses use Cache-Control: no-store because files
+        are short lived. Each successful request returns the current preview.
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+        - $ref: '#/components/parameters/EncFilename'
+      responses:
+        '200':
+          description: The thumbnail bytes.
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              example: inline
+            Cache-Control:
+              schema:
+                type: string
+              example: no-store
+          content:
+            image/webp:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/InvalidEncFilename'
+        '404':
+          description: The original or preview is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                statusCode: 404
+                message: Thumbnail not found
+                error: Not Found
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+components:
+  parameters:
+    Uuid:
+      name: uuid
+      in: path
+      required: true
+      description: |
+        Original grouping identifier, URL-encoded as a path segment.
+        Supply the same value for upload, listing, download, preview, and deletion. Do not
+        Base64URL-encode this parameter; the server encodes it internally.
+      schema:
+        type: string
+        minLength: 1
+      example: your-uuid
+    EncFilename:
+      name: encFilename
+      in: path
+      required: true
+      description: encFilename token returned by uploadFile or listFiles, used without further Base64URL encoding.
+      schema:
+        $ref: '#/components/schemas/EncFilename'
+  schemas:
+    EncFilename:
+      type: string
+      minLength: 1
+      pattern: '^[A-Za-z0-9_-]+$'
+      description: |
+        Canonical unpadded Base64URL encoding of a complete UTF-8 filename,
+        including its extension. Validity requires a UTF-8 decode/re-encode
+        round trip, not just matching the alphabet. Treat this value as an
+        opaque token when calling the API.
+      example: cmVwb3J0LnBkZg
+    UploadFileRequest:
+      type: object
+      required:
+        - file
+      properties:
+        file:
+          type: string
+          format: binary
+          description: One file's raw bytes, with its original filename in the multipart part.
+    UploadFileResponse:
+      type: object
+      required:
+        - encFilename
+        - filename
+      properties:
+        encFilename:
+          $ref: '#/components/schemas/EncFilename'
+        filename:
+          type: string
+          description: Original UTF-8 filename, including its extension.
+          example: photo.png
+    FileListItem:
+      type: object
+      required:
+        - encFilename
+        - filename
+        - size
+        - thumbnailUrl
+      properties:
+        encFilename:
+          $ref: '#/components/schemas/EncFilename'
+        filename:
+          type: string
+          description: Original UTF-8 filename, including its extension.
+          example: photo.png
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Current original file size in bytes; zero for an empty file.
+          example: 16384
+        thumbnailUrl:
+          type: string
+          nullable: true
+          description: Stable API-origin-relative URL for the current preview; null when no preview is available.
+          example: /thumbnail/your-uuid/cGhvdG8ucG5n
+    ListFilesResponse:
+      type: object
+      required:
+        - files
+      properties:
+        files:
+          type: array
+          description: File entries sorted by filesystem creation time, oldest first, with encFilename breaking ties; empty if the directory is missing or empty.
+          items:
+            $ref: '#/components/schemas/FileListItem'
+    ApiError:
+      type: object
+      required:
+        - statusCode
+        - message
+      properties:
+        statusCode:
+          type: integer
+          format: int32
+          description: HTTP error status code.
+        message:
+          type: string
+          description: Error message returned by the server.
+        error:
+          type: string
+          description: HTTP error label when provided; unexpected server errors may omit it.
+  responses:
+    UploadBadRequest:
+      description: The required file was omitted or the multipart upload was rejected.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          examples:
+            missingFile:
+              summary: No file supplied in the file field
+              value:
+                statusCode: 400
+                message: File is required
+                error: Bad Request
+    InvalidEncFilename:
+      description: The encFilename token is not canonical UTF-8 Base64URL.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example:
+            statusCode: 400
+            message: Invalid Base64URL encFilename
+            error: Bad Request
+    FileNotFound:
+      description: The UUID directory or file is missing, or the token does not identify a regular file.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example:
+            statusCode: 404
+            message: File not found
+            error: Not Found
+    InternalServerError:
+      description: An unexpected server error occurred before the response was sent.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example:
+            statusCode: 500
+            message: Internal server error
