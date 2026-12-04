@@ -1,54 +1,64 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# Snap Copy API
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
-
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
-
-## Description
-
-Snap Copy API is a [Nest](https://github.com/nestjs/nest) application that uploads files directly to local disk using Multer.
+Snap Copy API is a [Nest](https://github.com/nestjs/nest) application that uploads files directly to local disk using Multer and sends support requests by email.
 
 ## Deployment
 
-From your backend project directory:
+For your existing Droplet at `snapcopy.duckdns.org`:
 
-```bash
-npm ci
-npm run build
+The Mailtrap SDK requires Node.js 22 or newer on the server.
 
+**Build and upload from your local PowerShell terminal:**
+
+```powershell
+cd C:\Users\Ric\Projects\snap-copy-api
+npm.cmd ci
+npm.cmd run build
 scp -r dist package.json package-lock.json root@snapcopy.duckdns.org:/opt/snapcopy/api/
 ```
-On your Droplet:
 
-```bash
-cd /opt/snapcopy/api
-npm ci --omit=dev
+Only upload after the build succeeds.
 
+**Connect to the Droplet:**
 
-sudo systemctl daemon-reload
-sudo systemctl enable --now snapcopy-api
-sudo systemctl status snapcopy-api
-
-sudo journalctl -u snapcopy-api -f
+```powershell
+ssh root@snapcopy.duckdns.org
 ```
 
+Ensure `/opt/snapcopy/api/.env` contains your real values for these required settings:
+
+```dotenv
+MAILTRAP_API_TOKEN=your-mailtrap-api-token
+MAIL_FROM=support@snapcopy.cc
+MAIL_TO=support@snapcopy.cc
+```
+
+When migrating from Mailtrap SMTP, use the password from the old `SMTP_URL` as `MAILTRAP_API_TOKEN` (URL-decode it if it was percent-encoded), then remove `SMTP_URL`. Update the Droplet's environment before restarting; the upload command does not copy your local `.env`.
+
+Edit it if needed:
+
+```bash
+nano /opt/snapcopy/api/.env
+```
+
+**Install production dependencies on the Droplet, then restart:**
+
+```bash
+cd /opt/snapcopy/api &&
+npm ci --omit=dev &&
+systemctl restart snapcopy-api
+```
+
+The server-side install includes `mailtrap`. `MailService` renders support emails and sends them directly through `MailtrapClient`.
+
+**Verify startup and watch logs:**
+
+```bash
+systemctl status snapcopy-api --no-pager
+journalctl -u snapcopy-api -n 50 -f
+```
+
+Press `Ctrl+C` to stop watching logs; the API keeps running.
 
 ## Project setup
 
@@ -58,13 +68,58 @@ $ npm install
 
 Copy `.env.example` to `.env` if a local `.env` does not already exist. Settings are loaded through `@nestjs/config`; restart the server after changing them. Environment variables supplied by the process take precedence over `.env`.
 
+Configure the required `MAILTRAP_API_TOKEN`, `MAIL_FROM`, and `MAIL_TO` settings described under [Support email](#support-email) before starting the app, including before restarting an existing deployment. Missing or invalid mail configuration stops startup. Startup validates settings locally without contacting Mailtrap; token permissions are checked when sending.
+
 ## UI API client
 
-Use [openapi.yaml](./openapi.yaml) to generate the UI API service. The OpenAPI 3.0.3 contract defines `uploadFile`, `listFiles`, `downloadFile`, `getThumbnail`, and `deleteFile`, including multipart uploads, JSON responses and errors, binary downloads, image previews, and deletion.
+Use [openapi.yaml](./openapi.yaml) to generate the UI API service. The OpenAPI 3.0.3 contract defines `uploadFile`, `listFiles`, `downloadFile`, `getThumbnail`, `deleteFile`, and `sendSupportEmail`, including multipart uploads, JSON responses and errors, binary downloads, image previews, deletion, and support requests.
 
 Configure the generated client's base URL for the deployment (`http://localhost:3000` locally). `filename` is the original display name; `encFilename` is the encoded token to pass to download, thumbnail, and delete operations. Pass the original UUID and reuse `encFilename` without decoding or encoding it again. Browser clients need a same-origin deployment or a development/reverse proxy because the server does not enable CORS.
 
 The upload response now contains `{ encFilename, filename }`, and the list contains objects instead of strings. Regenerate the UI client and update consumers together with this API change.
+
+## Support email
+
+Send `POST /mail` with a JSON body containing `from`, `subject`, and `body`. All three are required strings. `from` must be a single email address; `subject` and `body` must contain non-whitespace text. Surrounding whitespace is trimmed from `from` and `subject`; the body is preserved. Additional properties are ignored.
+
+```bash
+curl "http://localhost:3000/mail" \
+  -H "Content-Type: application/json" \
+  --data '{"from":"user@example.com","subject":"Upload issue","body":"My upload failed.\nPlease help."}'
+```
+
+In PowerShell:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri 'http://localhost:3000/mail' -ContentType 'application/json' -Body (@{
+  from = 'user@example.com'
+  subject = 'Upload issue'
+  body = "My upload failed.`nPlease help."
+} | ConvertTo-Json)
+```
+
+The endpoint follows the API's existing unauthenticated access model. The email goes to the configured support address, from the configured sending address. The submitted `from` becomes `Reply-To`, so support can reply to the user. The email's subject is static; the submitted subject and address appear at the top of its body.
+
+Messages use a simple HTML layout with an Arial/Helvetica/sans-serif font and a plain-text alternative. Submitted text is HTML-escaped, and body whitespace and line breaks are preserved.
+
+| Setting              | Purpose                                                                                                                                |
+|----------------------|----------------------------------------------------------------------------------------------------------------------------------------|
+| `MAILTRAP_API_TOKEN` | Required nonblank Mailtrap Email Sending API token. Use the token directly, without URL encoding.                                      |
+| `MAIL_FROM`          | Required single sending email address on a verified Mailtrap sending domain, for example `support@snapcopy.cc`.                        |
+| `MAIL_TO`            | Required single support recipient, for example `support@snapcopy.cc`.                                                                  |
+| `MAIL_SUBJECT`       | Optional static email subject; defaults to `Snap Copy support request`. Must be nonblank and contain no line breaks or NUL characters. |
+
+The request makes one transactional send attempt through the [Mailtrap Node.js SDK](https://github.com/mailtrap/mailtrap-nodejs), with no retries, and waits for Mailtrap acceptance before returning HTTP `200`:
+
+```json
+{
+  "sent": true
+}
+```
+
+Success means Mailtrap accepted the email; inbox delivery happens afterward. Invalid input returns `400`. Provider rejections, network failures, timeouts, and responses that do not confirm acceptance return `502` with `Unable to send support email`, without exposing provider details. Errors use the existing `{ statusCode, message, error }` format with a string `message`. Each delivery failure produces one log containing only the HTTP status when available, without credentials or message content.
+
+Mail tests exercise `MailService` with a mocked Mailtrap SDK and inert configuration; they send no external email. The request and response schemas are unchanged by the delivery-provider migration.
 
 ## Upload
 
@@ -203,76 +258,10 @@ $ npm run test:e2e
 $ npm run test:cov
 ```
 
-## Deployment
+## Mau deployment
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+For deployments configured with Mau, use the installed tooling through the project script:
 
 ```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+npm run deploy
 ```
-
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
-
-## Observability
-
-In production applications, observability is essential for understanding how your system behaves, detecting issues early, and maintaining reliable performance.
-
-[NestJS Observe](https://observe.nestjs.com) automatically instruments your NestJS application, giving you deep visibility into your system with minimal setup:
-
-- **Distributed tracing:** Follow requests across services and understand how they flow through your system.
-- **Waterfall analysis:** Visualize request execution and identify slow operations, bottlenecks, and unexpected delays.
-- **Performance analysis:** Analyze application performance in real time and quickly pinpoint areas that need optimization.
-- **Metrics:** Track key application and infrastructure metrics to understand system health and performance trends.
-- **Logging:** Centralize and correlate logs with traces and other telemetry to make debugging easier.
-- **Error tracking:** Detect errors quickly and investigate their root causes with the surrounding context.
-- **SLA monitoring:** Track service-level objectives and identify when your application is approaching or exceeding defined thresholds.
-- **Alarms and alerts:** Set up alerts for critical errors, performance degradation, SLA violations, and other anomalies so your team can react quickly.
-
-To add it to this project, run this and approve the code it prints at [observe.nestjs.com/link](https://observe.nestjs.com/link) - signing up for free if you have no account:
-
-```bash
-$ npx @nestjs/observe link
-```
-
-It installs `@nestjs/observe`, wires it into `AppModule` and `main.ts`, and writes the app key and secret into `.env`, which every `nest start` script (`start`, `start:dev`, `start:debug`) then loads. In production, set `OBSERVE_APP_KEY` and `OBSERVE_APP_SECRET` in the environment instead.
-
-Or do it by hand:
-
-```bash
-$ npm install @nestjs/observe
-```
-
-Then follow the [setup guide](https://docs.nestjs.com/observability/sdk) - it takes a single import and an app key.
-
-The free plan needs no payment details and covers 300,000 events a month. You can also browse the [live demo](https://www.observe-demo.nestjs.com/dashboard) first - the whole dashboard over a busy service's data, with nothing to install.
-
-## Resources
-
-Check out a few resources that may come in handy when working with NestJS:
-
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Auto-instrument your application with [NestJS Observe](https://observe.nestjs.com). Distributed tracing, metrics, and logging made easy. Error tracking and performance monitoring for your NestJS applications.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
-
-## Support
-
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
-
-## Stay in touch
-
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).

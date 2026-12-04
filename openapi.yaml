@@ -1,11 +1,12 @@
 openapi: 3.0.3
 info:
-  title: Snap Copy File API
+  title: Snap Copy API
   version: 0.0.1
   description: |
-    Upload, list, preview, download, and delete files grouped by an arbitrary identifier.
+    Upload, list, preview, download, and delete files grouped by an arbitrary identifier,
+    and send support requests by email.
     Use this contract to generate a UI API client with uploadFile, listFiles,
-    downloadFile, getThumbnail, and deleteFile operations.
+    downloadFile, getThumbnail, deleteFile, and sendSupportEmail operations.
 
     Pass the original UUID value to the client and URL-encode it as one path
     segment. UUIDs are arbitrary nonempty strings; they are not restricted to
@@ -25,7 +26,67 @@ security: [ ]
 tags:
   - name: Files
     description: Upload, list, preview, download, and delete files for a grouping identifier.
+  - name: Support
+    description: Send a support request to the configured support email address.
 paths:
+  /mail:
+    post:
+      tags:
+        - Support
+      operationId: sendSupportEmail
+      summary: Send a support email
+      description: |
+        Send raw text from the support form. The configured sender, support
+        recipient, and static email subject are used for delivery. The submitted
+        from address becomes Reply-To. The submitted from and subject appear at
+        the top of the body, followed by the message, in a simple sans-serif HTML
+        email with a plain-text alternative. All submitted text is HTML-escaped;
+        body whitespace and line breaks are preserved. Additional properties
+        are ignored.
+
+        Makes one Mailtrap API send attempt and returns success after Mailtrap accepts
+        the email; this does not confirm inbox delivery. Requires no authentication.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendSupportEmailRequest'
+            example:
+              from: user@example.com
+              subject: Upload issue
+              body: "My upload failed.\nPlease help."
+      responses:
+        '200':
+          description: Mailtrap accepted the support email.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SendSupportEmailResponse'
+              example:
+                sent: true
+        '400':
+          description: Missing or invalid from, subject, or body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                statusCode: 400
+                message: 'from: Invalid email address'
+                error: Bad Request
+        '502':
+          description: The Mailtrap API send attempt failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                statusCode: 502
+                message: Unable to send support email
+                error: Bad Gateway
+        '500':
+          $ref: '#/components/responses/InternalServerError'
   /upload/{uuid}:
     post:
       tags:
@@ -250,6 +311,39 @@ components:
       schema:
         $ref: '#/components/schemas/EncFilename'
   schemas:
+    SendSupportEmailRequest:
+      type: object
+      required:
+        - from
+        - subject
+        - body
+      properties:
+        from:
+          type: string
+          format: email
+          description: One bare email address, used for Reply-To; surrounding whitespace is trimmed.
+          example: user@example.com
+        subject:
+          type: string
+          minLength: 1
+          pattern: '\S'
+          description: Submitted subject shown in the body; surrounding whitespace is trimmed. The email header uses the configured static subject.
+          example: Upload issue
+        body:
+          type: string
+          minLength: 1
+          pattern: '\S'
+          description: Nonblank raw text; whitespace and line breaks are preserved in the HTML and plain-text email bodies.
+          example: "My upload failed.\nPlease help."
+    SendSupportEmailResponse:
+      type: object
+      required:
+        - sent
+      properties:
+        sent:
+          type: boolean
+          enum: [ true ]
+          description: Mailtrap accepted the support email.
     EncFilename:
       type: string
       minLength: 1
