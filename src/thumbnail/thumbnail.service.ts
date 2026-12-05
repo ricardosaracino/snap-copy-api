@@ -23,6 +23,7 @@ export class ThumbnailService {
   async render(path: string): Promise<Buffer | null> {
 
     const { file } = await openRegularFile(path);
+
     const header = Buffer.alloc(12);
 
     try {
