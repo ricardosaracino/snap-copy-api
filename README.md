@@ -1,5 +1,7 @@
 # Snap Copy API
 
+**[Live Snap Copy Demo](https://snapcopy.cc/)**
+
 Snap Copy API is built with NestJS 12 and stores files on local disk. You can upload, list, download, preview, and delete files grouped under an identifier, or send support emails through Mailtrap. Sharp generates image previews, and a scheduled job removes expired files and folders after 60 minutes by default.
 
 ## Local development
