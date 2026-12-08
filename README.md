@@ -259,3 +259,11 @@ journalctl -u snapcopy-api -n 50 -f
 ```
 
 If your `PORT` is different from `3000`, update it in the curl command. The list request should return `200`, with `{ "files": [] }` if that identifier has no files. Press `Ctrl+C` to stop following the logs. The API will keep running.
+
+## License
+
+Snap Copy API is licensed under the [MIT License](./LICENSE).
+
+Copyright (c) 2026 Ricardo Saracino.
+
+Third-party dependencies retain their own licenses and copyright notices. The application license does not change the ownership or licensing of files uploaded through Snap Copy.
