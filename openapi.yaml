@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Snap Copy API
-  version: 0.0.1
+  version: 1.0.1
   description: |
     Upload, list, preview, download, and delete files grouped by an arbitrary identifier,
     and send support requests by email.
