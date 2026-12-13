@@ -2,7 +2,7 @@
 
 **[Live Snap Copy Demo](https://snapcopy.cc/)**
 
-Snap Copy API is built with NestJS 12 and stores files on local disk. You can upload, list, download, preview, and delete files grouped under an identifier, or send support emails through Mailtrap. Sharp generates image previews, and a scheduled job removes expired files and folders after 60 minutes by default.
+Snap Copy API is built with NestJS 12 and stores files on local disk. You can upload, list, download, preview, and delete files grouped under an identifier, or send support emails through Mailtrap. Sharp generates image previews, with optional FFmpeg support for video previews. A scheduled job removes expired files and folders after 60 minutes by default.
 
 ## Local development
 
@@ -31,6 +31,7 @@ The app loads settings through `@nestjs/config`. Values from the process environ
 | `PORT`                     | `3000`                      | Port the API listens on.                                                                      |
 | `UPLOAD_DIR`               | `./uploads`                 | Folder for stored files. Use an absolute path or one relative to the app's working directory. |
 | `UPLOAD_RETENTION_MINUTES` | `60`                        | Age in minutes at which files and folders expire. Must be a positive integer.                 |
+| `FFMPEG_PATH`              | `ffmpeg`                    | Optional executable name or absolute path for video previews. Missing FFmpeg does not prevent startup or uploads. |
 | `MAILTRAP_API_TOKEN`       | Required                    | Your Mailtrap Email Sending API token. It can't be blank; use it without URL encoding.        |
 | `MAIL_FROM`                | Required                    | One sender email address on a verified Mailtrap sending domain.                               |
 | `MAIL_TO`                  | Required                    | One support email address to receive messages.                                                |
@@ -38,18 +39,49 @@ The app loads settings through `@nestjs/config`. Values from the process environ
 
 You'll need the mail settings even if you're only using the file endpoints. The app won't start if mail settings are missing or invalid, or if the retention value is invalid. Startup checks the mail settings locally; Mailtrap checks the token's permissions when you send a message.
 
+### Optional FFmpeg setup
+
+Install FFmpeg separately to enable MP4, MOV, and WebM previews; `npm ci` does not install it. On Windows, use a build linked from the [official FFmpeg downloads page](https://ffmpeg.org/download.html). Add its `bin` directory to PATH, or set an absolute executable path in `.env`, for example:
+
+```dotenv
+FFMPEG_PATH=C:/tools/ffmpeg/bin/ffmpeg.exe
+```
+
+#### Rocky Linux 9
+
+Run this one-time setup on the Droplet before stopping the API for deployment. Enable [Rocky's CRB and EPEL repositories](https://docs.rockylinux.org/teams/rel_eng/repo/), add RPM Fusion Free, then install its [FFmpeg package](https://download1.rpmfusion.org/free/el/updates/9/x86_64/repoview/ffmpeg.html):
+
+| Step | Command on the Droplet |
+| --- | --- |
+| Install DNF plugins | `sudo dnf install -y dnf-plugins-core` |
+| Enable CRB | `sudo dnf config-manager --set-enabled crb` |
+| Enable EPEL | `sudo dnf install -y epel-release` |
+| Enable RPM Fusion Free | `sudo dnf install -y https://mirrors.rpmfusion.org/free/el/rpmfusion-free-release-9.noarch.rpm` |
+| Install FFmpeg | `sudo dnf install -y ffmpeg` |
+| Confirm executable location | `command -v ffmpeg` |
+| Verify installation | `/usr/bin/ffmpeg -version` |
+
+The executable location should be `/usr/bin/ffmpeg`. Set its absolute path in `/opt/snapcopy/api/.env`:
+
+```dotenv
+FFMPEG_PATH=/usr/bin/ffmpeg
+```
+
+The account running the API must be able to execute FFmpeg. If it is missing or cannot run, the API still starts and accepts video uploads with both thumbnail URLs set to `null`. The first failed executable launch logs a warning once per app process. Images and GIFs continue to use Sharp. Decoding support depends on the installed FFmpeg build.
+
 ## API reference
 
 [openapi.yaml](./openapi.yaml) describes the requests, responses, and errors in OpenAPI 3.0.3 format. You can use it to generate a UI client. Set the client's base URL to the API server you're using.
 
-| Operation          | Request                             | Success                                 |
-| ------------------ | ----------------------------------- | --------------------------------------- |
-| `uploadFile`       | `POST /upload/:uuid`                | `200` with `{ encFilename, filename }`. |
-| `listFiles`        | `GET /download/:uuid`               | `200` with `{ files: [...] }`.          |
-| `downloadFile`     | `GET /download/:uuid/:encFilename`  | `200` with the original file bytes.     |
-| `getThumbnail`     | `GET /thumbnail/:uuid/:encFilename` | `200` with a WebP image.                |
-| `deleteFile`       | `DELETE /upload/:uuid/:encFilename` | `204` with no response body.            |
-| `sendSupportEmail` | `POST /mail`                        | `200` with `{ sent: true }`.            |
+| Operation           | Request                                  | Success                                |
+| ------------------- | ---------------------------------------- | -------------------------------------- |
+| `uploadFile`        | `POST /upload/:uuid`                      | `200` with `{ encFilename, filename }`. |
+| `listFiles`         | `GET /download/:uuid`                     | `200` with `{ files: [...] }`.          |
+| `downloadFile`      | `GET /download/:uuid/:encFilename`        | `200` with the original file bytes.     |
+| `getThumbnail`      | `GET /thumbnail/:uuid/:encFilename`       | `200` with a WebP image.                |
+| `getLargeThumbnail` | `GET /thumbnail/large/:uuid/:encFilename` | `200` with a larger WebP image.         |
+| `deleteFile`        | `DELETE /upload/:uuid/:encFilename`       | `204` with no response body.            |
+| `sendSupportEmail`  | `POST /mail`                              | `200` with `{ sent: true }`.            |
 
 The API doesn't require authentication. CORS isn't enabled, so browser apps need to share the API's origin or connect through a development or reverse proxy.
 
@@ -74,7 +106,7 @@ curl "http://localhost:3000/upload/your-uuid" -F "file=@./report.pdf"
 }
 ```
 
-Uploading a file with the same name and UUID replaces the original and its preview. The app keeps the file's contents unchanged and accepts empty files too. It returns `200` once the file is saved and thumbnail processing has finished. A request without the `file` field returns `400`.
+Uploading a file with the same name and UUID replaces the original and both previews. The app keeps the file's contents unchanged and accepts empty files too. It returns `200` once the file is saved and thumbnail processing has finished. A request without the `file` field returns `400`.
 
 ### List and download files
 
@@ -91,7 +123,8 @@ curl "http://localhost:3000/download/your-uuid"
       "encFilename": "cmVwb3J0LnBkZg",
       "filename": "report.pdf",
       "size": 16384,
-      "thumbnailUrl": null
+      "thumbnailUrl": null,
+      "thumbnailLargeUrl": null
     }
   ]
 }
@@ -101,7 +134,7 @@ Files are listed by their filesystem creation time, oldest first. Files created 
 
 The list includes only regular files with valid encoded names. A missing or empty folder returns `{ "files": [] }`. Listing files doesn't create any folders.
 
-`size` is the original file's current size in bytes, or `0` for an empty file. If a file disappears before its metadata can be read, it's left out of the list. `thumbnailUrl` is a URL relative to the API's base address, or `null` if there's no preview.
+`size` is the original file's current size in bytes, or `0` for an empty file. If a file disappears before its metadata can be read, it's left out of the list. `thumbnailUrl` and `thumbnailLargeUrl` are URLs relative to the API's base address. Each is `null` if its preview is unavailable.
 
 Use the file's token to download it:
 
@@ -113,9 +146,18 @@ The API streams the file as `application/octet-stream`. The response includes it
 
 ### Thumbnails
 
-For JPEG, PNG, WebP, and GIF uploads, the app creates a WebP preview at quality 80, up to 256 by 256 pixels. It keeps the aspect ratio, corrects orientation, and leaves small images at their original size. For animations, it uses the first frame. The app checks the file's contents to identify the image type. Unsupported images and images it can't decode still upload successfully, without a preview.
+For JPEG, PNG, WebP, and GIF uploads, the app creates two WebP previews at quality 80 from the original image. With FFmpeg available, MP4, MOV, and WebM uploads get the same two previews from a video frame:
 
-For `photo.png`, a preview URL looks like `/thumbnail/your-uuid/cGhvdG8ucG5n`. Resolve `thumbnailUrl` using the API's base address, then use it as the image source. Show a file-type icon when the URL is `null` or the preview request fails.
+| Client  | File-list field     | Maximum dimensions | Example URL for `photo.png`             |
+| ------- | ------------------- | ------------------ | -------------------------------------- |
+| Desktop | `thumbnailUrl`      | 256 by 256 pixels  | `/thumbnail/your-uuid/cGhvdG8ucG5n`      |
+| Android | `thumbnailLargeUrl` | 512 by 512 pixels  | `/thumbnail/large/your-uuid/cGhvdG8ucG5n` |
+
+Both previews keep the aspect ratio, correct orientation, and leave small images at their original size. They are not cropped or padded to a square: an 800 by 400 image produces 256 by 128 and 512 by 256 previews. For animations, the app uses the first frame. For videos, FFmpeg extracts a frame at one second, falling back to the first frame if the seek produces no frame, such as for a short clip. Sharp then creates both sizes from that frame. The app identifies supported formats from the file's contents, regardless of its filename or multipart content type, and preserves the original uploaded bytes.
+
+Unsupported or undecodable media still uploads successfully without previews. Video previews are also skipped if FFmpeg is unavailable, its queue is full, or processing exceeds a limit. Per app process, at most two extractions run at once and twenty wait in FIFO order. A queued extraction can wait ten seconds; once started, both frame attempts share a ten-second deadline. Frame output is limited to 4 MiB and diagnostic output to 64 KiB. Raw FFmpeg diagnostics are not logged. Storage I/O errors still fail the upload.
+
+Resolve the appropriate URL using the API's base address, then use it as the image source. Show a file-type icon when the URL is `null` or the preview request fails. Both sizes are generated during new uploads and replacements.
 
 Previews are served inline as `image/webp` with `Cache-Control: no-store`. The URL stays the same when you overwrite a file, so fetch it again to show the updated preview. Missing originals or previews return JSON `404` responses. Listing files or fetching a preview doesn't generate new thumbnails.
 
@@ -127,7 +169,7 @@ Send the original UUID and the file's `encFilename`. You don't need a request bo
 curl -X DELETE "http://localhost:3000/upload/your-uuid/cmVwb3J0LnBkZg"
 ```
 
-On success, the API returns `204` and removes the file and its preview. The UUID folder and other files stay in place. It returns `404` if the file is missing, has already been deleted, or the token points to a folder.
+On success, the API returns `204` and removes the file and both previews. The UUID folder and other files stay in place. It returns `404` if the file is missing, has already been deleted, or the token points to a folder.
 
 ### Support email
 
@@ -159,13 +201,14 @@ Invalid input returns `400`. A provider rejection, network failure, timeout, or 
 
 The app uses canonical, unpadded Base64URL to encode UTF-8 folder and file names. `encFilename` encodes the whole original filename, including its extension.
 
-| Content        | Location under `UPLOAD_DIR`                                  |
-| -------------- | ------------------------------------------------------------ |
-| Original files | `<base64url(uuid)>/<encFilename>`                            |
-| Staged uploads | `.incoming/<temporary-id>/<encFilename>`                     |
-| Previews       | `.thumbnails/<base64url(uuid)>/<encFilename>/thumbnail.webp` |
+| Content          | Location under `UPLOAD_DIR`                                      |
+| ---------------- | ---------------------------------------------------------------- |
+| Original files   | `<base64url(uuid)>/<encFilename>`                                 |
+| Staged uploads   | `.incoming/<temporary-id>/<encFilename>`                          |
+| Desktop previews | `.thumbnails/<base64url(uuid)>/<encFilename>/thumbnail.webp`       |
+| Large previews   | `.thumbnails/<base64url(uuid)>/<encFilename>/thumbnail-large.webp` |
 
-Multer saves uploads in a temporary folder before moving them into place. Within one app process, changes to the same file happen one at a time. Each preview becomes available all at once, after it's fully written. Overwriting a file replaces its preview, or removes the old preview if the new file can't be previewed. Staging files and previews don't appear in file listings.
+Multer saves uploads in a temporary folder before moving them into place. Within one app process, changes to the same file happen one at a time. Both previews finish rendering before the original is replaced, and each preview becomes available all at once, after it's fully written. Overwriting a file replaces both previews, or removes them if the new file can't be previewed. A rendering I/O error preserves the previous upload; a preview publication error removes partial previews and returns an error. Staging files and previews don't appear in file listings.
 
 Run one app process per storage root. The user running it needs permission to create, read, write, and delete files and folders there. The app manages this storage and expects ordinary files and folders, without symlinks or junctions.
 
@@ -201,11 +244,22 @@ npm run start:prod
 
 Tests run with Vitest and live beside the feature code under `src/`, in `*.spec.ts` and `*.e2e-spec.ts` files. File tests use temporary storage. Mail tests use test settings and a mock sender, so they don't send any email.
 
+The video e2e suite uses small generated [video fixtures](./src/thumbnail/fixtures/README.md). Real decoding tests run when `FFMPEG_PATH` (or `ffmpeg` on PATH) passes a version check; otherwise Vitest reports them as skipped. Missing-executable upload tests always run. For complete video validation on Windows, run:
+
+```powershell
+$env:FFMPEG_PATH = 'C:/tools/ffmpeg/bin/ffmpeg.exe'
+npm.cmd run test:e2e
+```
+
+On Linux or macOS, use `FFMPEG_PATH=/path/to/ffmpeg npm run test:e2e`, or leave it unset when FFmpeg is on PATH.
+
 ## Droplet deployment
 
-Use these steps to update the Droplet at `ssh.snapcopy.cc`, with the app in `/opt/snapcopy/api` and the `snapcopy-api` systemd service. The server needs Node.js 22 or newer for Mailtrap. On your build machine, follow the [local development requirements](#local-development).
+Use these steps to update the Rocky Linux 9 Droplet at `ssh.snapcopy.cc`, with the app in `/opt/snapcopy/api` and the `snapcopy-api` systemd service. The server needs Node.js 22 or newer for Mailtrap. On your build machine, follow the [local development requirements](#local-development).
 
 Set the service to run `dist/main.js` with `WorkingDirectory=/opt/snapcopy/api`. The user running the service needs write access to `UPLOAD_DIR`.
+
+For video previews, complete the one-time [Rocky Linux 9 FFmpeg setup](#rocky-linux-9) and set `FFMPEG_PATH=/usr/bin/ffmpeg` in `/opt/snapcopy/api/.env` before stopping the API.
 
 **Build, clear the remote build directory, and upload from the repository root in local PowerShell:**
 
@@ -213,18 +267,13 @@ Build locally before stopping the service. The cleanup command below removes all
 
 The API is unavailable from the service stop until the restart below. If cleanup, upload, or dependency installation fails, resolve the error and rerun the failed step successfully before restarting.
 
-```bash 
-npm ci
-
-npm run build
-
-ssh root@ssh.snapcopy.cc 'systemctl stop snapcopy-api && find /opt/snapcopy/api/dist -mindepth 1 -delete'
-
-scp -r dist package.json package-lock.json root@ssh.snapcopy.cc:/opt/snapcopy/api/
-
-ssh root@ssh.snapcopy.cc 'npm ci --omit=dev && systemctl restart snapcopy-api'
-
-```
+| Step | Command |
+| --- | --- |
+| Install dependencies | `npm ci` |
+| Build | `npm run build` |
+| Stop service and clear remote build | `ssh root@ssh.snapcopy.cc 'systemctl stop snapcopy-api && find /opt/snapcopy/api/dist -mindepth 1 -delete'` |
+| Upload build and package files | `scp -r dist package.json package-lock.json root@ssh.snapcopy.cc:/opt/snapcopy/api/` |
+| Install production dependencies and restart | `ssh root@ssh.snapcopy.cc 'cd /opt/snapcopy/api && npm ci --omit=dev && systemctl restart snapcopy-api'` |
 
 **Connect to the Droplet:**
 
@@ -232,23 +281,24 @@ ssh root@ssh.snapcopy.cc 'npm ci --omit=dev && systemctl restart snapcopy-api'
 ssh root@ssh.snapcopy.cc
 ```
 
-Keep `/opt/snapcopy/api/.env` on the server up to date. The upload command copies only the build and package files. Before restarting, check that the server has valid mail settings, for example:
+Keep `/opt/snapcopy/api/.env` on the server up to date. The upload command copies only the build and package files. Before restarting, check the mail settings and FFmpeg path, for example:
 
 ```dotenv
 MAILTRAP_API_TOKEN=your-mailtrap-api-token
 MAIL_FROM=support@snapcopy.cc
 MAIL_TO=support@snapcopy.cc
+FFMPEG_PATH=/usr/bin/ffmpeg
 ```
 
 See the [configuration table](#configuration) for optional settings. To edit the server's settings, run `nano /opt/snapcopy/api/.env`.
+
+Installing dependencies on the Droplet gives Sharp the native packages it needs for that server. FFmpeg is installed separately using the [Rocky Linux 9 setup table](#rocky-linux-9). Verify `/usr/bin/ffmpeg -version` as the service account before restarting.
 
 **Update configuration (if needed), then restart:**
 
 ```bash
 systemctl restart snapcopy-api
 ```
-
-Installing dependencies on the Droplet gives Sharp the native packages it needs for that server.
 
 **Verify startup, check the API, and watch logs:**
 

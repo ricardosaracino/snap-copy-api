@@ -6,15 +6,15 @@ info:
     Upload, list, preview, download, and delete files grouped by an arbitrary identifier,
     and send support requests by email.
     Use this contract to generate a UI API client with uploadFile, listFiles,
-    downloadFile, getThumbnail, deleteFile, and sendSupportEmail operations.
+    downloadFile, getThumbnail, getLargeThumbnail, deleteFile, and sendSupportEmail operations.
 
     Pass the original UUID value to the client and URL-encode it as one path
     segment. UUIDs are arbitrary nonempty strings; they are not restricted to
     the UUID format. The server handles Base64URL encoding of directory names.
     filename is the original display name. Reuse encFilename tokens returned
     by uploadFile or listFiles when downloading, previewing, or deleting a file,
-    without decoding or Base64URL-encoding them again. Resolve thumbnailUrl
-    against the API origin; it is a relative URL for an image response.
+    without decoding or Base64URL-encoding them again. Resolve thumbnailUrl and
+    thumbnailLargeUrl against the API origin; each is a relative URL for an image response.
 
     The API requires no authentication. Configure the generated client's base
     URL for the deployment. Browser clients need a same-origin deployment or
@@ -101,8 +101,15 @@ paths:
         Uploading the same original filename under the same UUID overwrites
         the existing file. filename is the original UTF-8 name, including its
         extension, and encFilename is its unpadded Base64URL encoding.
-        Supported image previews are generated before success is returned.
-        Unsupported or corrupt images still upload successfully without a preview.
+        JPEG, PNG, WebP, and GIF content gets both 256 by 256 and 512 by 512
+        maximum-size WebP previews before success is returned. MP4, MOV, and
+        WebM content gets the same previews when optional FFmpeg decoding succeeds.
+        Both preserve aspect ratio without enlargement. Formats are detected
+        from content, regardless of filename or multipart content type.
+        Unsupported or corrupt media, missing FFmpeg, and video processing limits
+        still allow successful uploads without previews. Replacing a file removes
+        both obsolete previews. Original bytes are preserved; storage I/O errors
+        still fail the request.
       parameters:
         - $ref: '#/components/parameters/Uuid'
       requestBody:
@@ -133,7 +140,7 @@ paths:
       summary: Delete one uploaded file
       description: |
         Use the original UUID and an encFilename token returned by uploadFile
-        or listFiles. Removes the selected original and thumbnail, retaining
+        or listFiles. Removes the selected original and both thumbnails, retaining
         the UUID directory and all other files. No request body is required.
 
         Returns 204 with no response body only after the file is removed.
@@ -159,17 +166,19 @@ paths:
       summary: List files, sizes, and thumbnail URLs for an identifier
       description: |
         Returns objects with encFilename, original filename, size in bytes,
-        and thumbnailUrl, sorted by filesystem creation time, oldest first.
+        thumbnailUrl, and thumbnailLargeUrl, sorted by filesystem creation time, oldest first.
         Equal creation times are ordered by encFilename. Reuploading a file
         uses the replacement file's creation time and may change its position.
         Only regular files with canonical
         UTF-8 Base64URL storage names are included. A missing storage directory, missing
         UUID directory, or empty directory returns an empty files array with
-        status 200. Listing does not create directories or render images.
+        status 200. Listing does not create directories or render previews.
         size is the current original file size, including zero for empty files.
         Files removed before their metadata is read are omitted from the list.
-        thumbnailUrl is null when no preview exists. Preview URLs remain the
-        same when a file is overwritten and always serve the current preview.
+        thumbnailUrl selects the preview up to 256 by 256 pixels; thumbnailLargeUrl
+        selects the preview up to 512 by 512 pixels, intended for Android.
+        Each URL is null when its preview is unavailable. Preview URLs remain
+        the same when a file is overwritten and always serve the current preview.
       parameters:
         - $ref: '#/components/parameters/Uuid'
       responses:
@@ -188,6 +197,7 @@ paths:
                         filename: report.pdf
                         size: 16384
                         thumbnailUrl: null
+                        thumbnailLargeUrl: null
                 noFiles:
                   summary: Missing or empty directory
                   value:
@@ -245,15 +255,18 @@ paths:
       tags:
         - Files
       operationId: getThumbnail
-      summary: Fetch a generated image thumbnail
+      summary: Fetch a generated image or video thumbnail
       description: |
-        Returns a WebP preview generated during upload from JPEG, PNG, WebP,
-        or GIF content. Previews fit within 256 by 256 pixels without enlargement,
-        preserve aspect ratio, correct orientation, and use the first animation
-        frame. Other file types and undecodable images have no thumbnail.
+        Returns a WebP preview at quality 80 generated during upload from JPEG,
+        PNG, WebP, or GIF content, or from MP4, MOV, or WebM with optional FFmpeg.
+        Previews fit within 256 by 256 pixels without enlargement, cropping, or
+        padding, preserve aspect ratio, and correct orientation. Animations use
+        the first frame. Videos use a frame at one second, falling back to the
+        first frame if that seek produces no frame. Unsupported or undecodable
+        media, unavailable FFmpeg, and video processing limits leave no thumbnail.
 
         A missing original or preview returns 404. This endpoint never renders
-        images on demand. Responses use Cache-Control: no-store because files
+        previews on demand. Responses use Cache-Control: no-store because files
         are short lived. Each successful request returns the current preview.
       parameters:
         - $ref: '#/components/parameters/Uuid'
@@ -261,6 +274,59 @@ paths:
       responses:
         '200':
           description: The thumbnail bytes.
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              example: inline
+            Cache-Control:
+              schema:
+                type: string
+              example: no-store
+          content:
+            image/webp:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/InvalidEncFilename'
+        '404':
+          description: The original or preview is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                statusCode: 404
+                message: Thumbnail not found
+                error: Not Found
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /thumbnail/large/{uuid}/{encFilename}:
+    get:
+      tags:
+        - Files
+      operationId: getLargeThumbnail
+      summary: Fetch a large image or video thumbnail for Android
+      description: |
+        Returns a WebP preview at quality 80 generated during upload from JPEG,
+        PNG, WebP, or GIF content, or from MP4, MOV, or WebM with optional FFmpeg.
+        Previews fit within 512 by 512 pixels without enlargement, cropping, or
+        padding, preserve aspect ratio, and correct orientation. Animations use
+        the first frame. Videos use a frame at one second, falling back to the
+        first frame if that seek produces no frame. The large preview is generated
+        from the original image or extracted video frame. Unsupported or undecodable
+        media, unavailable FFmpeg, and video processing limits leave no thumbnail.
+
+        A missing original or preview returns 404. This endpoint never renders
+        previews on demand. Responses use Cache-Control: no-store because files
+        are short lived. Each successful request returns the current preview.
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+        - $ref: '#/components/parameters/EncFilename'
+      responses:
+        '200':
+          description: The large thumbnail bytes.
           headers:
             Content-Disposition:
               schema:
@@ -382,6 +448,7 @@ components:
         - filename
         - size
         - thumbnailUrl
+        - thumbnailLargeUrl
       properties:
         encFilename:
           $ref: '#/components/schemas/EncFilename'
@@ -398,8 +465,13 @@ components:
         thumbnailUrl:
           type: string
           nullable: true
-          description: Stable API-origin-relative URL for the current preview; null when no preview is available.
+          description: Stable API-origin-relative URL for the current preview up to 256 by 256 pixels; null when unavailable.
           example: /thumbnail/your-uuid/cGhvdG8ucG5n
+        thumbnailLargeUrl:
+          type: string
+          nullable: true
+          description: Stable API-origin-relative URL for the current preview up to 512 by 512 pixels, intended for Android; null when unavailable.
+          example: /thumbnail/large/your-uuid/cGhvdG8ucG5n
     ListFilesResponse:
       type: object
       required:

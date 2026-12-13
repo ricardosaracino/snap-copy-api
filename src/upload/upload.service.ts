@@ -77,12 +77,12 @@ export class UploadService {
 
     try {
       return await this.serialize(path, async () => {
-        const thumbnail = await this.thumbnails.render(file.path);
+        const previews = await this.thumbnails.render(file.path);
         await makeDirectory(directory, { recursive: true });
         await this.thumbnails.remove(uuid, encFilename);
         await rename(file.path, path);
-        if (thumbnail) {
-          await this.thumbnails.publish(uuid, encFilename, thumbnail);
+        if (previews) {
+          await this.thumbnails.publish(uuid, encFilename, previews);
         }
         return { encFilename, filename };
       });

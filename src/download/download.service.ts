@@ -44,13 +44,19 @@ export class DownloadService {
           return undefined;
         }
 
+        const [thumbnailUrl, thumbnailLargeUrl] = await Promise.all([
+          this.thumbnails.url(uuid, encFilename),
+          this.thumbnails.url(uuid, encFilename, 'large'),
+        ]);
+
         return {
           createdAt: metadata.birthtimeMs,
           file: {
             encFilename,
             filename: decodeFilename(encFilename),
             size: metadata.size,
-            thumbnailUrl: await this.thumbnails.url(uuid, encFilename),
+            thumbnailUrl,
+            thumbnailLargeUrl,
           },
         };
       }),

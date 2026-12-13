@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import sharp from 'sharp';
 import { ThumbnailService } from '../thumbnail/thumbnail.service.js';
+import { VideoFrameService } from '../thumbnail/video-frame.service.js';
 import { UploadService } from './upload.service.js';
 
 describe('upload and preview coordination', () => {
@@ -19,7 +20,7 @@ describe('upload and preview coordination', () => {
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'snap-copy-upload-service-'));
     const config = new ConfigService({ UPLOAD_DIR: root });
-    thumbnails = new ThumbnailService(config);
+    thumbnails = new ThumbnailService(config, new VideoFrameService(config));
     uploads = new UploadService(config, thumbnails);
     path = join(root, Buffer.from(uuid).toString('base64url'), encFilename);
   });
@@ -58,9 +59,12 @@ describe('upload and preview coordination', () => {
       uploads.saveFile(uuid, second),
     ]);
     expect(await readFile(path)).toEqual(contents);
-    expect((await thumbnails.get(uuid, encFilename)).data).toEqual(
-      await thumbnails.render(path),
-    );
+    const previews = await thumbnails.render(path);
+    for (const variant of ['small', 'large'] as const) {
+      expect((await thumbnails.get(uuid, encFilename, variant)).data).toEqual(
+        previews![variant],
+      );
+    }
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
   });
 
@@ -82,6 +86,7 @@ describe('upload and preview coordination', () => {
     await Promise.all([uploading, deleting]);
     await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await thumbnails.url(uuid, encFilename)).toBeNull();
+    expect(await thumbnails.url(uuid, encFilename, 'large')).toBeNull();
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
   });
 
@@ -90,6 +95,10 @@ describe('upload and preview coordination', () => {
     await uploads.saveFile(uuid, await incoming(contents));
     const oldUrl = await thumbnails.url(uuid, encFilename);
     const oldThumbnail = (await thumbnails.get(uuid, encFilename)).data;
+    const oldLargeUrl = await thumbnails.url(uuid, encFilename, 'large');
+    const oldLargeThumbnail = (
+      await thumbnails.get(uuid, encFilename, 'large')
+    ).data;
     const failure = Object.assign(new Error('disk error'), { code: 'EIO' });
     vi.spyOn(thumbnails, 'render').mockRejectedValueOnce(failure);
     await expect(
@@ -99,6 +108,10 @@ describe('upload and preview coordination', () => {
     expect(await thumbnails.url(uuid, encFilename)).toBe(oldUrl);
     expect((await thumbnails.get(uuid, encFilename)).data).toEqual(
       oldThumbnail,
+    );
+    expect(await thumbnails.url(uuid, encFilename, 'large')).toBe(oldLargeUrl);
+    expect((await thumbnails.get(uuid, encFilename, 'large')).data).toEqual(
+      oldLargeThumbnail,
     );
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
     await uploads.deleteFile(uuid, encFilename);

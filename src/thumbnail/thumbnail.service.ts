@@ -2,26 +2,40 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import sharp from 'sharp';
 import { ignoreMissing, openRegularFile } from '../common/file-system.js';
 import { decodeFilename, storageDirectory } from '../common/storage-name.js';
+import { VideoFrameService } from './video-frame.service.js';
+
+export type ThumbnailVariant = 'small' | 'large';
+export type RenderedThumbnails = Record<ThumbnailVariant, Buffer>;
 
 @Injectable()
 export class ThumbnailService {
-
   private readonly root: string;
   private readonly thumbnailRoot: string;
 
-  constructor(config: ConfigService) {
+  constructor(
+    config: ConfigService,
+    private readonly videos: VideoFrameService,
+  ) {
     this.root = resolve(config.get<string>('UPLOAD_DIR', './uploads'));
     this.thumbnailRoot = join(this.root, '.thumbnails');
   }
 
-  async render(path: string): Promise<Buffer | null> {
-
+  async render(path: string): Promise<RenderedThumbnails | null> {
     const { file } = await openRegularFile(path);
 
     const header = Buffer.alloc(12);
@@ -32,24 +46,17 @@ export class ThumbnailService {
       await file.close();
     }
 
-    if (!isSupportedImage(header)) {
-      return null;
-    }
-
-    const transform = sharp({ pages: 1, animated: false })
-      .autoOrient()
-      .resize(256, 256, { fit: 'inside', withoutEnlargement: true })
-      .webp({ quality: 80 });
+    const source = isSupportedImage(header)
+      ? path
+      : await this.videos.extract(path);
+    if (!source) return null;
 
     try {
-
-      const [, data] = await Promise.all([
-        pipeline(createReadStream(path), transform),
-        transform.toBuffer(),
-      ]);
-
-      return data;
-
+      // Finish both sizes from the same image or video frame before publishing either.
+      return {
+        small: await renderImage(source, 256),
+        large: await renderImage(source, 512),
+      };
     } catch (error) {
       // Corrupt/unsupported images still upload. Filesystem failures must surface.
       if (error instanceof Error && 'code' in error) {
@@ -62,20 +69,25 @@ export class ThumbnailService {
   async publish(
     uuid: string,
     encFilename: string,
-    data: Buffer,
+    data: RenderedThumbnails,
   ): Promise<void> {
-
     const directory = this.directory(uuid, encFilename);
 
     await mkdir(directory, { recursive: true });
 
-    const temporary = join(directory, `${randomUUID()}.tmp`);
-
     try {
-      await writeFile(temporary, data, { flag: 'wx' });
-      await rename(temporary, this.path(uuid, encFilename));
-    } finally {
-      await unlink(temporary).catch(ignoreMissing);
+      for (const variant of ['small', 'large'] as const) {
+        const temporary = join(directory, `${randomUUID()}.tmp`);
+        try {
+          await writeFile(temporary, data[variant], { flag: 'wx' });
+          await rename(temporary, this.path(uuid, encFilename, variant));
+        } finally {
+          await unlink(temporary).catch(ignoreMissing);
+        }
+      }
+    } catch (error) {
+      await this.remove(uuid, encFilename);
+      throw error;
     }
   }
 
@@ -87,16 +99,26 @@ export class ThumbnailService {
     });
   }
 
-  async url(uuid: string, encFilename: string): Promise<string | null> {
-    const metadata = await stat(this.path(uuid, encFilename)).catch(ignoreMissing);
+  async url(
+    uuid: string,
+    encFilename: string,
+    variant: ThumbnailVariant = 'small',
+  ): Promise<string | null> {
+    const metadata = await stat(this.path(uuid, encFilename, variant)).catch(
+      ignoreMissing,
+    );
+    const prefix = variant === 'large' ? '/thumbnail/large' : '/thumbnail';
     return metadata?.isFile()
-      ? `/thumbnail/${encodeURIComponent(uuid)}/${encFilename}`
+      ? `${prefix}/${encodeURIComponent(uuid)}/${encFilename}`
       : null;
   }
 
-  async get(uuid: string, encFilename: string) {
-
-    const path = this.path(uuid, encFilename);
+  async get(
+    uuid: string,
+    encFilename: string,
+    variant: ThumbnailVariant = 'small',
+  ) {
+    const path = this.path(uuid, encFilename, variant);
     const original = join(storageDirectory(this.root, uuid), encFilename);
     const [originalMetadata, thumbnailMetadata] = await Promise.all([
       stat(original).catch(ignoreMissing),
@@ -116,14 +138,41 @@ export class ThumbnailService {
     return { data };
   }
 
-  private path(uuid: string, encFilename: string): string {
-    return join(this.directory(uuid, encFilename), 'thumbnail.webp');
+  private path(
+    uuid: string,
+    encFilename: string,
+    variant: ThumbnailVariant,
+  ): string {
+    const filename =
+      variant === 'large' ? 'thumbnail-large.webp' : 'thumbnail.webp';
+    return join(this.directory(uuid, encFilename), filename);
   }
 
   private directory(uuid: string, encFilename: string): string {
     decodeFilename(encFilename);
     return join(storageDirectory(this.thumbnailRoot, uuid), encFilename);
   }
+}
+
+async function renderImage(
+  source: string | Buffer,
+  size: number,
+): Promise<Buffer> {
+  const transform = sharp({ pages: 1, animated: false })
+    .autoOrient()
+    .resize(size, size, { fit: 'inside', withoutEnlargement: true })
+    .webp({ quality: 80 });
+
+  const [, data] = await Promise.all([
+    pipeline(
+      typeof source === 'string'
+        ? createReadStream(source)
+        : Readable.from([source]),
+      transform,
+    ),
+    transform.toBuffer(),
+  ]);
+  return data;
 }
 
 function isSupportedImage(header: Buffer): boolean {

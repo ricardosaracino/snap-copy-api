@@ -13,6 +13,7 @@ function listItem(encFilename: string, size: number) {
     filename: Buffer.from(encFilename, 'base64url').toString('utf8'),
     size,
     thumbnailUrl: null,
+    thumbnailLargeUrl: null,
   };
 }
 

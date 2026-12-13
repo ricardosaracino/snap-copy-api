@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { finished } from 'node:stream/promises';
 import { ThumbnailService } from '../thumbnail/thumbnail.service.js';
+import { VideoFrameService } from '../thumbnail/video-frame.service.js';
 import { DownloadService } from './download.service.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -13,9 +14,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return { ...actual, stat: vi.fn(actual.stat) };
 });
 
-const filesystem = await vi.importActual<typeof import('node:fs/promises')>(
-  'node:fs/promises',
-);
+const filesystem =
+  await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
 
 function encode(name: string): string {
   return Buffer.from(name, 'utf8').toString('base64url');
@@ -32,7 +32,10 @@ describe('DownloadService', () => {
     );
     root = join(directory, 'uploads');
     const config = new ConfigService({ UPLOAD_DIR: root });
-    downloads = new DownloadService(config, new ThumbnailService(config));
+    downloads = new DownloadService(
+      config,
+      new ThumbnailService(config, new VideoFrameService(config)),
+    );
   });
 
   afterEach(async () => {
@@ -67,6 +70,7 @@ describe('DownloadService', () => {
           filename: name,
           size: contents.length,
           thumbnailUrl: null,
+          thumbnailLargeUrl: null,
         },
       ]);
       const file = await downloads.getFile(name, encFilename);
@@ -135,13 +139,20 @@ describe('DownloadService', () => {
     }
 
     expect(await downloads.listFiles(uuid)).toEqual([
-      { encFilename, filename: 'sample.txt', size: 8, thumbnailUrl: null },
+      {
+        encFilename,
+        filename: 'sample.txt',
+        size: 8,
+        thumbnailUrl: null,
+        thumbnailLargeUrl: null,
+      },
     ]);
   });
 
   it.each([
     {
-      description: 'orders by creation time rather than filename or modification time',
+      description:
+        'orders by creation time rather than filename or modification time',
       birthtimes: [3000, 1000, 2000],
       expected: ['z-last.txt', 'm-middle.txt', 'a-first.txt'],
     },
@@ -178,6 +189,7 @@ describe('DownloadService', () => {
         filename,
         size: 7,
         thumbnailUrl: null,
+        thumbnailLargeUrl: null,
       })),
     );
   });
@@ -207,6 +219,7 @@ describe('DownloadService', () => {
           filename: 'keep.txt',
           size: 4,
           thumbnailUrl: null,
+          thumbnailLargeUrl: null,
         },
       ]);
     },

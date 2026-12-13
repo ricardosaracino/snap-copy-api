@@ -1,7 +1,7 @@
 import type { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import sharp from 'sharp';
@@ -57,7 +57,7 @@ describe('ThumbnailController (e2e)', () => {
       .toBuffer();
   }
 
-  it('serves a stable WebP URL without caching while preserving original bytes', async () => {
+  it('serves both stable WebP URLs without caching while preserving original bytes', async () => {
     const contents = await png('red');
     await upload(contents);
     const renderer = vi.spyOn(app.get(ThumbnailService), 'render');
@@ -68,36 +68,47 @@ describe('ThumbnailController (e2e)', () => {
         filename,
         size: contents.length,
         thumbnailUrl: expect.any(String),
+        thumbnailLargeUrl: expect.any(String),
       },
     ]);
     expect(renderer).not.toHaveBeenCalled();
-    const url = files[0].thumbnailUrl!;
-    expect(url).toBe(`/thumbnail/${encodedUuid}/${encFilename}`);
-    const preview = await request(app.getHttpServer())
-      .get(url)
-      .expect(200)
-      .expect('Content-Type', 'image/webp')
-      .expect('Content-Disposition', 'inline')
-      .expect('Cache-Control', 'no-store');
-    const data = preview.body as Buffer;
-    expect(await sharp(data).metadata()).toMatchObject({
-      format: 'webp',
-      width: 256,
-      height: 128,
-    });
-    expect(preview.headers.etag).toBeUndefined();
-    const conditional = await request(app.getHttpServer())
-      .get(url)
-      .set('If-None-Match', '*')
-      .expect(200);
-    expect(conditional.body).toEqual(data);
-    expect(conditional.headers.etag).toBeUndefined();
-    const obsoleteVersion = await request(app.getHttpServer())
-      .get(`${url}?v=obsolete`)
-      .set('If-None-Match', '"obsolete"')
-      .expect(200);
-    expect(obsoleteVersion.body).toEqual(data);
-    expect(obsoleteVersion.headers.etag).toBeUndefined();
+    expect(files[0].thumbnailUrl).toBe(
+      `/thumbnail/${encodedUuid}/${encFilename}`,
+    );
+    expect(files[0].thumbnailLargeUrl).toBe(
+      `/thumbnail/large/${encodedUuid}/${encFilename}`,
+    );
+    for (const [url, width, height] of [
+      [files[0].thumbnailUrl!, 256, 128],
+      [files[0].thumbnailLargeUrl!, 512, 256],
+    ] as const) {
+      const preview = await request(app.getHttpServer())
+        .get(url)
+        .expect(200)
+        .expect('Content-Type', 'image/webp')
+        .expect('Content-Disposition', 'inline')
+        .expect('Cache-Control', 'no-store');
+      const data = preview.body as Buffer;
+      expect(await sharp(data).metadata()).toMatchObject({
+        format: 'webp',
+        width,
+        height,
+      });
+      expect(preview.headers.etag).toBeUndefined();
+      const conditional = await request(app.getHttpServer())
+        .get(url)
+        .set('If-None-Match', '*')
+        .expect(200);
+      expect(conditional.body).toEqual(data);
+      expect(conditional.headers.etag).toBeUndefined();
+      const obsoleteVersion = await request(app.getHttpServer())
+        .get(`${url}?v=obsolete`)
+        .set('If-None-Match', '"obsolete"')
+        .expect(200);
+      expect(obsoleteVersion.body).toEqual(data);
+      expect(obsoleteVersion.headers.etag).toBeUndefined();
+    }
+    expect(renderer).not.toHaveBeenCalled();
     const original = await request(app.getHttpServer())
       .get(`/download/${encodedUuid}/${encFilename}`)
       .expect(200);
@@ -118,64 +129,105 @@ describe('ThumbnailController (e2e)', () => {
           encFilename,
         ),
       ),
-    ).toEqual(['thumbnail.webp']);
+    ).toEqual(['thumbnail-large.webp', 'thumbnail.webp']);
   });
 
-  it('replaces bytes at the same URL on overwrite, clears failed previews, and deletes thumbnails', async () => {
-    await upload(await png('red'));
-    const oldUrl = (await list())[0].thumbnailUrl!;
-    const oldPreview = await request(app.getHttpServer())
-      .get(oldUrl)
-      .expect(200);
-    await upload(await png('blue'));
-    const newUrl = (await list())[0].thumbnailUrl!;
-    expect(newUrl).toBe(oldUrl);
-    const newPreview = await request(app.getHttpServer())
-      .get(oldUrl)
-      .expect(200)
-      .expect('Cache-Control', 'no-store');
-    expect(newPreview.body).not.toEqual(oldPreview.body);
-    expect(newPreview.headers.etag).toBeUndefined();
+  it.each(['thumbnailUrl', 'thumbnailLargeUrl'] as const)(
+    'replaces %s on overwrite, clears failed previews, and deletes thumbnails',
+    async (field) => {
+      await upload(await png('red'));
+      const oldUrl = (await list())[0][field]!;
+      const oldPreview = await request(app.getHttpServer())
+        .get(oldUrl)
+        .expect(200);
+      await upload(await png('blue'));
+      const newUrl = (await list())[0][field]!;
+      expect(newUrl).toBe(oldUrl);
+      const newPreview = await request(app.getHttpServer())
+        .get(oldUrl)
+        .expect(200)
+        .expect('Cache-Control', 'no-store');
+      expect(newPreview.body).not.toEqual(oldPreview.body);
+      expect(newPreview.headers.etag).toBeUndefined();
 
-    await upload(Buffer.from('89504e470d0a1a0a00000000626164', 'hex'));
-    expect((await list())[0].thumbnailUrl).toBeNull();
-    await request(app.getHttpServer()).get(newUrl).expect(404);
+      await upload(Buffer.from('89504e470d0a1a0a00000000626164', 'hex'));
+      expect((await list())[0][field]).toBeNull();
+      await request(app.getHttpServer()).get(newUrl).expect(404);
 
-    await upload(await png('green'));
-    const url = (await list())[0].thumbnailUrl!;
-    await request(app.getHttpServer())
-      .delete(`/upload/${encodedUuid}/${encFilename}`)
-      .expect(204);
-    expect(await list()).toEqual([]);
-    await request(app.getHttpServer()).get(url).expect(404);
-    await request(app.getHttpServer())
-      .get(`/download/${encodedUuid}/${encFilename}`)
-      .expect(404);
-    expect(
-      await readdir(
-        join(root, '.thumbnails', Buffer.from(uuid).toString('base64url')),
-      ),
-    ).toEqual([]);
-  });
+      await upload(await png('green'));
+      const url = (await list())[0][field]!;
+      await request(app.getHttpServer())
+        .delete(`/upload/${encodedUuid}/${encFilename}`)
+        .expect(204);
+      expect(await list()).toEqual([]);
+      await request(app.getHttpServer()).get(url).expect(404);
+      await request(app.getHttpServer())
+        .get(`/download/${encodedUuid}/${encFilename}`)
+        .expect(404);
+      expect(
+        await readdir(
+          join(root, '.thumbnails', Buffer.from(uuid).toString('base64url')),
+        ),
+      ).toEqual([]);
+    },
+  );
 
   it('uses null for nonimages and returns JSON 404 without generating previews on demand', async () => {
     const contents = Buffer.from('a document with a misleading .png extension');
     await upload(contents);
     expect(await list()).toEqual([
-      { encFilename, filename, size: contents.length, thumbnailUrl: null },
+      {
+        encFilename,
+        filename,
+        size: contents.length,
+        thumbnailUrl: null,
+        thumbnailLargeUrl: null,
+      },
     ]);
-    await request(app.getHttpServer())
-      .get(`/thumbnail/${encodedUuid}/${encFilename}`)
-      .expect(404, {
-        statusCode: 404,
-        message: 'Thumbnail not found',
-        error: 'Not Found',
-      });
-    await request(app.getHttpServer())
-      .get(`/thumbnail/missing/${encFilename}`)
-      .expect(404);
+    const renderer = vi.spyOn(app.get(ThumbnailService), 'render');
+    for (const prefix of ['/thumbnail', '/thumbnail/large']) {
+      await request(app.getHttpServer())
+        .get(`${prefix}/${encodedUuid}/${encFilename}`)
+        .expect(404, {
+          statusCode: 404,
+          message: 'Thumbnail not found',
+          error: 'Not Found',
+        });
+      await request(app.getHttpServer())
+        .get(`${prefix}/missing/${encFilename}`)
+        .expect(404);
+    }
+    expect(renderer).not.toHaveBeenCalled();
     expect(await readdir(root)).not.toContain('.thumbnails');
   });
+
+  it.each([
+    ['thumbnailUrl', 'thumbnail.webp', 'thumbnailLargeUrl'],
+    ['thumbnailLargeUrl', 'thumbnail-large.webp', 'thumbnailUrl'],
+  ] as const)(
+    'returns null for a missing %s without changing or regenerating the other preview',
+    async (missingField, previewFilename, retainedField) => {
+      await upload(await png('red'));
+      const [file] = await list();
+      await unlink(
+        join(
+          root,
+          '.thumbnails',
+          Buffer.from(uuid).toString('base64url'),
+          encFilename,
+          previewFilename,
+        ),
+      );
+      const renderer = vi.spyOn(app.get(ThumbnailService), 'render');
+
+      const [updated] = await list();
+      expect(updated[missingField]).toBeNull();
+      expect(updated[retainedField]).toBe(file[retainedField]);
+      await request(app.getHttpServer()).get(file[missingField]!).expect(404);
+      await request(app.getHttpServer()).get(file[retainedField]!).expect(200);
+      expect(renderer).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     'photo.png',
@@ -188,13 +240,15 @@ describe('ThumbnailController (e2e)', () => {
   ])(
     'rejects malformed encFilename %j before accessing storage',
     async (encFilename) => {
-      await request(app.getHttpServer())
-        .get(`/thumbnail/group/${encodeURIComponent(encFilename)}`)
-        .expect(400, {
-          statusCode: 400,
-          message: 'Invalid Base64URL encFilename',
-          error: 'Bad Request',
-        });
+      for (const prefix of ['/thumbnail', '/thumbnail/large']) {
+        await request(app.getHttpServer())
+          .get(`${prefix}/group/${encodeURIComponent(encFilename)}`)
+          .expect(400, {
+            statusCode: 400,
+            message: 'Invalid Base64URL encFilename',
+            error: 'Bad Request',
+          });
+      }
       expect(await readdir(root)).toEqual([]);
     },
   );

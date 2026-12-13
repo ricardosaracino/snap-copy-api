@@ -146,6 +146,7 @@ describe('UploadController (e2e)', () => {
               filename: 'keep.txt',
               size: 4,
               thumbnailUrl: null,
+              thumbnailLargeUrl: null,
             },
           ],
         });
