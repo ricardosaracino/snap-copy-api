@@ -1,19 +1,40 @@
 import { BadRequestException } from '@nestjs/common';
-import { join } from 'node:path';
+import type { ConfigService } from '@nestjs/config';
+
+import { isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
+
+export function uploadRoot(config: ConfigService): string {
+
+  const value = config.get<string>('UPLOAD_DIR', './uploads');
+
+  const root = resolve(value);
+
+  // Expiry recursively deletes entries. Never sweep the app or a whole volume.
+  const toApp = relative(root, process.cwd());
+
+  const containsApp = !isAbsolute(toApp) && toApp.split(sep)[0] !== '..';
+
+  if (!value.trim() || root === parse(root).root || containsApp) {
+    throw new Error('UPLOAD_DIR must be a dedicated storage directory');
+  }
+
+  return root;
+}
+
+export function encodeStorageName(name: string): string {
+
+  if (!name) {
+    throw new BadRequestException('Invalid Base64URL storage name');
+  }
+
+  return Buffer.from(name).toString('base64url');
+}
 
 export function decodeStorageName(encFilename: string): string | undefined {
 
-  if (encFilename.length === 0) {
-    return undefined;
-  }
-
   const decoded = Buffer.from(encFilename, 'base64url').toString('utf8');
 
-  if (Buffer.from(decoded, 'utf8').toString('base64url') !== encFilename) {
-    return undefined;
-  }
-
-  return decoded;
+  return decoded && encodeStorageName(decoded) === encFilename ? decoded : undefined;
 }
 
 export function decodeFilename(encFilename: string): string {
@@ -29,9 +50,5 @@ export function decodeFilename(encFilename: string): string {
 
 export function storageDirectory(root: string, uuid: string): string {
 
-  if (uuid.length === 0) {
-    throw new BadRequestException('Invalid Base64URL storage name');
-  }
-
-  return join(root, Buffer.from(uuid, 'utf8').toString('base64url'));
+  return join(root, encodeStorageName(uuid));
 }

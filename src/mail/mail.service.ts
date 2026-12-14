@@ -1,6 +1,7 @@
 import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { MailtrapClient } from 'mailtrap';
+
 import type { SendSupportEmail } from './send-support-email.schema.js';
 
 @Injectable()
@@ -18,6 +19,7 @@ export class MailService {
     private readonly client: MailtrapClient,
     config: ConfigService,
   ) {
+
     this.from = config.getOrThrow<string>('MAIL_FROM');
     this.to = config.getOrThrow<string>('MAIL_TO');
     this.subject = config.getOrThrow<string>('MAIL_SUBJECT');
@@ -35,7 +37,9 @@ export class MailService {
     let code: number | undefined;
 
     try {
-      const response = await this.client.send({
+
+      // Only an explicit boolean true confirms acceptance by the provider.
+      const response: { success?: unknown } = await this.client.send({
         from: { email: this.from },
         to: [{ email: this.to }],
         reply_to: { email: from },
@@ -47,26 +51,31 @@ export class MailService {
       if (response?.success === true) {
         return;
       }
+
     } catch (error: unknown) {
+
       // SDK errors can include the token and message in their cause. Keep only status.
       code = providerStatus(error);
     }
 
     this.logger.error('Support email delivery failed', { code });
+
     throw new BadGatewayException('Unable to send support email');
   }
 }
 
 function escapeHtml(value: string): string {
+
   return value
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
-    .replaceAll('\'', '&#39;');
+    .replaceAll("'", '&#39;');
 }
 
 function providerStatus(error: unknown): number | undefined {
+
   // Mailtrap wraps the HTTP error in Error.cause.
   if (!(error instanceof Error) || !error.cause || typeof error.cause !== 'object') {
     return undefined;
@@ -77,11 +86,13 @@ function providerStatus(error: unknown): number | undefined {
   }
 
   const response = error.cause.response;
+
   if (!response || typeof response !== 'object' || !('status' in response)) {
     return undefined;
   }
 
   const status = response.status;
+
   return typeof status === 'number' && Number.isInteger(status) && status >= 300 && status <= 599
     ? status
     : undefined;

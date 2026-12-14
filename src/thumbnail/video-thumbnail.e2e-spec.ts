@@ -1,5 +1,5 @@
-import { Logger } from '@nestjs/common';
 import type { INestApplication } from '@nestjs/common';
+import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { execFile } from 'node:child_process';

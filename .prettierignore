@@ -1,0 +1,15 @@
+# Tests get the normal lint checks without formatting changes.
+*.spec.*
+*.e2e-spec.*
+*.test.*
+test/
+tests/
+__tests__/
+fixtures/
+
+# Generated or locally managed files
+coverage/
+dist/
+.tmp/
+uploads/
+package-lock.json

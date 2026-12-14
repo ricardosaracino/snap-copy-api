@@ -38,17 +38,28 @@ describe('upload and preview coordination', () => {
   }
 
   async function incoming(contents: Buffer): Promise<Express.Multer.File> {
-    const destination = join(root, '.incoming', randomUUID());
+    const destination = join(root, '.incoming');
     await mkdir(destination, { recursive: true });
-    const path = join(destination, encFilename);
+    const temporary = randomUUID();
+    const path = join(destination, temporary);
     await writeFile(path, contents);
     return {
-      filename: encFilename,
+      filename: temporary,
       originalname: filename,
       path,
       destination,
     } as Express.Multer.File;
   }
+
+  it('cleans a rejected upload without removing another staged file', async () => {
+    const pending = await incoming(Buffer.from('pending'));
+    const rejected = await incoming(Buffer.from('rejected'));
+
+    await expect(uploads.saveFile('', rejected)).rejects.toThrow(
+      'Invalid Base64URL storage name',
+    );
+    expect(await readdir(pending.destination)).toEqual([pending.filename]);
+  });
 
   it('publishes matching originals and previews for concurrent same-name uploads', async () => {
     const first = await incoming(await png('red'));
@@ -61,7 +72,7 @@ describe('upload and preview coordination', () => {
     expect(await readFile(path)).toEqual(contents);
     const previews = await thumbnails.render(path);
     for (const variant of ['small', 'large'] as const) {
-      expect((await thumbnails.get(uuid, encFilename, variant)).data).toEqual(
+      expect(await thumbnails.get(uuid, encFilename, variant)).toEqual(
         previews![variant],
       );
     }
@@ -85,32 +96,25 @@ describe('upload and preview coordination', () => {
     release.resolve();
     await Promise.all([uploading, deleting]);
     await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(await thumbnails.url(uuid, encFilename)).toBeNull();
-    expect(await thumbnails.url(uuid, encFilename, 'large')).toBeNull();
+    expect(await thumbnails.listUrls(uuid, [encFilename])).toEqual(new Map());
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
   });
 
   it('preserves the prior upload on rendering I/O failure, cleans staging, and releases the queue', async () => {
     const contents = await png('red');
     await uploads.saveFile(uuid, await incoming(contents));
-    const oldUrl = await thumbnails.url(uuid, encFilename);
-    const oldThumbnail = (await thumbnails.get(uuid, encFilename)).data;
-    const oldLargeUrl = await thumbnails.url(uuid, encFilename, 'large');
-    const oldLargeThumbnail = (
-      await thumbnails.get(uuid, encFilename, 'large')
-    ).data;
+    const oldUrls = await thumbnails.listUrls(uuid, [encFilename]);
+    const oldThumbnail = await thumbnails.get(uuid, encFilename);
+    const oldLargeThumbnail = await thumbnails.get(uuid, encFilename, 'large');
     const failure = Object.assign(new Error('disk error'), { code: 'EIO' });
     vi.spyOn(thumbnails, 'render').mockRejectedValueOnce(failure);
     await expect(
       uploads.saveFile(uuid, await incoming(await png('blue'))),
     ).rejects.toBe(failure);
     expect(await readFile(path)).toEqual(contents);
-    expect(await thumbnails.url(uuid, encFilename)).toBe(oldUrl);
-    expect((await thumbnails.get(uuid, encFilename)).data).toEqual(
-      oldThumbnail,
-    );
-    expect(await thumbnails.url(uuid, encFilename, 'large')).toBe(oldLargeUrl);
-    expect((await thumbnails.get(uuid, encFilename, 'large')).data).toEqual(
+    expect(await thumbnails.listUrls(uuid, [encFilename])).toEqual(oldUrls);
+    expect(await thumbnails.get(uuid, encFilename)).toEqual(oldThumbnail);
+    expect(await thumbnails.get(uuid, encFilename, 'large')).toEqual(
       oldLargeThumbnail,
     );
     expect(await readdir(join(root, '.incoming'))).toEqual([]);

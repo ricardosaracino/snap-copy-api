@@ -2,7 +2,6 @@ import type { INestApplication } from '@nestjs/common';
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
-import type { MailContent } from 'mailtrap';
 import { MailtrapClient } from 'mailtrap';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -33,7 +32,9 @@ describe('MailController (e2e)', () => {
   });
 
   beforeEach(() => {
-    send.mockReset().mockResolvedValue({ success: true, message_ids: ['test-message-id'] });
+    send
+      .mockReset()
+      .mockResolvedValue({ success: true, message_ids: ['test-message-id'] });
   });
 
   afterEach(() => {
@@ -45,6 +46,15 @@ describe('MailController (e2e)', () => {
     expect(dirname(directory)).toBe(resolve(tmpdir()));
     await rm(directory, { recursive: true, force: true });
   });
+
+  function sentMail() {
+    expect(send).toHaveBeenCalledOnce();
+    const [mail] = send.mock.calls[0];
+    assert('subject' in mail);
+    assert('html' in mail && typeof mail.html === 'string');
+    assert('text' in mail && typeof mail.text === 'string');
+    return { ...mail, html: mail.html, text: mail.text };
+  }
 
   it('sends a support email with fixed headers and the submitted Reply-To', async () => {
     await request(app.getHttpServer())
@@ -60,8 +70,7 @@ describe('MailController (e2e)', () => {
       })
       .expect(200, { sent: true });
 
-    expect(send).toHaveBeenCalledTimes(1);
-    const mail = send.mock.calls[0][0] as MailContent;
+    const mail = sentMail();
     expect(mail).toEqual({
       from: { email: 'notifications@example.com' },
       to: [{ email: 'support@example.com' }],
@@ -73,12 +82,13 @@ describe('MailController (e2e)', () => {
     expect(mail.html).toContain('font-family: Arial, Helvetica, sans-serif;');
     expect(mail.html).toContain(`<strong>From:</strong> ${input.from}`);
     expect(mail.html).toContain(`<strong>Subject:</strong> ${input.subject}`);
-    expect(String(mail.html).indexOf('<strong>Subject:</strong>')).toBeLessThan(
-      String(mail.html).indexOf(input.body),
+    expect(mail.html.indexOf('<strong>Subject:</strong>')).toBeLessThan(
+      mail.html.indexOf(input.body),
     );
   });
 
   it('escapes submitted HTML and preserves whitespace and line breaks', async () => {
+    // language=TEXT
     const subject = '<img src="x" onerror="alert(1)"> & support';
     const body =
       '  First line\r\n\r\n<script>alert("x")</script> & \'text\'\rLast\n  ';
@@ -87,13 +97,12 @@ describe('MailController (e2e)', () => {
       .send({ ...input, subject, body })
       .expect(200, { sent: true });
 
-    expect(send).toHaveBeenCalledTimes(1);
-    const mail = send.mock.calls[0][0] as MailContent;
+    const mail = sentMail();
     expect(mail.subject).toBe('Snap Copy support request');
     expect(mail.html).toContain(
-      '&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; support',
+      '&lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt; &amp; support',
     );
-    expect(String(mail.html).replace(/<br\s*\/?>/g, '\n')).toContain(
+    expect(mail.html.replace(/<br\s*\/?>/g, '\n')).toContain(
       '  First line\n\n&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;text&#39;\nLast\n  ',
     );
     expect(mail.html).not.toMatch(/<script|<img/i);
@@ -144,30 +153,45 @@ describe('MailController (e2e)', () => {
   });
 
   it.each([
-    { failure: 'provider rejection', cause: { response: { status: 503 } }, code: 503 },
-    { failure: 'network timeout', cause: { code: 'ETIMEDOUT' }, code: undefined },
-  ])('returns a generic 502 after a single $failure', async ({ cause, code }) => {
-    const log = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {
-    });
-    send.mockRejectedValueOnce(new Error('Private provider detail', {
-      cause: {
-        ...cause,
-        config: {
-          headers: { Authorization: 'Bearer private-mailtrap-token' },
-          data: 'Private submitted body',
-        },
-      },
-    }));
+    {
+      failure: 'provider rejection',
+      cause: { response: { status: 503 } },
+      code: 503,
+    },
+    {
+      failure: 'network timeout',
+      cause: { code: 'ETIMEDOUT' },
+      code: undefined,
+    },
+  ])(
+    'returns a generic 502 after a single $failure',
+    async ({ cause, code }) => {
+      const log = vi
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => {
+        });
+      send.mockRejectedValueOnce(
+        new Error('Private provider detail', {
+          cause: {
+            ...cause,
+            config: {
+              headers: { Authorization: 'Bearer private-mailtrap-token' },
+              data: 'Private submitted body',
+            },
+          },
+        }),
+      );
 
-    await request(app.getHttpServer()).post('/mail').send(input).expect(502, {
-      statusCode: 502,
-      message: 'Unable to send support email',
-      error: 'Bad Gateway',
-    });
+      await request(app.getHttpServer()).post('/mail').send(input).expect(502, {
+        statusCode: 502,
+        message: 'Unable to send support email',
+        error: 'Bad Gateway',
+      });
 
-    expect(send).toHaveBeenCalledTimes(1);
-    expect(log.mock.calls).toEqual([
-      ['Support email delivery failed', { code }],
-    ]);
-  });
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(log.mock.calls).toEqual([
+        ['Support email delivery failed', { code }],
+      ]);
+    },
+  );
 });

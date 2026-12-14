@@ -1,11 +1,19 @@
 import { NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { fileTypeFromFile } from 'file-type';
+import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import sharp from 'sharp';
 import { ThumbnailService } from './thumbnail.service.js';
 import { VideoFrameService } from './video-frame.service.js';
+
+vi.mock('file-type', { spy: true });
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return { ...fs, createReadStream: vi.fn(fs.createReadStream) };
+});
 
 describe('ThumbnailService', () => {
   let root: string;
@@ -18,6 +26,7 @@ describe('ThumbnailService', () => {
   });
 
   afterEach(async () => {
+    vi.resetAllMocks();
     expect(dirname(root)).toBe(resolve(tmpdir()));
     await rm(root, { recursive: true, force: true });
   });
@@ -130,6 +139,29 @@ describe('ThumbnailService', () => {
     );
   });
 
+  it('skips malformed content but propagates storage errors during detection', async () => {
+    const detect = vi.mocked(fileTypeFromFile);
+    detect.mockRejectedValueOnce(new Error('End of stream'));
+    expect(await thumbnails.render('malformed')).toBeNull();
+
+    const failure = Object.assign(new Error('disk failure'), { code: 'EIO' });
+    detect.mockRejectedValueOnce(failure);
+    await expect(thumbnails.render('unreadable')).rejects.toBe(failure);
+  });
+
+  it('shares a single input stream across both WebP sizes', async () => {
+    const path = join(root, 'input');
+    await sharp({
+      create: { width: 800, height: 400, channels: 3, background: 'red' },
+    })
+      .png()
+      .toFile(path);
+    const previews = await thumbnails.render(path);
+    expect(createReadStream).toHaveBeenCalledExactlyOnceWith(path);
+    expect(previews?.small).toBeInstanceOf(Buffer);
+    expect(previews?.large).toBeInstanceOf(Buffer);
+  });
+
   it('ignores unfinished preview files and requires an existing original', async () => {
     const uuid = 'group';
     const encFilename = Buffer.from('photo.png').toString('base64url');
@@ -141,8 +173,8 @@ describe('ThumbnailService', () => {
     );
     await mkdir(directory, { recursive: true });
     await writeFile(join(directory, 'incomplete.tmp'), 'incomplete');
-    expect(await thumbnails.url(uuid, encFilename)).toBeNull();
-    expect(await thumbnails.url(uuid, encFilename, 'large')).toBeNull();
+    const urls = await thumbnails.listUrls(uuid, [encFilename]);
+    expect(urls.get(encFilename)).toEqual({ small: null, large: null });
     await thumbnails.publish(uuid, encFilename, {
       small: Buffer.from('small preview'),
       large: Buffer.from('large preview'),
@@ -172,7 +204,8 @@ describe('ThumbnailService', () => {
         join(root, '.thumbnails', encodedUuid, encFilename, previewFilename),
         { recursive: true },
       );
-      expect(await thumbnails.url(uuid, encFilename, variant)).toBeNull();
+      const urls = await thumbnails.listUrls(uuid, [encFilename]);
+      expect(urls.get(encFilename)?.[variant]).toBeNull();
       await expect(thumbnails.get(uuid, encFilename, variant)).rejects.toThrow(
         'Thumbnail not found',
       );
@@ -198,8 +231,7 @@ describe('ThumbnailService', () => {
       }),
     ).rejects.toHaveProperty('code');
 
-    expect(await thumbnails.url(uuid, encFilename)).toBeNull();
-    expect(await thumbnails.url(uuid, encFilename, 'large')).toBeNull();
+    expect(await thumbnails.listUrls(uuid, [encFilename])).toEqual(new Map());
     await expect(readdir(directory)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

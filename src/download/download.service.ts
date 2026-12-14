@@ -1,11 +1,23 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+
 import { readdir, stat } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
-import { ignoreMissing, streamRegularFile } from '../common/file-system.js';
-import type { FileListItemDto } from '../common/file.dto.js';
-import { decodeFilename, decodeStorageName, storageDirectory } from '../common/storage-name.js';
+import { join } from 'node:path';
+
+import { forEachInBatches, ignoreMissing, streamRegularFile } from '../common/file-system.js';
+import type { FileListItemDto, FileResponseDto } from '../common/file.dto.js';
+import {
+  decodeFilename,
+  decodeStorageName,
+  storageDirectory,
+  uploadRoot,
+} from '../common/storage-name.js';
 import { ThumbnailService } from '../thumbnail/thumbnail.service.js';
+
+interface StoredFile extends FileResponseDto {
+  size: number;
+  createdAt: number;
+}
 
 @Injectable()
 export class DownloadService {
@@ -16,60 +28,86 @@ export class DownloadService {
     config: ConfigService,
     private readonly thumbnails: ThumbnailService,
   ) {
-    this.root = resolve(config.get<string>('UPLOAD_DIR', './uploads'));
+
+    this.root = uploadRoot(config);
   }
 
   async listFiles(uuid: string): Promise<FileListItemDto[]> {
 
     const directory = storageDirectory(this.root, uuid);
 
-    const entries = await readdir(directory, { withFileTypes: true }).catch(
-      ignoreMissing,
+    const entries = await readdir(directory, { withFileTypes: true }).catch(ignoreMissing);
+
+    const files: StoredFile[] = [];
+
+    await forEachInBatches(entries ?? [], async (entry) => {
+
+      if (!entry.isFile()) {
+        return;
+      }
+
+      const encFilename = entry.name;
+
+      const filename = decodeStorageName(encFilename);
+
+      if (filename === undefined) {
+        return;
+      }
+
+      const metadata = await stat(join(directory, encFilename)).catch(ignoreMissing);
+
+      if (!metadata?.isFile()) {
+        return;
+      }
+
+      files.push({
+        encFilename,
+        filename,
+        size: metadata.size,
+        createdAt: metadata.birthtimeMs,
+      });
+    });
+
+    if (!files.length) {
+      return [];
+    }
+
+    const previews = await this.thumbnails.listUrls(
+      uuid,
+      files.map((file) => file.encFilename),
     );
 
-    const encFilenames = (entries ?? [])
-      .filter(
-        (entry) =>
-          entry.isFile() && decodeStorageName(entry.name) !== undefined,
-      )
-      .map((entry) => entry.name)
-      .sort();
+    files.sort((a, b) => {
 
-    const files = await Promise.all(
-      encFilenames.map(async (encFilename) => {
-        const metadata = await stat(join(directory, encFilename)).catch(
-          ignoreMissing,
-        );
-        if (!metadata?.isFile()) {
-          return undefined;
-        }
+      if (a.createdAt !== b.createdAt) {
+        return a.createdAt - b.createdAt;
+      }
 
-        const [thumbnailUrl, thumbnailLargeUrl] = await Promise.all([
-          this.thumbnails.url(uuid, encFilename),
-          this.thumbnails.url(uuid, encFilename, 'large'),
-        ]);
+      if (a.encFilename === b.encFilename) {
+        return 0;
+      }
 
-        return {
-          createdAt: metadata.birthtimeMs,
-          file: {
-            encFilename,
-            filename: decodeFilename(encFilename),
-            size: metadata.size,
-            thumbnailUrl,
-            thumbnailLargeUrl,
-          },
-        };
-      }),
-    );
+      return a.encFilename < b.encFilename ? -1 : 1;
+    });
 
-    return files
-      .filter((file) => file !== undefined)
-      .sort((left, right) => left.createdAt - right.createdAt)
-      .map(({ file }) => file);
+    return files.map(({ encFilename, filename, size }) => {
+
+      const urls = previews.get(encFilename);
+
+      return {
+        encFilename,
+        filename,
+        size,
+        thumbnailUrl: urls?.small ?? null,
+        thumbnailLargeUrl: urls?.large ?? null,
+      };
+    });
   }
 
   async getFile(uuid: string, encFilename: string) {
+
     const filename = decodeFilename(encFilename);
+
     const path = join(storageDirectory(this.root, uuid), encFilename);
 
     // Open and validate before streaming, preserving JSON errors for missing files.

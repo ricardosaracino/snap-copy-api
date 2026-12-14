@@ -1,4 +1,5 @@
 openapi: 3.0.3
+
 info:
   title: Snap Copy API
   version: 1.0.1
@@ -19,15 +20,20 @@ info:
     The API requires no authentication. Configure the generated client's base
     URL for the deployment. Browser clients need a same-origin deployment or
     a development/reverse proxy because the server does not enable CORS.
+
 servers:
   - url: http://localhost:3000
     description: Local development; override the client base URL for other deployments.
+
 security: [ ]
+
 tags:
   - name: Files
     description: Upload, list, preview, download, and delete files for a grouping identifier.
+
   - name: Support
     description: Send a support request to the configured support email address.
+
 paths:
   /mail:
     post:
@@ -46,6 +52,7 @@ paths:
 
         Makes one Mailtrap API send attempt and returns success after Mailtrap accepts
         the email; this does not confirm inbox delivery. Requires no authentication.
+
       requestBody:
         required: true
         content:
@@ -56,6 +63,7 @@ paths:
               from: user@example.com
               subject: Upload issue
               body: "My upload failed.\nPlease help."
+
       responses:
         '200':
           description: Mailtrap accepted the support email.
@@ -65,6 +73,7 @@ paths:
                 $ref: '#/components/schemas/SendSupportEmailResponse'
               example:
                 sent: true
+
         '400':
           description: Missing or invalid from, subject, or body.
           content:
@@ -75,6 +84,7 @@ paths:
                 statusCode: 400
                 message: 'from: Invalid email address'
                 error: Bad Request
+
         '502':
           description: The Mailtrap API send attempt failed.
           content:
@@ -85,8 +95,10 @@ paths:
                 statusCode: 502
                 message: Unable to send support email
                 error: Bad Gateway
+
         '500':
           $ref: '#/components/responses/InternalServerError'
+
   /upload/{uuid}:
     post:
       tags:
@@ -110,14 +122,17 @@ paths:
         still allow successful uploads without previews. Replacing a file removes
         both obsolete previews. Original bytes are preserved; storage I/O errors
         still fail the request.
+
       parameters:
         - $ref: '#/components/parameters/Uuid'
+
       requestBody:
         required: true
         content:
           multipart/form-data:
             schema:
               $ref: '#/components/schemas/UploadFileRequest'
+
       responses:
         '200':
           description: File saved successfully, including when replacing an existing file.
@@ -128,10 +143,13 @@ paths:
               example:
                 encFilename: cmVwb3J0LnBkZg
                 filename: report.pdf
+
         '400':
           $ref: '#/components/responses/UploadBadRequest'
+
         '500':
           $ref: '#/components/responses/InternalServerError'
+
   /upload/{uuid}/{encFilename}:
     delete:
       tags:
@@ -146,18 +164,24 @@ paths:
         Returns 204 with no response body only after the file is removed.
         A missing file, including a repeated deletion, returns 404. An encFilename
         identifying a directory also returns 404; directories are not deleted.
+
       parameters:
         - $ref: '#/components/parameters/Uuid'
         - $ref: '#/components/parameters/EncFilename'
+
       responses:
         '204':
           description: File deleted successfully; no response body.
+
         '400':
           $ref: '#/components/responses/InvalidEncFilename'
+
         '404':
           $ref: '#/components/responses/FileNotFound'
+
         '500':
           $ref: '#/components/responses/InternalServerError'
+
   /download/{uuid}:
     get:
       tags:
@@ -179,8 +203,10 @@ paths:
         selects the preview up to 768 by 768 pixels, intended for Android.
         Each URL is null when its preview is unavailable. Preview URLs remain
         the same when a file is overwritten and always serve the current preview.
+
       parameters:
         - $ref: '#/components/parameters/Uuid'
+
       responses:
         '200':
           description: Sorted file entries, or an empty array when no files are available.
@@ -202,8 +228,10 @@ paths:
                   summary: Missing or empty directory
                   value:
                     files: [ ]
+
         '500':
           $ref: '#/components/responses/InternalServerError'
+
   /download/{uuid}/{encFilename}:
     get:
       tags:
@@ -220,9 +248,11 @@ paths:
         The Content-Disposition header supplies the attachment name and
         supports Unicode names through filename*. Error responses use
         application/json rather than the successful response's binary format.
+
       parameters:
         - $ref: '#/components/parameters/Uuid'
         - $ref: '#/components/parameters/EncFilename'
+
       responses:
         '200':
           description: The original file bytes.
@@ -244,12 +274,16 @@ paths:
               schema:
                 type: string
                 format: binary
+
         '400':
           $ref: '#/components/responses/InvalidEncFilename'
+
         '404':
           $ref: '#/components/responses/FileNotFound'
+
         '500':
           $ref: '#/components/responses/InternalServerError'
+
   /thumbnail/{uuid}/{encFilename}:
     get:
       tags:
@@ -268,9 +302,11 @@ paths:
         A missing original or preview returns 404. This endpoint never renders
         previews on demand. Responses use Cache-Control: no-store because files
         are short lived. Each successful request returns the current preview.
+
       parameters:
         - $ref: '#/components/parameters/Uuid'
         - $ref: '#/components/parameters/EncFilename'
+
       responses:
         '200':
           description: The thumbnail bytes.
@@ -288,8 +324,10 @@ paths:
               schema:
                 type: string
                 format: binary
+
         '400':
           $ref: '#/components/responses/InvalidEncFilename'
+
         '404':
           description: The original or preview is unavailable.
           content:
@@ -300,8 +338,10 @@ paths:
                 statusCode: 404
                 message: Thumbnail not found
                 error: Not Found
+
         '500':
           $ref: '#/components/responses/InternalServerError'
+
   /thumbnail/large/{uuid}/{encFilename}:
     get:
       tags:
@@ -321,9 +361,11 @@ paths:
         A missing original or preview returns 404. This endpoint never renders
         previews on demand. Responses use Cache-Control: no-store because files
         are short lived. Each successful request returns the current preview.
+
       parameters:
         - $ref: '#/components/parameters/Uuid'
         - $ref: '#/components/parameters/EncFilename'
+
       responses:
         '200':
           description: The large thumbnail bytes.
@@ -341,8 +383,10 @@ paths:
               schema:
                 type: string
                 format: binary
+
         '400':
           $ref: '#/components/responses/InvalidEncFilename'
+
         '404':
           description: The original or preview is unavailable.
           content:
@@ -353,8 +397,10 @@ paths:
                 statusCode: 404
                 message: Thumbnail not found
                 error: Not Found
+
         '500':
           $ref: '#/components/responses/InternalServerError'
+
 components:
   parameters:
     Uuid:
@@ -369,6 +415,7 @@ components:
         type: string
         minLength: 1
       example: your-uuid
+
     EncFilename:
       name: encFilename
       in: path
@@ -376,6 +423,7 @@ components:
       description: encFilename token returned by uploadFile or listFiles, used without further Base64URL encoding.
       schema:
         $ref: '#/components/schemas/EncFilename'
+
   schemas:
     SendSupportEmailRequest:
       type: object
@@ -401,6 +449,7 @@ components:
           pattern: '\S'
           description: Nonblank raw text; whitespace and line breaks are preserved in the HTML and plain-text email bodies.
           example: "My upload failed.\nPlease help."
+
     SendSupportEmailResponse:
       type: object
       required:
@@ -410,6 +459,7 @@ components:
           type: boolean
           enum: [ true ]
           description: Mailtrap accepted the support email.
+
     EncFilename:
       type: string
       minLength: 1
@@ -420,6 +470,7 @@ components:
         round trip, not just matching the alphabet. Treat this value as an
         opaque token when calling the API.
       example: cmVwb3J0LnBkZg
+
     UploadFileRequest:
       type: object
       required:
@@ -429,6 +480,7 @@ components:
           type: string
           format: binary
           description: One file's raw bytes, with its original filename in the multipart part.
+
     UploadFileResponse:
       type: object
       required:
@@ -441,6 +493,7 @@ components:
           type: string
           description: Original UTF-8 filename, including its extension.
           example: photo.png
+
     FileListItem:
       type: object
       required:
@@ -472,6 +525,7 @@ components:
           nullable: true
           description: Stable API-origin-relative URL for the current preview up to 768 by 768 pixels, intended for Android; null when unavailable.
           example: /thumbnail/large/your-uuid/cGhvdG8ucG5n
+
     ListFilesResponse:
       type: object
       required:
@@ -482,6 +536,7 @@ components:
           description: File entries sorted by filesystem creation time, oldest first, with encFilename breaking ties; empty if the directory is missing or empty.
           items:
             $ref: '#/components/schemas/FileListItem'
+
     ApiError:
       type: object
       required:
@@ -498,6 +553,7 @@ components:
         error:
           type: string
           description: HTTP error label when provided; unexpected server errors may omit it.
+
   responses:
     UploadBadRequest:
       description: The required file was omitted or the multipart upload was rejected.
@@ -512,6 +568,7 @@ components:
                 statusCode: 400
                 message: File is required
                 error: Bad Request
+
     InvalidEncFilename:
       description: The encFilename token is not canonical UTF-8 Base64URL.
       content:
@@ -522,6 +579,7 @@ components:
             statusCode: 400
             message: Invalid Base64URL encFilename
             error: Bad Request
+
     FileNotFound:
       description: The UUID directory or file is missing, or the token does not identify a regular file.
       content:
@@ -532,6 +590,7 @@ components:
             statusCode: 404
             message: File not found
             error: Not Found
+
     InternalServerError:
       description: An unexpected server error occurred before the response was sent.
       content:

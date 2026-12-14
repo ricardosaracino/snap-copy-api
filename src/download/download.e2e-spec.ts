@@ -42,6 +42,12 @@ describe('DownloadController (e2e)', () => {
     return encFilename;
   }
 
+  async function expectSingleFile(endpoint: string, encFilename: string, size: number) {
+    await request(app.getHttpServer())
+      .get(endpoint)
+      .expect(200, { files: [listItem(encFilename, size)] });
+  }
+
   it('lists regular files belonging to the supplied identifier', async () => {
     const uuid = 'group name.v1';
     const encodedUuid = Buffer.from(uuid, 'utf8').toString('base64url');
@@ -105,9 +111,7 @@ describe('DownloadController (e2e)', () => {
       );
 
     expect(response.body).toEqual(contents);
-    await request(app.getHttpServer())
-      .get('/download/arbitrary-uuid')
-      .expect(200, { files: [listItem(encFilename, contents.length)] });
+    await expectSingleFile('/download/arbitrary-uuid', encFilename, contents.length);
     await request(app.getHttpServer())
       .get(`/download/other-uuid/${encFilename}`)
       .expect(404);
@@ -124,14 +128,10 @@ describe('DownloadController (e2e)', () => {
       Buffer.from('first'),
     );
 
-    await request(app.getHttpServer())
-      .get(endpoint)
-      .expect(200, { files: [listItem(encFilename, 5)] });
+    await expectSingleFile(endpoint, encFilename, 5);
     await upload(uuid, originalFilename, contents);
 
-    await request(app.getHttpServer())
-      .get(endpoint)
-      .expect(200, { files: [listItem(encFilename, contents.length)] });
+    await expectSingleFile(endpoint, encFilename, contents.length);
     const response = await request(app.getHttpServer())
       .get(`${endpoint}/${encFilename}`)
       .expect(200);
@@ -238,9 +238,7 @@ describe('DownloadController (e2e)', () => {
 
     const contents = Buffer.from('encoded entry contents');
     await writeFile(join(uploadDirectory, encodedUuid, encFilename), contents);
-    await request(app.getHttpServer())
-      .get(endpoint)
-      .expect(200, { files: [listItem(encFilename, contents.length)] });
+    await expectSingleFile(endpoint, encFilename, contents.length);
     const response = await request(app.getHttpServer())
       .get(`${endpoint}/${encFilename}`)
       .expect(200)
@@ -277,9 +275,7 @@ describe('DownloadController (e2e)', () => {
 
       const contents = Buffer.from('inside storage');
       const encFilename = await upload(uuid, 'sample.txt', contents);
-      await request(app.getHttpServer())
-        .get(endpoint)
-        .expect(200, { files: [listItem(encFilename, contents.length)] });
+      await expectSingleFile(endpoint, encFilename, contents.length);
       const response = await request(app.getHttpServer())
         .get(`${endpoint}/${encFilename}`)
         .expect(200);

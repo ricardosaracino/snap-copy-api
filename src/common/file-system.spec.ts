@@ -1,7 +1,7 @@
 import { NotFoundException } from '@nestjs/common';
 import type { FileHandle } from 'node:fs/promises';
 import { open } from 'node:fs/promises';
-import { openRegularFile, streamRegularFile } from './file-system.js';
+import { streamRegularFile } from './file-system.js';
 
 vi.mock('node:fs/promises', () => ({ open: vi.fn() }));
 
@@ -25,7 +25,7 @@ describe('file access error handling', () => {
     vi.mocked(open).mockRejectedValue(
       Object.assign(new Error('missing'), { code }),
     );
-    await expect(openRegularFile('file')).rejects.toThrow(NotFoundException);
+    await expect(streamRegularFile('file')).rejects.toThrow(NotFoundException);
   });
 
   it('closes the opened handle before rejecting a directory', async () => {

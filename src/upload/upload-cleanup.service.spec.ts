@@ -1,8 +1,8 @@
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, parse } from 'node:path';
 import type { MockInstance } from 'vitest';
 import { UploadCleanupService } from './upload-cleanup.service.js';
 
@@ -12,12 +12,13 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     ...actual,
     readdir: vi.fn(actual.readdir),
     rm: vi.fn(actual.rm),
-    stat: vi.fn(actual.stat),
+    lstat: vi.fn(actual.lstat),
   };
 });
 
 const filesystem =
   await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+const tempRoot = await realpath(tmpdir());
 
 describe('upload cleanup', () => {
   const hour = 60 * 60_000;
@@ -27,7 +28,7 @@ describe('upload cleanup', () => {
   let errorLog: MockInstance<Logger['error']>;
 
   beforeEach(async () => {
-    root = await mkdtemp(join(tmpdir(), 'snap-copy-cleanup-'));
+    root = await mkdtemp(join(tempRoot, 'snap-copy-cleanup-'));
     now = Math.floor(Date.now() / 1000) * 1000;
     vi.spyOn(Date, 'now').mockReturnValue(now);
     errorLog = vi
@@ -41,7 +42,7 @@ describe('upload cleanup', () => {
     vi.resetAllMocks();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
-    expect(dirname(root)).toBe(resolve(tmpdir()));
+    expect(dirname(root)).toBe(tempRoot);
     expect(basename(root)).toMatch(/^snap-copy-cleanup-/);
     await filesystem.rm(root, { recursive: true, force: true });
   });
@@ -184,14 +185,68 @@ describe('upload cleanup', () => {
     expect(errorLog).not.toHaveBeenCalled();
   });
 
+  it.each(['', '  ', '.', '..', process.cwd(), parse(process.cwd()).root])(
+    'refuses unsafe UPLOAD_DIR %j before cleanup can run',
+    (path) => {
+      expect(
+        () => new UploadCleanupService(new ConfigService({ UPLOAD_DIR: path })),
+      ).toThrow('UPLOAD_DIR');
+    },
+  );
+
+  it('does not follow directory links at or below the upload root', async () => {
+    const uploads = await directory('uploads');
+    const target = await directory('outside');
+    const protectedFile = await file(join('outside', 'keep.txt'), hour);
+    const link = join(uploads, 'link');
+    await symlink(target, link, 'junction');
+    await file(join('uploads', 'expired.txt'), hour);
+
+    for (const path of [uploads, link]) {
+      const service = new UploadCleanupService(
+        new ConfigService({ UPLOAD_DIR: path }),
+      );
+      await service.cleanup();
+      expect(await readFile(protectedFile, 'utf8')).toBe('contents');
+    }
+    expect(await readdir(uploads)).toEqual(['link']);
+    expect(errorLog).not.toHaveBeenCalled();
+  });
+
+  it('skips a parent replaced by a directory link between sweeps', async () => {
+    const parent = await directory('storage');
+    const uploads = join(parent, 'uploads');
+    const service = new UploadCleanupService(
+      new ConfigService({ UPLOAD_DIR: uploads }),
+    );
+    await file(join('storage', 'uploads', 'expired.txt'), hour);
+    await service.cleanup();
+    expect(await readdir(uploads)).toEqual([]);
+
+    const target = await directory('outside');
+    const protectedFile = await file(
+      join('outside', 'uploads', 'keep.txt'),
+      hour,
+    );
+    await rename(parent, join(root, 'original'));
+    await symlink(target, parent, 'junction');
+
+    await service.cleanup();
+
+    expect(await readFile(protectedFile, 'utf8')).toBe('contents');
+    expect(errorLog).not.toHaveBeenCalled();
+  });
+
   it.each(['ENOENT', 'ENOTDIR'])(
     'ignores %s when an entry disappears during a sweep',
     async (code) => {
       const path = await file('disappearing.txt', hour);
-      vi.mocked(stat).mockImplementationOnce(async () => {
-        await filesystem.unlink(path);
-        throw Object.assign(new Error('entry disappeared'), { code });
-      });
+      vi.mocked(lstat)
+        .mockImplementationOnce(filesystem.lstat)
+        .mockImplementationOnce(async () => {
+          await filesystem.unlink(path);
+          throw Object.assign(new Error('entry disappeared'), { code });
+        });
 
       await expect(cleanup.cleanup()).resolves.toBeUndefined();
 
@@ -200,7 +255,7 @@ describe('upload cleanup', () => {
     },
   );
 
-  it.each(['stat', 'rm'] as const)(
+  it.each(['lstat', 'rm'] as const)(
     'logs a %s failure, continues with other entries, and retries on the next sweep',
     async (operation) => {
       await file('first.txt', hour);
@@ -208,7 +263,8 @@ describe('upload cleanup', () => {
       const failure = Object.assign(new Error('access denied'), {
         code: 'EACCES',
       });
-      vi.mocked(operation === 'stat' ? stat : rm).mockRejectedValueOnce(
+      vi.mocked(lstat).mockImplementationOnce(filesystem.lstat);
+      vi.mocked(operation === 'lstat' ? lstat : rm).mockRejectedValueOnce(
         failure,
       );
 

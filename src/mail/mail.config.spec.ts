@@ -10,7 +10,6 @@ describe('mail configuration', () => {
 
   beforeEach(() => {
     vi.stubEnv('MAILTRAP_API_TOKEN', 'test-mailtrap-token');
-    vi.stubEnv('SMTP_URL', undefined);
     vi.stubEnv('MAIL_FROM', 'notifications@example.com');
     vi.stubEnv('MAIL_TO', 'support@example.com');
     vi.stubEnv('MAIL_SUBJECT', undefined);
@@ -36,9 +35,9 @@ describe('mail configuration', () => {
   }
 
   it('starts without contacting Mailtrap and defaults the static subject', async () => {
-    const send = vi.spyOn(MailtrapClient.prototype, 'send').mockRejectedValue(
-      new Error('Startup must not send mail'),
-    );
+    const send = vi
+      .spyOn(MailtrapClient.prototype, 'send')
+      .mockRejectedValue(new Error('Startup must not send mail'));
     vi.stubEnv('PORT', '4321');
     await bootstrapMail();
     const app = module!;
@@ -59,7 +58,9 @@ describe('mail configuration', () => {
     await bootstrapMail();
     const app = module!;
     expect(app.get(ConfigService).get('MAIL_SUBJECT')).toBe('Support inbox');
-    expect(app.get(ConfigService).get('MAILTRAP_API_TOKEN')).toBe('test-mailtrap-token');
+    expect(app.get(ConfigService).get('MAILTRAP_API_TOKEN')).toBe(
+      'test-mailtrap-token',
+    );
   });
 
   it.each(['MAILTRAP_API_TOKEN', 'MAIL_FROM', 'MAIL_TO'])(

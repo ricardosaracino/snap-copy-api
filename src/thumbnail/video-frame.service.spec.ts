@@ -1,13 +1,11 @@
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { fileTypeFromFile } from 'file-type';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { VideoFrameService } from './video-frame.service.js';
 
-vi.mock('file-type', () => ({ fileTypeFromFile: vi.fn() }));
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }));
 
 class FakeChild extends EventEmitter {
@@ -17,9 +15,13 @@ class FakeChild extends EventEmitter {
   private finished = false;
 
   close(data?: Buffer, code: number | null = 0): void {
-    if (this.finished) return;
+    if (this.finished) {
+      return;
+    }
     this.finished = true;
-    if (data) this.stdout.write(data);
+    if (data) {
+      this.stdout.write(data);
+    }
     this.stdout.end();
     this.stderr.end();
     this.emit('close', code);
@@ -35,10 +37,6 @@ describe('VideoFrameService', () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
-    vi.mocked(fileTypeFromFile).mockResolvedValue({
-      ext: 'mp4',
-      mime: 'video/mp4',
-    });
     children = [];
     vi.mocked(spawn).mockImplementation(() => {
       const child = new FakeChild();
@@ -53,7 +51,9 @@ describe('VideoFrameService', () => {
 
   afterEach(async () => {
     const closing = service.onModuleDestroy();
-    for (const child of children) child.close(undefined, null);
+    for (const child of children) {
+      child.close(undefined, null);
+    }
     await closing;
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -65,20 +65,23 @@ describe('VideoFrameService', () => {
     expect(children).toHaveLength(count);
   }
 
+  function extractMp4(path = source) {
+    return service.extract(path, 'video/mp4');
+  }
+
   function argument(call: number, name: string): string | undefined {
     const args = vi.mocked(spawn).mock.calls[call][1] as string[];
     return args[args.indexOf(name) + 1];
   }
 
   it.each([
-    ['mp4', 'video/mp4', 'mov'],
-    ['mov', 'video/quicktime', 'mov'],
-    ['webm', 'video/webm', 'matroska'],
+    ['video/mp4', 'mov'],
+    ['video/quicktime', 'mov'],
+    ['video/webm', 'matroska'],
   ] as const)(
     'extracts %s content with fixed arguments, regardless of its filename',
-    async (ext, mime, format) => {
-      vi.mocked(fileTypeFromFile).mockResolvedValue({ ext, mime });
-      const result = service.extract(source);
+    async (mime, format) => {
+      const result = service.extract(source, mime);
       await started(1);
       expect(spawn).toHaveBeenCalledWith(
         'custom ffmpeg.exe',
@@ -100,33 +103,16 @@ describe('VideoFrameService', () => {
     },
   );
 
-  it.each([
-    undefined,
-    { ext: 'pdf', mime: 'application/pdf' },
-    { ext: 'm4a', mime: 'audio/x-m4a' },
-    { ext: 'mkv', mime: 'video/x-matroska' },
-  ] as const)(
+  it.each(['application/pdf', 'audio/x-m4a', 'video/x-matroska'] as const)(
     'skips unsupported content without invoking FFmpeg: %j',
-    async (type) => {
-      vi.mocked(fileTypeFromFile).mockResolvedValue(type);
-      expect(await service.extract('misleading.mp4')).toBeNull();
+    async (mime) => {
+      expect(await service.extract('misleading.mp4', mime)).toBeNull();
       expect(spawn).not.toHaveBeenCalled();
     },
   );
 
-  it('skips malformed content but propagates filesystem errors', async () => {
-    vi.mocked(fileTypeFromFile).mockRejectedValueOnce(
-      new Error('End of stream'),
-    );
-    expect(await service.extract(source)).toBeNull();
-    const failure = Object.assign(new Error('disk failure'), { code: 'EIO' });
-    vi.mocked(fileTypeFromFile).mockRejectedValueOnce(failure);
-    await expect(service.extract(source)).rejects.toBe(failure);
-    expect(spawn).not.toHaveBeenCalled();
-  });
-
   it('falls back once to the first frame when seeking produces no frame', async () => {
-    const result = service.extract(source);
+    const result = extractMp4();
     await started(1);
     children[0].close();
     await started(2);
@@ -136,7 +122,7 @@ describe('VideoFrameService', () => {
   });
 
   it('returns no preview when neither position produces a frame', async () => {
-    const result = service.extract(source);
+    const result = extractMp4();
     await started(1);
     children[0].close();
     await started(2);
@@ -146,7 +132,7 @@ describe('VideoFrameService', () => {
   });
 
   it('discards partial output on decode failure and does not log diagnostic content', async () => {
-    const result = service.extract(source);
+    const result = extractMp4();
     await started(1);
     children[0].stderr.write('private filename and decoder diagnostics');
     children[0].close(frame, 1);
@@ -160,7 +146,7 @@ describe('VideoFrameService', () => {
 
   it('warns once for a missing executable, keeps accepting work, and can recover', async () => {
     for (let index = 0; index < 2; index++) {
-      const result = service.extract(source);
+      const result = extractMp4();
       await started(index + 1);
       children[index].emit(
         'error',
@@ -170,7 +156,7 @@ describe('VideoFrameService', () => {
       expect(await result).toBeNull();
     }
     expect(warn).toHaveBeenCalledTimes(1);
-    const recovered = service.extract(source);
+    const recovered = extractMp4();
     await started(3);
     children[2].close(frame);
     expect(await recovered).toEqual(frame);
@@ -180,7 +166,7 @@ describe('VideoFrameService', () => {
     vi.mocked(spawn).mockImplementationOnce(() => {
       throw new TypeError('invalid executable');
     });
-    expect(await service.extract(source)).toBeNull();
+    expect(await extractMp4()).toBeNull();
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
@@ -190,7 +176,7 @@ describe('VideoFrameService', () => {
   ] as const)(
     'kills excessive %s output and waits for process closure',
     async (stream, bytes, reason) => {
-      const result = service.extract(source);
+      const result = extractMp4();
       const settled = vi.fn();
       void result.then(settled);
       await started(1);
@@ -207,7 +193,7 @@ describe('VideoFrameService', () => {
   );
 
   it('shares one extraction deadline across the seek and fallback attempts', async () => {
-    const result = service.extract(source);
+    const result = extractMp4();
     await started(1);
     await vi.advanceTimersByTimeAsync(6000);
     children[0].close();
@@ -222,7 +208,7 @@ describe('VideoFrameService', () => {
 
   it('runs two extractions and starts queued work in order only after a slot closes', async () => {
     const results = ['first', 'second', 'third', 'fourth'].map((path) =>
-      service.extract(path),
+      extractMp4(path),
     );
     await started(2);
     children[0].emit('error', new Error('spawn failure'));
@@ -239,7 +225,7 @@ describe('VideoFrameService', () => {
   });
 
   it('limits waiting uploads to twenty and cancels pending work during shutdown', async () => {
-    const results = Array.from({ length: 23 }, () => service.extract(source));
+    const results = Array.from({ length: 23 }, () => extractMp4());
     await started(2);
     expect(await results[22]).toBeNull();
     expect(warn).toHaveBeenCalledWith('Unable to generate video thumbnail', {
@@ -249,19 +235,21 @@ describe('VideoFrameService', () => {
     expect(children.every((child) => child.kill.mock.calls.length === 1)).toBe(
       true,
     );
-    for (const child of children) child.close(undefined, null);
+    for (const child of children) {
+      child.close(undefined, null);
+    }
     await closing;
     expect(
       (await Promise.all(results)).every((result) => result === null),
     ).toBe(true);
-    expect(await service.extract(source)).toBeNull();
+    expect(await extractMp4()).toBeNull();
     expect(spawn).toHaveBeenCalledTimes(2);
   });
 
   it('expires queued requests after ten seconds without starting them', async () => {
-    const first = service.extract(source);
-    const second = service.extract(source);
-    const queued = service.extract(source);
+    const first = extractMp4();
+    const second = extractMp4();
+    const queued = extractMp4();
     await started(2);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(await queued).toBeNull();
@@ -277,7 +265,7 @@ describe('VideoFrameService', () => {
   });
 
   it('stops extraction on a stream error', async () => {
-    const result = service.extract(source);
+    const result = extractMp4();
     await started(1);
     children[0].stdout.emit('error', new Error('read error'));
     expect(children[0].kill).toHaveBeenCalledWith('SIGKILL');

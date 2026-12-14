@@ -9,12 +9,13 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+
 import { UploadService } from './upload.service.js';
 
 @Controller('upload')
 export class UploadController {
-  constructor(private readonly uploads: UploadService) {
-  }
+
+  constructor(private readonly uploads: UploadService) {}
 
   @Post(':uuid')
   @HttpCode(200)
@@ -23,6 +24,7 @@ export class UploadController {
     @Param('uuid') uuid: string,
     @UploadedFile(new ParseFilePipe()) file: Express.Multer.File,
   ) {
+
     return this.uploads.saveFile(uuid, file);
   }
 
@@ -32,6 +34,7 @@ export class UploadController {
     @Param('uuid') uuid: string,
     @Param('encFilename') encFilename: string,
   ): Promise<void> {
+
     return this.uploads.deleteFile(uuid, encFilename);
   }
 }

@@ -1,33 +1,41 @@
 import { Controller, Get, Header, Param, StreamableFile } from '@nestjs/common';
-import { ThumbnailService } from './thumbnail.service.js';
+
+import { ThumbnailService, type ThumbnailVariant } from './thumbnail.service.js';
 
 @Controller('thumbnail')
 export class ThumbnailController {
 
-  constructor(private readonly thumbnails: ThumbnailService) {
-  }
+  constructor(private readonly thumbnails: ThumbnailService) {}
 
   @Get('large/:uuid/:encFilename')
   @Header('Cache-Control', 'no-store')
-  async getLarge(
+  getLarge(
     @Param('uuid') uuid: string,
     @Param('encFilename') encFilename: string,
   ): Promise<StreamableFile> {
-    const thumbnail = await this.thumbnails.get(uuid, encFilename, 'large');
-    return new StreamableFile(thumbnail.data, {
-      type: 'image/webp',
-      disposition: 'inline',
-    });
+
+    return this.preview(uuid, encFilename, 'large');
   }
 
   @Get(':uuid/:encFilename')
   @Header('Cache-Control', 'no-store')
-  async get(
+  get(
     @Param('uuid') uuid: string,
     @Param('encFilename') encFilename: string,
   ): Promise<StreamableFile> {
-    const thumbnail = await this.thumbnails.get(uuid, encFilename);
-    return new StreamableFile(thumbnail.data, {
+
+    return this.preview(uuid, encFilename, 'small');
+  }
+
+  private async preview(
+    uuid: string,
+    encFilename: string,
+    variant: ThumbnailVariant,
+  ): Promise<StreamableFile> {
+
+    const data = await this.thumbnails.get(uuid, encFilename, variant);
+
+    return new StreamableFile(data, {
       type: 'image/webp',
       disposition: 'inline',
     });

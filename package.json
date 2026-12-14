@@ -1,20 +1,22 @@
 {
   "name": "snap-copy-api",
   "version": "1.0.1",
-  "description": "",
-  "author": "",
+  "description": "Temporary file sharing, image and video previews, and support email for Snap Copy.",
   "private": true,
   "license": "MIT",
   "type": "module",
   "scripts": {
     "build": "nest build",
     "deploy": "nest deploy",
-    "format": "prettier --write \"src/**/*.ts\"",
+    "format": "prettier --write \"src/**/*.ts\" \"scripts/*.cjs\"",
+    "format:check": "prettier --check \"src/**/*.ts\" \"scripts/*.cjs\"",
     "start": "nest start",
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
-    "start:prod": "node dist/main",
-    "lint": "oxlint --type-aware src/",
+    "start:prod": "node dist/main.js",
+    "lint": "oxlint --type-aware src/ scripts/",
+    "lint:fix": "npm run lint -- --fix",
+    "typecheck": "tsc --noEmit --noUnusedLocals --noUnusedParameters",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:cov": "vitest run --coverage",
@@ -34,6 +36,15 @@
     "rxjs": "^7.8.1",
     "sharp": "^0.35.6",
     "zod": "^4.6.7"
+  },
+  "overrides": {
+    "@nestjs/cli": {
+      "minimatch@11.0.9": "11.0.13"
+    },
+    "@nestjs/mau": {
+      "inquirer@8.2.6": "8.2.7",
+      "undici@6.20.1": "6.29.2"
+    }
   },
   "devDependencies": {
     "@nestjs/cli": "^12.0.0",

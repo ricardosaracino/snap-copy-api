@@ -11,7 +11,11 @@ import { DownloadService } from './download.service.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...actual, stat: vi.fn(actual.stat) };
+  return {
+    ...actual,
+    readdir: vi.fn(actual.readdir),
+    stat: vi.fn(actual.stat),
+  };
 });
 
 const filesystem =
@@ -149,6 +153,36 @@ describe('DownloadService', () => {
     ]);
   });
 
+  it('lists multiple batches and only reads relevant preview directories', async () => {
+    const uuid = 'mixed group';
+    const bucket = join(root, encode(uuid));
+    const previews = join(root, '.thumbnails', encode(uuid));
+    const names = Array.from({ length: 70 }, (_, i) => encode(`file-${i}`));
+    await fs.mkdir(bucket, { recursive: true });
+    await Promise.all(
+      names.map((name) => fs.writeFile(join(bucket, name), 'x')),
+    );
+    await fs.mkdir(join(previews, encode('orphan')), { recursive: true });
+    for (const name of [names[0], names.at(-1)!]) {
+      await fs.mkdir(join(previews, name));
+      await fs.writeFile(join(previews, name, 'thumbnail.webp'), 'preview');
+    }
+
+    const files = await downloads.listFiles(uuid);
+
+    expect(files).toHaveLength(names.length);
+    for (const { encFilename, thumbnailUrl, thumbnailLargeUrl } of files) {
+      expect(thumbnailLargeUrl).toBeNull();
+      expect(thumbnailUrl).toBe(
+        encFilename === names[0] || encFilename === names.at(-1)
+          ? `/thumbnail/mixed%20group/${encFilename}`
+          : null,
+      );
+    }
+    expect(fs.stat).toHaveBeenCalledTimes(names.length);
+    expect(fs.readdir).toHaveBeenCalledTimes(4);
+  });
+
   it.each([
     {
       description:
@@ -205,12 +239,14 @@ describe('DownloadService', () => {
       await fs.writeFile(gone, 'gone');
       await fs.writeFile(join(bucket, retainedEncFilename), 'keep');
 
-      vi.mocked(fs.stat).mockImplementationOnce(async () => {
-        await fs.unlink(gone);
-        if (change === 'replaced with a directory') {
-          await fs.mkdir(gone);
+      vi.mocked(fs.stat).mockImplementation(async (path) => {
+        if (path === gone) {
+          await fs.unlink(gone);
+          if (change === 'replaced with a directory') {
+            await fs.mkdir(gone);
+          }
         }
-        return filesystem.stat(gone);
+        return filesystem.stat(path);
       });
 
       expect(await downloads.listFiles(uuid)).toEqual([
