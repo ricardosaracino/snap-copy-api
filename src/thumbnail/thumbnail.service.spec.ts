@@ -41,15 +41,15 @@ describe('ThumbnailService', () => {
       });
       expect(await sharp(previews!.large).metadata()).toMatchObject({
         format: 'webp',
-        width: 512,
-        height: 256,
+        width: 768,
+        height: 384,
       });
     },
   );
 
   it.each([
-    { width: 1200, height: 1200, small: [256, 256], large: [512, 512] },
-    { width: 400, height: 800, small: [128, 256], large: [256, 512] },
+    { width: 1200, height: 1200, small: [256, 256], large: [768, 768] },
+    { width: 400, height: 800, small: [128, 256], large: [384, 768] },
     { width: 320, height: 160, small: [256, 128], large: [320, 160] },
   ])(
     'fits a $width by $height image within both limits',

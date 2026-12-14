@@ -55,7 +55,7 @@ export class ThumbnailService {
       // Finish both sizes from the same image or video frame before publishing either.
       return {
         small: await renderImage(source, 256),
-        large: await renderImage(source, 512),
+        large: await renderImage(source, 768),
       };
     } catch (error) {
       // Corrupt/unsupported images still upload. Filesystem failures must surface.

@@ -101,7 +101,7 @@ paths:
         Uploading the same original filename under the same UUID overwrites
         the existing file. filename is the original UTF-8 name, including its
         extension, and encFilename is its unpadded Base64URL encoding.
-        JPEG, PNG, WebP, and GIF content gets both 256 by 256 and 512 by 512
+        JPEG, PNG, WebP, and GIF content gets both 256 by 256 and 768 by 768
         maximum-size WebP previews before success is returned. MP4, MOV, and
         WebM content gets the same previews when optional FFmpeg decoding succeeds.
         Both preserve aspect ratio without enlargement. Formats are detected
@@ -176,7 +176,7 @@ paths:
         size is the current original file size, including zero for empty files.
         Files removed before their metadata is read are omitted from the list.
         thumbnailUrl selects the preview up to 256 by 256 pixels; thumbnailLargeUrl
-        selects the preview up to 512 by 512 pixels, intended for Android.
+        selects the preview up to 768 by 768 pixels, intended for Android.
         Each URL is null when its preview is unavailable. Preview URLs remain
         the same when a file is overwritten and always serve the current preview.
       parameters:
@@ -311,7 +311,7 @@ paths:
       description: |
         Returns a WebP preview at quality 80 generated during upload from JPEG,
         PNG, WebP, or GIF content, or from MP4, MOV, or WebM with optional FFmpeg.
-        Previews fit within 512 by 512 pixels without enlargement, cropping, or
+        Previews fit within 768 by 768 pixels without enlargement, cropping, or
         padding, preserve aspect ratio, and correct orientation. Animations use
         the first frame. Videos use a frame at one second, falling back to the
         first frame if that seek produces no frame. The large preview is generated
@@ -470,7 +470,7 @@ components:
         thumbnailLargeUrl:
           type: string
           nullable: true
-          description: Stable API-origin-relative URL for the current preview up to 512 by 512 pixels, intended for Android; null when unavailable.
+          description: Stable API-origin-relative URL for the current preview up to 768 by 768 pixels, intended for Android; null when unavailable.
           example: /thumbnail/large/your-uuid/cGhvdG8ucG5n
     ListFilesResponse:
       type: object

@@ -151,9 +151,9 @@ For JPEG, PNG, WebP, and GIF uploads, the app creates two WebP previews at quali
 | Client  | File-list field     | Maximum dimensions | Example URL for `photo.png`             |
 | ------- | ------------------- | ------------------ | -------------------------------------- |
 | Desktop | `thumbnailUrl`      | 256 by 256 pixels  | `/thumbnail/your-uuid/cGhvdG8ucG5n`      |
-| Android | `thumbnailLargeUrl` | 512 by 512 pixels  | `/thumbnail/large/your-uuid/cGhvdG8ucG5n` |
+| Android | `thumbnailLargeUrl` | 768 by 768 pixels  | `/thumbnail/large/your-uuid/cGhvdG8ucG5n` |
 
-Both previews keep the aspect ratio, correct orientation, and leave small images at their original size. They are not cropped or padded to a square: an 800 by 400 image produces 256 by 128 and 512 by 256 previews. For animations, the app uses the first frame. For videos, FFmpeg extracts a frame at one second, falling back to the first frame if the seek produces no frame, such as for a short clip. Sharp then creates both sizes from that frame. The app identifies supported formats from the file's contents, regardless of its filename or multipart content type, and preserves the original uploaded bytes.
+Both previews keep the aspect ratio, correct orientation, and leave small images at their original size. They are not cropped or padded to a square: an 800 by 400 image produces 256 by 128 and 768 by 384 previews. For animations, the app uses the first frame. For videos, FFmpeg extracts a frame at one second, falling back to the first frame if the seek produces no frame, such as for a short clip. Sharp then creates both sizes from that frame. The app identifies supported formats from the file's contents, regardless of its filename or multipart content type, and preserves the original uploaded bytes.
 
 Unsupported or undecodable media still uploads successfully without previews. Video previews are also skipped if FFmpeg is unavailable, its queue is full, or processing exceeds a limit. Per app process, at most two extractions run at once and twenty wait in FIFO order. A queued extraction can wait ten seconds; once started, both frame attempts share a ten-second deadline. Frame output is limited to 4 MiB and diagnostic output to 64 KiB. Raw FFmpeg diagnostics are not logged. Storage I/O errors still fail the upload.
 

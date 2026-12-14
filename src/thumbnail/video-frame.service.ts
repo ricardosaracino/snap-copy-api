@@ -18,7 +18,7 @@ const VIDEO_FORMATS = new Map([
 ]);
 
 // Fit the displayed image, including non-square pixels, without enlargement.
-const SCALE = 'min(1,min(512/(iw*sar),512/ih))';
+const SCALE = 'min(1,min(768/(iw*sar),768/ih))';
 const FRAME_FILTER =
   `scale=w='max(1,trunc(iw*sar*${SCALE}))':` +
   `h='max(1,trunc(ih*${SCALE}))',setsar=1`;

@@ -51,7 +51,7 @@ describe('ThumbnailController (e2e)', () => {
 
   function png(background: string) {
     return sharp({
-      create: { width: 600, height: 300, channels: 3, background },
+      create: { width: 800, height: 400, channels: 3, background },
     })
       .png()
       .toBuffer();
@@ -80,7 +80,7 @@ describe('ThumbnailController (e2e)', () => {
     );
     for (const [url, width, height] of [
       [files[0].thumbnailUrl!, 256, 128],
-      [files[0].thumbnailLargeUrl!, 512, 256],
+      [files[0].thumbnailLargeUrl!, 768, 384],
     ] as const) {
       const preview = await request(app.getHttpServer())
         .get(url)

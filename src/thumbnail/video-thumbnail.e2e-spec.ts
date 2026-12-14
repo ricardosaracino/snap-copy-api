@@ -107,9 +107,9 @@ describe('Video thumbnails (e2e)', () => {
     });
 
     it.each([
-      ['landscape.mp4', 256, 128, 512, 256],
-      ['rotated.mov', 128, 256, 256, 512],
-      ['landscape.webm', 256, 128, 512, 256],
+      ['landscape.mp4', 256, 128, 768, 384],
+      ['rotated.mov', 128, 256, 384, 768],
+      ['landscape.webm', 256, 128, 768, 384],
     ] as const)(
       'serves both sizes from %s at one second with orientation preserved',
       async (name, smallWidth, smallHeight, largeWidth, largeHeight) => {
@@ -153,7 +153,7 @@ describe('Video thumbnails (e2e)', () => {
       const contents = await fixture('landscape.mp4');
       await upload(contents);
       await preview(urls[0], 256, 128);
-      await preview(urls[1], 512, 256);
+      await preview(urls[1], 768, 384);
 
       await upload(await fixture('short.mp4'));
       expect((await list())[0]).toMatchObject({
@@ -207,7 +207,7 @@ describe('Video thumbnails (e2e)', () => {
         .toBuffer();
       await upload(image);
       await preview(urls[0], 256, 128);
-      await preview(urls[1], 512, 256);
+      await preview(urls[1], 600, 300);
 
       const contents = await fixture('landscape.mp4');
       await upload(contents);
