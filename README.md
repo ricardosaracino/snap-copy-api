@@ -1,6 +1,6 @@
 # Snap Copy API
 
-[Live Snap Copy demo](https://snapcopy.cc/) · [OpenAPI contract](./openapi.yaml) · [API reference](#api-reference) · [Storage and cleanup](#storage-and-cleanup) · [Deployment](#droplet-deployment)
+[Live Snap Copy demo](https://snapcopy.cc/) · [OpenAPI contract](./openapi.yaml) · [API reference](#api-reference) · [Storage and cleanup](#storage-and-cleanup) · [Deployment](#droplet-deployment) · [Privacy Policy](#privacy-policy) · [License](#license)
 
 Snap Copy is a NestJS 12 API for temporary file sharing. It stores originals on local disk, generates WebP previews with Sharp and optional FFmpeg, and sends support requests through Mailtrap. Files and folders expire after 60 minutes by default.
 
@@ -136,6 +136,7 @@ curl "http://localhost:3000/download/your-uuid"
       "encFilename": "cmVwb3J0LnBkZg",
       "filename": "report.pdf",
       "size": 16384,
+      "expiresAt": "2026-12-15T15:00:00.000Z",
       "thumbnailUrl": null,
       "thumbnailLargeUrl": null
     }
@@ -143,7 +144,9 @@ curl "http://localhost:3000/download/your-uuid"
 }
 ```
 
-Files are listed by their filesystem creation time, oldest first. Files created at the same time are sorted by `encFilename`. Reuploading a file uses the replacement's creation time, so it may move in the list.
+Files are listed by filesystem creation time, oldest first. Files created at the same time are sorted by `encFilename`. Reuploading a file uses the replacement's creation time for both ordering and expiry.
+
+`expiresAt` is an ISO 8601 timestamp in UTC. The API adds `UPLOAD_RETENTION_MINUTES` (60 minutes by default) to the file's creation time. The [cleanup job](#storage-and-cleanup) checks once a minute, so a file can remain available briefly after expiry.
 
 The list includes only regular files with valid encoded names. A missing or empty folder returns `{ "files": [] }`. The server reads metadata in batches of up to 64 entries and checks only matching preview directories. Listing creates no folders or previews.
 
@@ -225,7 +228,7 @@ Run **one process per storage root**. The service account needs permission to cr
 
 Within a process, uploads and deletes for the same file run one at a time. Both previews finish rendering before the original is replaced. Each preview becomes visible only after its write completes. An upload without a preview clears both old sizes. A rendering I/O error preserves the old upload. If publishing previews fails after the original has moved, the new original stays in place, partial previews are removed, and the request fails.
 
-While the server is running, the cleanup job checks everything under `UPLOAD_DIR` once a minute. A file or folder expires when its own filesystem modification time is at least `UPLOAD_RETENTION_MINUTES` old. The storage root stays in place.
+While the server is running, the cleanup job checks everything under `UPLOAD_DIR` once a minute. File retention starts when the filesystem creates the file, including time spent staging the upload. If the filesystem reports a zero creation time, sorting and expiry use the file's last modification time. Folder retention starts at the folder's last modification time. The storage root stays in place.
 
 **When a folder expires, cleanup deletes it and everything inside it, including newer files.** It also searches folders that haven't expired for files and subfolders that have. This includes `.incoming` and `.thumbnails`. Writing inside a subfolder doesn't always update its parent folders' timestamps. The app recreates its internal folders as needed.
 
@@ -332,6 +335,10 @@ journalctl -u snapcopy-api -n 50 -f
 ```
 
 If your `PORT` is different from `3000`, update it in the curl command. The list request should return `200`, with `{ "files": [] }` if that identifier has no files. Press `Ctrl+C` to stop following the logs. The API will keep running.
+
+## Privacy Policy
+
+The [Snap Copy Privacy Policy](./PRIVACY.md) explains who can access shared files, how long Snap Copy stores them, and how it handles support messages.
 
 ## License
 

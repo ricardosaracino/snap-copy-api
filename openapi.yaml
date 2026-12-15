@@ -187,12 +187,15 @@ paths:
       tags:
         - Files
       operationId: listFiles
-      summary: List files, sizes, and thumbnail URLs for an identifier
+      summary: List files, sizes, expiry times, and thumbnail URLs for an identifier
       description: |
-        Returns objects with encFilename, original filename, size in bytes,
-        thumbnailUrl, and thumbnailLargeUrl, sorted by filesystem creation time, oldest first.
+        Returns files sorted by filesystem creation time, oldest first.
         Equal creation times are ordered by encFilename. Reuploading a file
-        uses the replacement file's creation time and may change its position.
+        uses the replacement's creation time for both ordering and expiry.
+        expiresAt is the file's creation time plus the configured retention
+        period (60 minutes by default). If the filesystem reports a zero
+        creation time, ordering and expiry use the last modification time.
+        Cleanup runs once a minute.
         Only regular files with canonical
         UTF-8 Base64URL storage names are included. A missing storage directory, missing
         UUID directory, or empty directory returns an empty files array with
@@ -222,6 +225,7 @@ paths:
                       - encFilename: cmVwb3J0LnBkZg
                         filename: report.pdf
                         size: 16384
+                        expiresAt: '2026-12-15T15:00:00.000Z'
                         thumbnailUrl: null
                         thumbnailLargeUrl: null
                 noFiles:
@@ -500,6 +504,7 @@ components:
         - encFilename
         - filename
         - size
+        - expiresAt
         - thumbnailUrl
         - thumbnailLargeUrl
       properties:
@@ -515,6 +520,11 @@ components:
           minimum: 0
           description: Current original file size in bytes; zero for an empty file.
           example: 16384
+        expiresAt:
+          type: string
+          format: date-time
+          description: Time in UTC when the file becomes eligible for cleanup.
+          example: '2026-12-15T15:00:00.000Z'
         thumbnailUrl:
           type: string
           nullable: true

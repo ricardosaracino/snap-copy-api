@@ -137,19 +137,21 @@ describe('UploadController (e2e)', () => {
         .delete(`/upload/${uuid}/${encFilename}`)
         .expect(204);
       expect(response.text).toBe('');
-      await request(app.getHttpServer())
+      const listing = await request(app.getHttpServer())
         .get(`/download/${uuid}`)
-        .expect(200, {
-          files: [
-            {
-              encFilename: retainedEncFilename,
-              filename: 'keep.txt',
-              size: 4,
-              thumbnailUrl: null,
-              thumbnailLargeUrl: null,
-            },
-          ],
-        });
+        .expect(200);
+      expect(listing.body).toEqual({
+        files: [
+          {
+            encFilename: retainedEncFilename,
+            filename: 'keep.txt',
+            size: 4,
+            expiresAt: expect.any(String),
+            thumbnailUrl: null,
+            thumbnailLargeUrl: null,
+          },
+        ],
+      });
       await request(app.getHttpServer())
         .get(`/download/${uuid}/${encFilename}`)
         .expect(404, notFound);

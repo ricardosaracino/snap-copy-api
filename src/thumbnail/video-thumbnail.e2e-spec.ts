@@ -121,6 +121,7 @@ describe('Video thumbnails (e2e)', () => {
             encFilename,
             filename,
             size: contents.length,
+            expiresAt: expect.any(String),
             thumbnailUrl: urls[0],
             thumbnailLargeUrl: urls[1],
           },

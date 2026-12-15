@@ -7,6 +7,7 @@ import { join, relative } from 'node:path';
 
 import { isMissing } from '../common/file-system.js';
 import { uploadRoot } from '../common/storage-name.js';
+import { retentionStartMs, uploadRetentionMs } from '../common/upload-retention.js';
 
 @Injectable()
 export class UploadCleanupService {
@@ -20,20 +21,7 @@ export class UploadCleanupService {
   constructor(config: ConfigService) {
 
     this.root = uploadRoot(config);
-
-    const retentionMinutes = Number(config.get('UPLOAD_RETENTION_MINUTES', 60));
-
-    const retentionMs = retentionMinutes * 60_000;
-
-    if (
-      !Number.isSafeInteger(retentionMinutes) ||
-      retentionMinutes <= 0 ||
-      !Number.isSafeInteger(retentionMs)
-    ) {
-      throw new Error('UPLOAD_RETENTION_MINUTES must be a positive integer');
-    }
-
-    this.retentionMs = retentionMs;
+    this.retentionMs = uploadRetentionMs(config);
   }
 
   @Cron(CronExpression.EVERY_MINUTE, {
@@ -62,7 +50,7 @@ export class UploadCleanupService {
         return;
       }
 
-      if (!isRoot && metadata.mtimeMs <= cutoff) {
+      if (!isRoot && retentionStartMs(metadata) <= cutoff) {
         // An expired directory includes all its contents, even newer descendants.
         await rm(path, { recursive: metadata.isDirectory(), force: true });
       } else if (metadata.isDirectory()) {

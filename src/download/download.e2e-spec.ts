@@ -1,7 +1,7 @@
 import type { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import request from 'supertest';
@@ -12,6 +12,7 @@ function listItem(encFilename: string, size: number) {
     encFilename,
     filename: Buffer.from(encFilename, 'base64url').toString('utf8'),
     size,
+    expiresAt: expect.any(String),
     thumbnailUrl: null,
     thumbnailLargeUrl: null,
   };
@@ -27,7 +28,12 @@ describe('DownloadController (e2e)', () => {
     uploadDirectory = join(directory, 'uploads');
     const module = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(ConfigService)
-      .useValue(new ConfigService({ UPLOAD_DIR: uploadDirectory }))
+      .useValue(
+        new ConfigService({
+          UPLOAD_DIR: uploadDirectory,
+          UPLOAD_RETENTION_MINUTES: '15',
+        }),
+      )
       .compile();
     app = module.createNestApplication();
     await app.init();
@@ -43,10 +49,27 @@ describe('DownloadController (e2e)', () => {
   }
 
   async function expectSingleFile(endpoint: string, encFilename: string, size: number) {
-    await request(app.getHttpServer())
-      .get(endpoint)
-      .expect(200, { files: [listItem(encFilename, size)] });
+    const response = await request(app.getHttpServer()).get(endpoint).expect(200);
+    expect(response.body).toEqual({ files: [listItem(encFilename, size)] });
   }
+
+  it('calculates expiry from the file creation time and configured retention', async () => {
+    const uuid = 'timestamps';
+    const encFilename = await upload(uuid, 'file.txt', Buffer.from('contents'));
+    const encodedUuid = Buffer.from(uuid).toString('base64url');
+    const path = join(uploadDirectory, encodedUuid, encFilename);
+    await utimes(path, new Date(), new Date(Date.now() - 60_000));
+    const { birthtimeMs, mtimeMs } = await stat(path);
+
+    const response = await request(app.getHttpServer())
+      .get(`/download/${uuid}`)
+      .expect(200);
+
+    expect(response.body.files[0]).toEqual({
+      ...listItem(encFilename, 8),
+      expiresAt: new Date(Math.ceil(birthtimeMs || mtimeMs) + 15 * 60_000).toISOString(),
+    });
+  });
 
   it('lists regular files belonging to the supplied identifier', async () => {
     const uuid = 'group name.v1';

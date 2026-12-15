@@ -24,6 +24,7 @@ describe('upload cleanup', () => {
   const hour = 60 * 60_000;
   let root: string;
   let now: number;
+  let birthtimes: Map<string, number>;
   let cleanup: UploadCleanupService;
   let errorLog: MockInstance<Logger['error']>;
 
@@ -31,6 +32,13 @@ describe('upload cleanup', () => {
     root = await mkdtemp(join(tempRoot, 'snap-copy-cleanup-'));
     now = Math.floor(Date.now() / 1000) * 1000;
     vi.spyOn(Date, 'now').mockReturnValue(now);
+    // utimes can set modification times, but file creation times need a stub.
+    birthtimes = new Map();
+    vi.mocked(lstat).mockImplementation(async (path) => {
+      const metadata = await filesystem.lstat(path);
+      metadata.birthtimeMs = birthtimes.get(String(path)) ?? metadata.birthtimeMs;
+      return metadata;
+    });
     errorLog = vi
       .spyOn(Logger.prototype, 'error')
       .mockImplementation(() => undefined);
@@ -63,7 +71,7 @@ describe('upload cleanup', () => {
     const path = join(root, name);
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, 'contents');
-    await setAge(path, ageMs);
+    birthtimes.set(path, now - ageMs);
     return path;
   }
 
@@ -79,6 +87,30 @@ describe('upload cleanup', () => {
     expect(await readdir(root)).toEqual(['fresh-directory', 'fresh.txt']);
     expect(await readFile(freshFile, 'utf8')).toBe('contents');
     expect((await stat(root)).isDirectory()).toBe(true);
+  });
+
+  it('uses creation time for files even when the modification time changes', async () => {
+    const expired = await file('expired.txt', hour);
+    const recent = await file('recent.txt');
+    await setAge(expired, 0);
+    await setAge(recent, hour);
+
+    await cleanup.cleanup();
+
+    expect(await readdir(root)).toEqual(['recent.txt']);
+  });
+
+  it('uses modification time when the filesystem reports a zero creation time', async () => {
+    const expired = await file('expired.txt');
+    const recent = await file('recent.txt');
+    birthtimes.set(expired, 0);
+    birthtimes.set(recent, 0);
+    await setAge(expired, hour);
+    await setAge(recent, 0);
+
+    await cleanup.cleanup();
+
+    expect(await readdir(root)).toEqual(['recent.txt']);
   });
 
   it.each([

@@ -12,6 +12,7 @@ import {
   storageDirectory,
   uploadRoot,
 } from '../common/storage-name.js';
+import { retentionStartMs, uploadRetentionMs } from '../common/upload-retention.js';
 import { ThumbnailService } from '../thumbnail/thumbnail.service.js';
 
 interface StoredFile extends FileResponseDto {
@@ -24,12 +25,15 @@ export class DownloadService {
 
   private readonly root: string;
 
+  private readonly retentionMs: number;
+
   constructor(
     config: ConfigService,
     private readonly thumbnails: ThumbnailService,
   ) {
 
     this.root = uploadRoot(config);
+    this.retentionMs = uploadRetentionMs(config);
   }
 
   async listFiles(uuid: string): Promise<FileListItemDto[]> {
@@ -64,7 +68,7 @@ export class DownloadService {
         encFilename,
         filename,
         size: metadata.size,
-        createdAt: metadata.birthtimeMs,
+        createdAt: retentionStartMs(metadata),
       });
     });
 
@@ -90,7 +94,7 @@ export class DownloadService {
       return a.encFilename < b.encFilename ? -1 : 1;
     });
 
-    return files.map(({ encFilename, filename, size }) => {
+    return files.map(({ encFilename, filename, size, createdAt }) => {
 
       const urls = previews.get(encFilename);
 
@@ -98,6 +102,8 @@ export class DownloadService {
         encFilename,
         filename,
         size,
+        // Cleanup checks whole milliseconds, but file timestamps can be fractional.
+        expiresAt: new Date(Math.ceil(createdAt) + this.retentionMs).toISOString(),
         thumbnailUrl: urls?.small ?? null,
         thumbnailLargeUrl: urls?.large ?? null,
       };

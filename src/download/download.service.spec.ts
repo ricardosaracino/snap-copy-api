@@ -35,6 +35,7 @@ describe('DownloadService', () => {
       join(tmpdir(), 'snap-copy-download-service-test-'),
     );
     root = join(directory, 'uploads');
+    vi.stubEnv('UPLOAD_RETENTION_MINUTES', undefined);
     const config = new ConfigService({ UPLOAD_DIR: root });
     downloads = new DownloadService(
       config,
@@ -45,6 +46,7 @@ describe('DownloadService', () => {
   afterEach(async () => {
     vi.resetAllMocks();
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     expect(dirname(directory)).toBe(resolve(tmpdir()));
     await fs.rm(directory, { recursive: true, force: true });
   });
@@ -73,6 +75,7 @@ describe('DownloadService', () => {
           encFilename,
           filename: name,
           size: contents.length,
+          expiresAt: expect.any(String),
           thumbnailUrl: null,
           thumbnailLargeUrl: null,
         },
@@ -147,6 +150,7 @@ describe('DownloadService', () => {
         encFilename,
         filename: 'sample.txt',
         size: 8,
+        expiresAt: expect.any(String),
         thumbnailUrl: null,
         thumbnailLargeUrl: null,
       },
@@ -185,8 +189,7 @@ describe('DownloadService', () => {
 
   it.each([
     {
-      description:
-        'orders by creation time rather than filename or modification time',
+      description: 'orders and expires files by creation time',
       birthtimes: [3000, 1000, 2000],
       expected: ['z-last.txt', 'm-middle.txt', 'a-first.txt'],
     },
@@ -208,24 +211,44 @@ describe('DownloadService', () => {
     }
     vi.mocked(fs.stat).mockImplementation(async (path) => {
       const metadata = await filesystem.stat(path);
-      const createdAt = times.get(String(path));
-      if (createdAt !== undefined) {
-        metadata.birthtimeMs = createdAt;
-        metadata.mtimeMs = 10_000 - createdAt;
-        metadata.ctimeMs = 10_000 - createdAt;
+      const birthtimeMs = times.get(String(path));
+      if (birthtimeMs !== undefined) {
+        metadata.birthtimeMs = birthtimeMs;
+        metadata.mtimeMs = 10_000 - birthtimeMs;
+        metadata.ctimeMs = 20_000 - birthtimeMs;
       }
       return metadata;
     });
 
     expect(await downloads.listFiles(uuid)).toEqual(
-      expected.map((filename) => ({
-        encFilename: encode(filename),
-        filename,
-        size: 7,
-        thumbnailUrl: null,
-        thumbnailLargeUrl: null,
-      })),
+      expected.map((filename) => {
+        const createdAt = birthtimes[filenames.indexOf(filename)];
+        return {
+          encFilename: encode(filename),
+          filename,
+          size: 7,
+          expiresAt: new Date(createdAt + 3_600_000).toISOString(),
+          thumbnailUrl: null,
+          thumbnailLargeUrl: null,
+        };
+      }),
     );
+  });
+
+  it('uses the first eligible millisecond of the fallback time when creation time is zero', async () => {
+    const uuid = 'group';
+    const bucket = join(root, encode(uuid));
+    await fs.mkdir(bucket, { recursive: true });
+    await fs.writeFile(join(bucket, encode('file.txt')), 'content');
+    vi.mocked(fs.stat).mockImplementationOnce(async (path) => {
+      const metadata = await filesystem.stat(path);
+      metadata.birthtimeMs = 0;
+      metadata.mtimeMs = 1_000.25;
+      return metadata;
+    });
+
+    const [file] = await downloads.listFiles(uuid);
+    expect(file.expiresAt).toBe('1970-01-01T01:00:01.001Z');
   });
 
   it.each(['deleted', 'replaced with a directory'])(
@@ -254,6 +277,7 @@ describe('DownloadService', () => {
           encFilename: retainedEncFilename,
           filename: 'keep.txt',
           size: 4,
+          expiresAt: expect.any(String),
           thumbnailUrl: null,
           thumbnailLargeUrl: null,
         },
