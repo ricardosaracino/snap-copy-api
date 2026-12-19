@@ -86,3 +86,88 @@ Improve application functionality and simplify the build process
 - Simplify existing functionality and remove duplicate logic
 - Update documentation and related instructions
 ```
+
+## Changelog and release notes
+
+Maintain two changelog files in the project root.
+
+- `CHANGES.md` — Complete GitHub release history without store restrictions.
+- `CHANGES_STORE.md` — Concise, user-facing release history formatted for the applicable store.
+
+### During development
+
+- Automatically update both files whenever relevant changes are made.
+- Create missing files with `# Changelog` and `## Unreleased`.
+- Record pending changes under `## Unreleased`.
+- Consolidate related changes and avoid duplicate entries.
+- Update existing entries when refining the same feature.
+- Remove pending entries for reverted changes.
+- Preserve unrelated entries and previously published release history.
+- Keep version numbers consistent across both files.
+- Never require a separate request to update either changelog.
+
+### GitHub release notes (CHANGES.md)
+
+- Maintain a comprehensive history without character limits.
+- Include features, improvements, bug fixes, performance optimizations, security updates, breaking changes, dependency updates, and technical improvements.
+- Include relevant architectural, infrastructure, and build changes.
+- Document required migration or upgrade steps.
+- Use descriptive Markdown bullet points.
+- Group changes under the following headings, omitting empty sections.
+  - `### Added`
+  - `### Improved`
+  - `### Fixed`
+  - `### Removed`
+  - `### Security`
+  - `### Breaking Changes`
+  - `### Technical Changes`
+- Format entries for direct use in GitHub Releases.
+
+### Store release notes (CHANGES_STORE.md)
+
+- Maintain a concise summary of user-facing changes.
+- Use short, plain-language bullet points.
+- Describe changes from the user's perspective.
+- Prioritize significant features, improvements, and bug fixes.
+- Exclude internal implementation details, refactoring, tests, formatting, and maintenance unless they directly affect users.
+- Avoid technical jargon, promotional language, and unnecessary detail.
+- Apply the applicable store's character limits to each version independently.
+- Consolidate or shorten entries as necessary without removing details from `CHANGES.md`.
+- Keep release notes ready to copy and paste into the applicable store.
+
+### Store-specific requirements
+
+- **Google Play**
+  - Maximum 500 Unicode characters per language.
+  - Include the appropriate Play Console locale tags on separate lines.
+  - Avoid promotional language.
+
+- **Chrome Web Store**
+  - Provide a short version heading and concise bullet points.
+  - Preserve the existing store listing description.
+
+- **Microsoft Store**
+  - Maximum 1,500 characters for the What's New section.
+  - Leave the section blank for the first submission.
+
+### When preparing a release
+
+1. Verify the target version against the project's release configuration.
+2. If the version is unclear, leave entries under `Unreleased` and report the discrepancy.
+3. Compare changes against the last published version when available.
+4. Move applicable entries in both files under `## [VERSION] - Draft`.
+5. Reuse existing drafts and prevent duplicate version headings.
+6. Leave future changes under `## Unreleased`.
+7. Verify that both files accurately represent the same release.
+8. Validate store character limits, including spaces and line breaks.
+9. When publication is confirmed, replace `Draft` with the actual release date in `YYYY-MM-DD` format.
+10. Keep releases in reverse chronological order.
+
+### Release restrictions
+
+- Never invent changes, version numbers, or release dates.
+- Never automatically increment version numbers.
+- Never apply store restrictions to `CHANGES.md`.
+- Never modify previously published release history unless explicitly requested.
+- Never commit changes.
+- Never create tags, push, upload, or publish releases without explicit authorization.
