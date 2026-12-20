@@ -2,39 +2,456 @@ openapi: 3.0.3
 
 info:
   title: Snap Copy API
-  version: 1.2.0
+  version: 2.0.0
   description: |
-    Upload, list, preview, download, and delete files grouped by an arbitrary identifier,
-    and send support requests by email.
-    Use this contract to generate a UI API client with uploadFile, listFiles,
-    downloadFile, getThumbnail, getLargeThumbnail, deleteFile, and sendSupportEmail operations.
+    Share standard files, store client-encrypted Secure Transfers, and send support requests.
 
-    Pass the original UUID value to the client and URL-encode it as one path
-    segment. UUIDs are arbitrary nonempty strings; they are not restricted to
-    the UUID format. The server handles Base64URL encoding of directory names.
-    filename is the original display name. Reuse encFilename tokens returned
-    by uploadFile or listFiles when downloading, previewing, or deleting a file,
-    without decoding or Base64URL-encoding them again. Resolve thumbnailUrl and
-    thumbnailLargeUrl against the API origin; each is a relative URL for an image response.
+    Create a transfer using a fresh UUID. Both modes return a sender-only writeToken.
+    Send it as a bearer credential for uploads, manifest writes and deletions.
+    Reads work with the link alone. Only successful sender reads and writes renew access
+    for one hour from success or the configured retention period if longer. Failures leave
+    access unchanged. Uploads must finish publication before the transfer expires.
+    If there is no room to renew access, the previous deadline remains in effect.
+    Both modes check the upload media type before authentication. They return 415 for
+    unsupported content types and encoded uploads. Only uploads and Secure manifest writes
+    accept a request body on transfer routes.
+    Both modes check multipart Content-Length and count incoming bytes, including chunked
+    requests. On a size violation the API stops writing the file and sends 413. It discards
+    any remaining bytes so the client can receive the response. A browser may finish sending
+    the request before reporting the status. Do not automatically retry a rejected upload.
+    Allow 64 KiB for framing above the Standard original or Secure transfer limit, subject
+    to available storage. File, preview and combined payload checks exclude framing.
+    Missing or expired transfers return 404 even before cleanup.
+    The API rechecks deadlines before returning a listing or handing off a download.
+    Successful transfer operations except whole-transfer deletion return
+    Transfer-Expires-At in UTC. HEAD reports the current deadline without renewing it.
+    The API exposes Transfer-Expires-At and Date to browser clients on permitted origins.
+    Each file expires independently after upload completion. At its deadline, listings
+    omit it and new download, preview and single-file deletion requests return 404
+    even before cleanup. Downloads already in progress can finish.
+    All transfer responses in both modes include Cache-Control: no-store and
+    X-Content-Type-Options: nosniff, including errors.
 
-    The API requires no authentication. Configure the generated client's base
-    URL for the deployment. Browser clients need a same-origin deployment or
-    a development/reverse proxy because the server does not enable CORS.
+    Default limits are 100,000,000 bytes per original plus encryption overhead for Secure,
+    1,000 originals and 1 GiB per transfer including previews and the Secure manifest.
+    The two modes share 16 simultaneous uploads, 10,000 transfer slots and 10 GiB for all
+    files, including in-progress uploads, previews and access records. Limits are configurable.
+    Lowering an upload limit leaves existing files and previews readable. Before rejecting
+    an upload for a transfer's file count or size, the API reclaims its expired files.
+    Anonymous reads and invalid tokens never renew access. Pass encFilename unchanged.
+    Preview URLs use lowercase UUIDs. Add the API base path to relative thumbnail URLs.
+    Use a same-origin API or proxy.
+
+    Standard filenames support up to 191 UTF-8 bytes. The server encodes them as Base64URL.
+    Secure clients encrypt filenames of up to 151 UTF-8 bytes and all file and preview bytes.
+    Keep the transfer key and plaintext on the client. Fetch the encryption details before
+    listing encrypted names.
 
 servers:
   - url: http://localhost:3000
-    description: Local development; override the client base URL for other deployments.
+    description: Local development. Override the client base URL for other deployments.
+  - url: /api/v2
+    description: Same-origin API through the Web development proxy or production Nginx.
 
 security: [ ]
 
 tags:
+  - name: Secure Transfer
+    description: Store opaque ciphertext with sender-only writes over HTTPS.
+
   - name: Files
-    description: Upload, list, preview, download, and delete files for a grouping identifier.
+    description: Create and manage Standard transfers and their files and previews.
 
   - name: Support
     description: Send a support request to the configured support email address.
 
 paths:
+  /transfer/{uuid}:
+    head:
+      tags: [ Files ]
+      operationId: checkTransfer
+      summary: Check standard transfer access without renewing it
+      description: The check ignores sender credentials and does not list files.
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      responses:
+        '204':
+          $ref: '#/components/responses/ActiveTransfer'
+        '400':
+          $ref: '#/components/responses/InvalidStatusRequest'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '500':
+          $ref: '#/components/responses/StatusCheckFailed'
+
+    put:
+      tags: [ Files ]
+      operationId: createTransfer
+      summary: Create a standard transfer
+      description: |
+        Use a fresh UUID in the path and send no body. Save the sender token from the response.
+        Creation allows 30 requests per minute per client address.
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      responses:
+        '201':
+          $ref: '#/components/responses/CreatedTransfer'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '409':
+          $ref: '#/components/responses/TransferExists'
+        '413':
+          $ref: '#/components/responses/TransferLimit'
+        '429':
+          $ref: '#/components/responses/CreationRateLimited'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
+    delete:
+      tags: [ Files ]
+      operationId: deleteTransfer
+      summary: Revoke the sender token and delete all transfer data
+      security:
+        - TransferWriter: [ ]
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      responses:
+        '204':
+          $ref: '#/components/responses/RemovedTransfer'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /secure/transfer/{uuid}:
+    head:
+      tags: [ Secure Transfer ]
+      operationId: checkSecureTransfer
+      summary: Check secure transfer access without renewing it
+      description: The check ignores sender credentials and does not list files.
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      responses:
+        '204':
+          $ref: '#/components/responses/ActiveTransfer'
+        '400':
+          $ref: '#/components/responses/InvalidStatusRequest'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '500':
+          $ref: '#/components/responses/StatusCheckFailed'
+
+    put:
+      tags: [ Secure Transfer ]
+      operationId: createSecureTransfer
+      summary: Create a secure transfer
+      description: |
+        Call when the first encrypted file is ready. Use a fresh UUID and send no body.
+        Creation starts the transfer lifetime. Use the returned sender token for both
+        the file upload and the independent manifest request. Creation reserves the stored
+        manifest size against both the transfer and shared storage limits. It returns 413
+        if there is insufficient space.
+        Creation allows 30 requests per minute per client address.
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      responses:
+        '201':
+          $ref: '#/components/responses/CreatedTransfer'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '409':
+          $ref: '#/components/responses/TransferExists'
+        '413':
+          $ref: '#/components/responses/TransferLimit'
+        '429':
+          $ref: '#/components/responses/CreationRateLimited'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
+    delete:
+      tags: [ Secure Transfer ]
+      operationId: deleteSecureTransfer
+      summary: Revoke the sender token and delete all transfer data
+      security:
+        - TransferWriter: [ ]
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      responses:
+        '204':
+          $ref: '#/components/responses/RemovedTransfer'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /secure/manifest/{uuid}:
+    parameters:
+      - $ref: '#/components/parameters/Uuid'
+    put:
+      tags: [ Secure Transfer ]
+      operationId: publishSecureManifest
+      summary: Store JSON encryption details for the transfer
+      description: |
+        Send once alongside the first upload. Files may arrive first. Recipients need these
+        details to decrypt the files. Retry a failed request with the same JSON.
+      security:
+        - TransferWriter: [ ]
+      requestBody:
+        required: true
+        description: Send at most 1 KiB of uncompressed JSON. Retries may reorder fields.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SecureManifest'
+      responses:
+        '201':
+          description: Encryption details saved.
+          headers:
+            Transfer-Expires-At:
+              $ref: '#/components/headers/TransferExpiresAt'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
+        '204':
+          description: Identical encryption details already saved.
+          headers:
+            Transfer-Expires-At:
+              $ref: '#/components/headers/TransferExpiresAt'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '409':
+          description: The existing manifest differs.
+        '413':
+          $ref: '#/components/responses/TransferLimit'
+        '415':
+          description: Expected uncompressed application/json.
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    get:
+      tags: [ Secure Transfer ]
+      security:
+        - { }
+        - TransferWriter: [ ]
+      operationId: downloadSecureManifest
+      summary: Fetch encryption details to unlock the transfer before listing files
+      responses:
+        '200':
+          description: The encryption details stored in manifest.json.
+          headers:
+            Transfer-Expires-At:
+              $ref: '#/components/headers/TransferExpiresAt'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecureManifest'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /secure/upload/{uuid}:
+    post:
+      tags: [ Secure Transfer ]
+      operationId: uploadSecureFile
+      summary: Store an encrypted file and its optional encrypted preview
+      description: |
+        Uploads require a valid sender token and can proceed without a manifest.
+        Use the encrypted filename for both multipart filenames. Keep all bytes
+        and the filename identical on retries. An existing name is replaced.
+        Default limits allow 1,000 originals and 1 GiB including previews and the manifest.
+      security:
+        - TransferWriter: [ ]
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [ file ]
+              additionalProperties: false
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  minLength: 41
+                  description: |
+                    Encrypted original with the encrypted filename as its multipart filename.
+                    The configurable file limit plus encryption overhead defaults to 100,001,656 bytes.
+                thumbnail:
+                  type: string
+                  format: binary
+                  description: |
+                    Use the same multipart filename as the original. The API stores and returns
+                    nonempty preview bytes unchanged. Previews count toward the transfer and
+                    shared storage limits. An empty or omitted part clears any previous preview.
+      responses:
+        '200':
+          description: Both fields contain the same encrypted filename.
+          headers:
+            Transfer-Expires-At:
+              $ref: '#/components/headers/TransferExpiresAt'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecureFileResponse'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '413':
+          $ref: '#/components/responses/TransferLimit'
+        '415':
+          $ref: '#/components/responses/UnsupportedUploadType'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
+  /secure/download/{uuid}:
+    get:
+      tags: [ Secure Transfer ]
+      security:
+        - { }
+        - TransferWriter: [ ]
+      operationId: listSecureFiles
+      summary: List encrypted filenames, byte counts, expiry times and preview paths
+      description: |
+        Fetch and unlock the manifest first. The server lists unexpired files in upload completion order,
+        oldest first, using the encrypted filename to break ties. Decrypt names locally.
+        Omit encrypted originals shorter than 41 bytes. Return a null preview URL if the
+        preview is missing or empty.
+        Each file expires one retention period after upload completion.
+        Renewing sender access does not change these timestamps.
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      responses:
+        '200':
+          description: Files in this transfer, including an empty array before the first upload.
+          headers:
+            Transfer-Expires-At:
+              $ref: '#/components/headers/TransferExpiresAt'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecureListFilesResponse'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /secure/download/{uuid}/{encFilename}:
+    get:
+      tags: [ Secure Transfer ]
+      security:
+        - { }
+        - TransferWriter: [ ]
+      operationId: downloadSecureFile
+      summary: Retrieve the encrypted original by encrypted filename
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+        - $ref: '#/components/parameters/SecureFilename'
+      responses:
+        '200':
+          $ref: '#/components/responses/EncryptedBytes'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+        '404':
+          $ref: '#/components/responses/FileNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /secure/thumbnail/{uuid}/{encFilename}:
+    get:
+      tags: [ Secure Transfer ]
+      security:
+        - { }
+        - TransferWriter: [ ]
+      operationId: getSecureThumbnail
+      summary: Retrieve the encrypted preview by encrypted filename
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+        - $ref: '#/components/parameters/SecureFilename'
+      responses:
+        '200':
+          $ref: '#/components/responses/EncryptedBytes'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+        '404':
+          $ref: '#/components/responses/ThumbnailNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /secure/upload/{uuid}/{encFilename}:
+    delete:
+      tags: [ Secure Transfer ]
+      operationId: deleteSecureFile
+      summary: Remove the encrypted original and preview together
+      security:
+        - TransferWriter: [ ]
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+        - $ref: '#/components/parameters/SecureFilename'
+      responses:
+        '204':
+          $ref: '#/components/responses/RemovedFile'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+        '404':
+          $ref: '#/components/responses/FileNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /mail:
     post:
       tags:
@@ -82,7 +499,9 @@ paths:
                 $ref: '#/components/schemas/ApiError'
               example:
                 statusCode: 400
-                message: 'from: Invalid email address'
+                message: |-
+                  ✖ Invalid email address
+                    → at from
                 error: Bad Request
 
         '502':
@@ -103,12 +522,14 @@ paths:
     post:
       tags:
         - Files
+      security:
+        - TransferWriter: [ ]
       operationId: uploadFile
       summary: Upload or replace one file
       description: |
         Send one file in the multipart field named file, with its original
-        filename. File contents are sent as binary data, including zero-byte
-        files. Let the HTTP client set the multipart boundary.
+        filename of up to 191 UTF-8 bytes. The default file limit is 100,000,000 bytes.
+        Zero-byte files are allowed. Let the HTTP client set the multipart boundary.
 
         Uploading the same original filename under the same UUID overwrites
         the existing file. filename is the original UTF-8 name, including its
@@ -120,7 +541,7 @@ paths:
         from content, regardless of filename or multipart content type.
         Unsupported or corrupt media, missing FFmpeg, and video processing limits
         still allow successful uploads without previews. Replacing a file removes
-        both obsolete previews. Original bytes are preserved; storage I/O errors
+        both obsolete previews. Original bytes are preserved. Storage I/O errors
         still fail the request.
 
       parameters:
@@ -136,6 +557,13 @@ paths:
       responses:
         '200':
           description: File saved successfully, including when replacing an existing file.
+          headers:
+            Transfer-Expires-At:
+              $ref: '#/components/headers/TransferExpiresAt'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
           content:
             application/json:
               schema:
@@ -147,23 +575,40 @@ paths:
         '400':
           $ref: '#/components/responses/UploadBadRequest'
 
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+
+        '413':
+          $ref: '#/components/responses/TransferLimit'
+
+        '415':
+          $ref: '#/components/responses/UnsupportedUploadType'
+
         '500':
           $ref: '#/components/responses/InternalServerError'
+
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
   /upload/{uuid}/{encFilename}:
     delete:
       tags:
         - Files
+      security:
+        - TransferWriter: [ ]
       operationId: deleteFile
       summary: Delete one uploaded file
       description: |
         Use the original UUID and an encFilename token returned by uploadFile
         or listFiles. Removes the selected original and both thumbnails, retaining
-        the UUID directory and all other files. No request body is required.
+        the UUID directory and all other files. Send an empty request body.
 
         Returns 204 with no response body only after the file is removed.
-        A missing file, including a repeated deletion, returns 404. An encFilename
-        identifying a directory also returns 404; directories are not deleted.
+        An expired or missing file, including a repeated deletion, returns 404.
+        An encFilename identifying a directory also returns 404.
 
       parameters:
         - $ref: '#/components/parameters/Uuid'
@@ -171,7 +616,10 @@ paths:
 
       responses:
         '204':
-          description: File deleted successfully; no response body.
+          $ref: '#/components/responses/RemovedFile'
+
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
 
         '400':
           $ref: '#/components/responses/InvalidEncFilename'
@@ -186,25 +634,28 @@ paths:
     get:
       tags:
         - Files
+      security:
+        - { }
+        - TransferWriter: [ ]
       operationId: listFiles
       summary: List files, sizes, expiry times, and thumbnail URLs for an identifier
       description: |
-        Returns files sorted by filesystem creation time, oldest first.
-        Equal creation times are ordered by encFilename. Reuploading a file
-        uses the replacement's creation time for both ordering and expiry.
-        expiresAt is the file's creation time plus the configured retention
-        period (60 minutes by default). If the filesystem reports a zero
-        creation time, ordering and expiry use the last modification time.
-        Cleanup runs once a minute.
-        Only regular files with canonical
-        UTF-8 Base64URL storage names are included. A missing storage directory, missing
-        UUID directory, or empty directory returns an empty files array with
-        status 200. Listing does not create directories or render previews.
+        Returns unexpired files sorted by upload completion time, oldest first.
+        Equal completion times are ordered by encFilename. Reuploading a file
+        uses the replacement's completion time for both ordering and expiry.
+        expiresAt is the upload completion time plus the configured retention
+        period (60 minutes by default).
+        Cleanup runs once a minute. Only regular files with a single link and
+        canonical UTF-8 Base64URL names are included. An active transfer with no files
+        returns an empty files array with status 200. A missing, expired or linked transfer returns 404.
+        Anonymous listings do not create directories or render previews.
         size is the current original file size, including zero for empty files.
+        filename matches the download attachment name. Use encFilename unchanged
+        for requests even if two entries have the same display name.
         Files removed before their metadata is read are omitted from the list.
-        thumbnailUrl selects the preview up to 256 by 256 pixels; thumbnailLargeUrl
+        thumbnailUrl selects the preview up to 256 by 256 pixels. thumbnailLargeUrl
         selects the preview up to 768 by 768 pixels, intended for Android.
-        Each URL is null when its preview is unavailable. Preview URLs remain
+        Each URL is null if its preview is missing, empty, linked or a directory. Preview URLs remain
         the same when a file is overwritten and always serve the current preview.
 
       parameters:
@@ -213,6 +664,13 @@ paths:
       responses:
         '200':
           description: Sorted file entries, or an empty array when no files are available.
+          headers:
+            Transfer-Expires-At:
+              $ref: '#/components/headers/TransferExpiresAt'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
           content:
             application/json:
               schema:
@@ -229,9 +687,17 @@ paths:
                         thumbnailUrl: null
                         thumbnailLargeUrl: null
                 noFiles:
-                  summary: Missing or empty directory
+                  summary: Active transfer with no files
                   value:
                     files: [ ]
+
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
 
         '500':
           $ref: '#/components/responses/InternalServerError'
@@ -240,6 +706,9 @@ paths:
     get:
       tags:
         - Files
+      security:
+        - { }
+        - TransferWriter: [ ]
       operationId: downloadFile
       summary: Download one file as binary data
       description: |
@@ -249,7 +718,7 @@ paths:
         such as a Blob and retain response headers when the attachment name
         is needed. Separate files can be downloaded with independent requests.
 
-        The Content-Disposition header supplies the attachment name and
+        The Content-Disposition header uses the display name from the listing and
         supports Unicode names through filename*. Error responses use
         application/json rather than the successful response's binary format.
 
@@ -261,18 +730,19 @@ paths:
         '200':
           description: The original file bytes.
           headers:
+            Transfer-Expires-At:
+              $ref: '#/components/headers/TransferExpiresAt'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
             Content-Disposition:
-              description: Attachment filename formatted by Express; Unicode names may include filename*.
+              description: Express formats the attachment filename. Unicode names may include filename*.
               schema:
                 type: string
               example: attachment; filename=report.pdf
             Content-Length:
-              description: File size in bytes, including zero for an empty file.
-              schema:
-                type: integer
-                format: int64
-                minimum: 0
-              example: 1024
+              $ref: '#/components/headers/ContentLength'
           content:
             application/octet-stream:
               schema:
@@ -282,6 +752,8 @@ paths:
         '400':
           $ref: '#/components/responses/InvalidEncFilename'
 
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
         '404':
           $ref: '#/components/responses/FileNotFound'
 
@@ -292,6 +764,9 @@ paths:
     get:
       tags:
         - Files
+      security:
+        - { }
+        - TransferWriter: [ ]
       operationId: getThumbnail
       summary: Fetch a generated image or video thumbnail
       description: |
@@ -313,35 +788,15 @@ paths:
 
       responses:
         '200':
-          description: The thumbnail bytes.
-          headers:
-            Content-Disposition:
-              schema:
-                type: string
-              example: inline
-            Cache-Control:
-              schema:
-                type: string
-              example: no-store
-          content:
-            image/webp:
-              schema:
-                type: string
-                format: binary
+          $ref: '#/components/responses/WebpThumbnail'
 
         '400':
           $ref: '#/components/responses/InvalidEncFilename'
 
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
         '404':
-          description: The original or preview is unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
-              example:
-                statusCode: 404
-                message: Thumbnail not found
-                error: Not Found
+          $ref: '#/components/responses/ThumbnailNotFound'
 
         '500':
           $ref: '#/components/responses/InternalServerError'
@@ -350,6 +805,9 @@ paths:
     get:
       tags:
         - Files
+      security:
+        - { }
+        - TransferWriter: [ ]
       operationId: getLargeThumbnail
       summary: Fetch a large image or video thumbnail for Android
       description: |
@@ -372,53 +830,64 @@ paths:
 
       responses:
         '200':
-          description: The large thumbnail bytes.
-          headers:
-            Content-Disposition:
-              schema:
-                type: string
-              example: inline
-            Cache-Control:
-              schema:
-                type: string
-              example: no-store
-          content:
-            image/webp:
-              schema:
-                type: string
-                format: binary
+          $ref: '#/components/responses/WebpThumbnail'
 
         '400':
           $ref: '#/components/responses/InvalidEncFilename'
 
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
         '404':
-          description: The original or preview is unavailable.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
-              example:
-                statusCode: 404
-                message: Thumbnail not found
-                error: Not Found
+          $ref: '#/components/responses/ThumbnailNotFound'
 
         '500':
           $ref: '#/components/responses/InternalServerError'
 
 components:
+  securitySchemes:
+    TransferWriter:
+      type: http
+      scheme: bearer
+      description: Use writeToken for writes or to renew sender access on a read. It cannot unlock files.
+
+  headers:
+    ContentLength:
+      description: Response size in bytes, including zero for an empty Standard original.
+      schema:
+        type: integer
+        format: int64
+        minimum: 0
+      example: 1024
+    TransferExpiresAt:
+      description: Current UTC transfer deadline, independent of individual file deadlines.
+      schema:
+        type: string
+        format: date-time
+    NoStore:
+      schema:
+        type: string
+        enum: [ no-store ]
+    NoSniff:
+      schema:
+        type: string
+        enum: [ nosniff ]
+
   parameters:
     Uuid:
       name: uuid
       in: path
       required: true
-      description: |
-        Original grouping identifier, URL-encoded as a path segment.
-        Supply the same value for upload, listing, download, preview, and deletion. Do not
-        Base64URL-encode this parameter; the server encodes it internally.
+      description: Original UUID. The API uses lowercase UUIDs for storage and preview URLs.
       schema:
-        type: string
-        minLength: 1
-      example: your-uuid
+        $ref: '#/components/schemas/Uuid'
+
+    SecureFilename:
+      name: encFilename
+      in: path
+      required: true
+      description: Pass the encrypted filename from the listing unchanged.
+      schema:
+        $ref: '#/components/schemas/SecureFilename'
 
     EncFilename:
       name: encFilename
@@ -429,6 +898,94 @@ components:
         $ref: '#/components/schemas/EncFilename'
 
   schemas:
+    SecureManifest:
+      type: object
+      additionalProperties: false
+      required: [ version, kdf, salt, nonce, wrappedTransferKey ]
+      properties:
+        version:
+          type: integer
+          enum: [ 2 ]
+        kdf:
+          type: object
+          additionalProperties: false
+          required: [ algorithm, iterations, memoryMiB ]
+          properties:
+            algorithm:
+              type: string
+              enum: [ Argon2id ]
+            iterations:
+              type: integer
+              enum: [ 2 ]
+            memoryMiB:
+              type: integer
+              enum: [ 64 ]
+        salt:
+          type: string
+          description: 16 random bytes encoded as unpadded Base64URL.
+          pattern: '^[A-Za-z0-9_-]{21}[AQgw]$'
+        nonce:
+          type: string
+          description: 24 random bytes encoded as unpadded Base64URL.
+          pattern: '^[A-Za-z0-9_-]{32}$'
+        wrappedTransferKey:
+          type: string
+          description: 32 encrypted key bytes and a 16-byte tag encoded as unpadded Base64URL.
+          pattern: '^[A-Za-z0-9_-]{64}$'
+
+    Uuid:
+      type: string
+      format: uuid
+      pattern: '^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$'
+      example: 71910067-a7f1-41bd-a84a-3b9e1ad2a8a7
+
+    SecureFilename:
+      type: string
+      minLength: 55
+      maxLength: 255
+      pattern: '^[a-zA-Z0-9_-]+$'
+      description: Canonical unpadded Base64URL encoding of the nonce and authenticated encrypted filename.
+
+    SecureFileResponse:
+      type: object
+      required: [ encFilename, filename ]
+      properties:
+        encFilename:
+          $ref: '#/components/schemas/SecureFilename'
+        filename:
+          $ref: '#/components/schemas/SecureFilename'
+
+    SecureListFilesResponse:
+      type: object
+      required: [ files ]
+      properties:
+        files:
+          type: array
+          description: Unexpired files. The configurable upload count defaults to 1,000 per transfer.
+          items:
+            allOf:
+              - $ref: '#/components/schemas/SecureFileResponse'
+              - type: object
+                required: [ size, expiresAt, thumbnailUrl, thumbnailLargeUrl ]
+                properties:
+                  size:
+                    type: integer
+                    format: int64
+                    minimum: 41
+                    description: Encrypted original size in bytes.
+                  expiresAt:
+                    type: string
+                    format: date-time
+                    description: Upload completion time plus the configured retention period, in UTC.
+                  thumbnailUrl:
+                    type: string
+                    nullable: true
+                    description: API-relative path for the encrypted preview, or null.
+                  thumbnailLargeUrl:
+                    type: string
+                    nullable: true
+                    description: Always null for secure files.
+
     SendSupportEmailRequest:
       type: object
       required:
@@ -467,12 +1024,12 @@ components:
     EncFilename:
       type: string
       minLength: 1
+      maxLength: 255
       pattern: '^[A-Za-z0-9_-]+$'
       description: |
         Canonical unpadded Base64URL encoding of a complete UTF-8 filename,
-        including its extension. Validity requires a UTF-8 decode/re-encode
-        round trip, not just matching the alphabet. Treat this value as an
-        opaque token when calling the API.
+        including its extension. The decoded name must be valid UTF-8 and
+        re-encode to the same token. Pass this value unchanged to the API.
       example: cmVwb3J0LnBkZg
 
     UploadFileRequest:
@@ -483,7 +1040,9 @@ components:
         file:
           type: string
           format: binary
-          description: One file's raw bytes, with its original filename in the multipart part.
+          description: |
+            Raw file bytes with the original filename of up to 191 UTF-8 bytes in the multipart part.
+            The configurable file limit defaults to 100,000,000 bytes.
 
     UploadFileResponse:
       type: object
@@ -512,7 +1071,9 @@ components:
           $ref: '#/components/schemas/EncFilename'
         filename:
           type: string
-          description: Original UTF-8 filename, including its extension.
+          description: |
+            UTF-8 display name with directory components removed using both slash styles.
+            An empty basename, a single dot or two dots appear as "download".
           example: photo.png
         size:
           type: integer
@@ -523,18 +1084,18 @@ components:
         expiresAt:
           type: string
           format: date-time
-          description: Time in UTC when the file becomes eligible for cleanup.
+          description: UTC deadline for starting downloads and previews of this file.
           example: '2026-12-15T15:00:00.000Z'
         thumbnailUrl:
           type: string
           nullable: true
           description: Stable API-origin-relative URL for the current preview up to 256 by 256 pixels; null when unavailable.
-          example: /thumbnail/your-uuid/cGhvdG8ucG5n
+          example: /thumbnail/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/cGhvdG8ucG5n
         thumbnailLargeUrl:
           type: string
           nullable: true
           description: Stable API-origin-relative URL for the current preview up to 768 by 768 pixels, intended for Android; null when unavailable.
-          example: /thumbnail/large/your-uuid/cGhvdG8ucG5n
+          example: /thumbnail/large/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/cGhvdG8ucG5n
 
     ListFilesResponse:
       type: object
@@ -543,7 +1104,9 @@ components:
       properties:
         files:
           type: array
-          description: File entries sorted by filesystem creation time, oldest first, with encFilename breaking ties; empty if the directory is missing or empty.
+          description: |
+            Unexpired files sorted by upload completion time, oldest first, with encFilename breaking ties.
+            An active transfer can have an empty list. The configurable upload count defaults to 1,000 per transfer.
           items:
             $ref: '#/components/schemas/FileListItem'
 
@@ -562,11 +1125,138 @@ components:
           description: Error message returned by the server.
         error:
           type: string
-          description: HTTP error label when provided; unexpected server errors may omit it.
+          description: Optional HTTP error label.
 
   responses:
+    EncryptedBytes:
+      description: Encrypted bytes as uploaded, without a filename.
+      headers:
+        Transfer-Expires-At:
+          $ref: '#/components/headers/TransferExpiresAt'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Content-Type-Options:
+          $ref: '#/components/headers/NoSniff'
+        Content-Length:
+          $ref: '#/components/headers/ContentLength'
+      content:
+        application/octet-stream:
+          schema:
+            type: string
+            format: binary
+    WebpThumbnail:
+      description: Generated WebP preview at the requested size.
+      headers:
+        Transfer-Expires-At:
+          $ref: '#/components/headers/TransferExpiresAt'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Content-Type-Options:
+          $ref: '#/components/headers/NoSniff'
+        Content-Length:
+          $ref: '#/components/headers/ContentLength'
+        Content-Disposition:
+          schema:
+            type: string
+            enum: [ inline ]
+      content:
+        image/webp:
+          schema:
+            type: string
+            format: binary
+    RemovedFile:
+      description: The file and its previews were removed. Other files and transfer metadata remain.
+      headers:
+        Transfer-Expires-At:
+          $ref: '#/components/headers/TransferExpiresAt'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Content-Type-Options:
+          $ref: '#/components/headers/NoSniff'
+    RemovedTransfer:
+      description: Transfer removed.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Content-Type-Options:
+          $ref: '#/components/headers/NoSniff'
+    ActiveTransfer:
+      description: Transfer is active. No response body.
+      headers:
+        Transfer-Expires-At:
+          $ref: '#/components/headers/TransferExpiresAt'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Content-Type-Options:
+          $ref: '#/components/headers/NoSniff'
+    CreatedTransfer:
+      description: Transfer created. Save the writeToken in sender memory only.
+      headers:
+        Transfer-Expires-At:
+          $ref: '#/components/headers/TransferExpiresAt'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Content-Type-Options:
+          $ref: '#/components/headers/NoSniff'
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ expiresAt, writeToken ]
+            additionalProperties: false
+            properties:
+              expiresAt:
+                type: string
+                format: date-time
+                description: Initial sender deadline in UTC. Only successful sender operations can extend it.
+              writeToken:
+                type: string
+                pattern: '^[A-Za-z0-9_-]{43}$'
+                description: One-time response field used only for sender authorization.
+    InvalidStatusRequest:
+      description: Invalid UUID or nonempty request body.
+    StatusCheckFailed:
+      description: An unexpected server error occurred while checking access.
+    TransferExists:
+      description: The UUID already exists in this mode.
+    CreationRateLimited:
+      description: More than 30 creation requests per client address in one minute in this mode.
+      headers:
+        Retry-After:
+          description: Seconds to wait before creating another transfer.
+          schema:
+            type: integer
+            minimum: 0
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    UnsupportedUploadType:
+      description: Expected uncompressed multipart/form-data.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    TransferUnavailable:
+      description: The active transfer or simultaneous upload limit was reached.
+    InvalidTransferRequest:
+      description: Invalid transfer ID, filename or request body.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    InvalidWriter:
+      description: Missing, invalid or unrelated sender credential.
+    TransferMissing:
+      description: Transfer or file expired, or the transfer, manifest, staged upload or requested file is missing or linked.
+    TransferLimit:
+      description: A request, file, file count, transfer or storage limit was exceeded.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
     UploadBadRequest:
-      description: The required file was omitted or the multipart upload was rejected.
+      description: The UUID is invalid, the file is missing, a name exceeds 191 UTF-8 bytes or the multipart upload was rejected.
       content:
         application/json:
           schema:
@@ -576,11 +1266,11 @@ components:
               summary: No file supplied in the file field
               value:
                 statusCode: 400
-                message: File is required
+                message: Missing file
                 error: Bad Request
 
     InvalidEncFilename:
-      description: The encFilename token is not canonical UTF-8 Base64URL.
+      description: The group ID is invalid or encFilename is invalid or longer than 255 characters.
       content:
         application/json:
           schema:
@@ -591,7 +1281,7 @@ components:
             error: Bad Request
 
     FileNotFound:
-      description: The UUID directory or file is missing, or the token does not identify a regular file.
+      description: Transfer or file expired, or the requested file or directory is missing, linked or invalid.
       content:
         application/json:
           schema:
@@ -599,6 +1289,17 @@ components:
           example:
             statusCode: 404
             message: File not found
+            error: Not Found
+
+    ThumbnailNotFound:
+      description: The original or preview is unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example:
+            statusCode: 404
+            message: Thumbnail not found
             error: Not Found
 
     InternalServerError:

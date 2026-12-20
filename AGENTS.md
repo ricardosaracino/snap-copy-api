@@ -1,15 +1,50 @@
 # AGENTS.md
 
-# TypeScript changes
+## Project scope
+
+- Treat other projects as read-only, including when running scripts or tools. The only exception
+  is `../snap-copy-ops/README.md`.
+- When a change affects production setup or operation, update the relevant sections of that README
+  as part of the same task. This includes environment variables, Nginx and CORS settings, build
+  and runtime requirements, deployment, verification and rollback. Leave accurate guidance unchanged.
+- Follow the documentation and validation instructions in `../snap-copy-ops/AGENTS.md`. Preserve
+  existing edits and use placeholders for secrets.
+- Never stage, commit or push changes in `snap-copy-ops`. If you update its README, tell the user
+  in the final response what changed and that it needs manual review. If you cannot update it,
+  report what still needs to change and why.
+
+## Standard and Secure transfers
+
+- The API owns all request validation, transfer rules and configurable limits. Define each rule
+  and configuration value once on the server. Enforce it for every client, including requests
+  with missing or inaccurate size headers. Do not send limits to the UI for client-side enforcement.
+- Keep Standard and Secure behavior consistent. Review both paths whenever a transfer rule changes
+  and use the same server implementation for shared validation, limits, errors and cleanup.
+- Return the appropriate HTTP status for each outcome, including `413` for oversized uploads.
+  Use the same status for the same failure in both modes. Document statuses in OpenAPI and
+  test them at the HTTP boundary. Clients must be able to react without parsing error messages.
+- Preserve differences required by encryption, manifests and preview generation. Account for
+  encryption overhead when comparing sizes. Document intentional differences and test both modes
+  at the same boundaries, including failure and cancellation.
+
+## Questions
+
+- Answer questions without running commands, editing files, or carrying out the action discussed unless the user explicitly asks you to act.
+- If intent is unclear, answer the question and stop. For example, “Can we remove this dependency?” calls for an assessment. “Remove this dependency” authorizes the change.
+
+## TypeScript changes
 
 Whenever you create or edit a `.ts`, `.tsx`, `.mts`, or `.cts` file, run the following steps before handing back the work. Include tests and declaration files. Run commands from the owning package directory.
 
-## Before editing
+### Before editing
 
 - Read `package.json`, the applicable `.editorconfig` files, and the project's Prettier and lint configurations. Use the project's package manager, local tools, plugins, and ignore rules.
 - Resolve EditorConfig settings per file. Honour nested overrides, test exceptions, and `unset` values. Follow applicable JetBrains `ij_typescript_*` settings for imports, quotes, semicolons, and braces when writing code.
+- Keep consecutive imports in one block with no blank lines between them, including type-only and side-effect imports. Preserve side-effect order and leave one blank line after the import block.
+- Keep the opening brace on the declaration line and the closing brace on the next line for empty classes, constructors and other code blocks. Keep empty object literals as `{}`.
+- In NestJS `@Module` declarations, omit blank lines between metadata properties and between entries in the `imports`, `controllers`, `providers`, and `exports` arrays.
 
-## After editing
+### After editing
 
 1. **Format the changed files.** Run `npm exec --no -- prettier --write` followed by the quoted paths of the TypeScript files you changed. Keep EditorConfig support enabled. Avoid repository-wide writes.
 2. **Lint the project.** Run `npm run lint`. If the script is missing, run the configured local linter on the changed files, preserving project flags such as `--type-aware`. Fix issues introduced by your changes. Use `lint:fix` only if it can limit writes to the intended files.
@@ -19,6 +54,12 @@ Whenever you create or edit a `.ts`, `.tsx`, `.mts`, or `.cts` file, run the fol
 Repeat the checks after any fixes. Review the diff and preserve unrelated edits. Do not weaken rules, add suppressions, or change project settings to make checks pass.
 
 In the final response, briefly report which checks passed, failed, or could not run. Identify any pre-existing failures or conflicting rules separately.
+
+### Project checks
+
+Use `npm.cmd` in PowerShell if script execution is blocked. `npm run check` runs the formatting check, type-aware lint, type checking, unit tests, end-to-end tests and production build. It does not write formatting changes. Run `npm audit` separately for the lockfile.
+
+The [formatting exclusions](./.prettierignore) cover tests, helpers and fixtures. Keep them linted and type-checked. The format scripts scan all supported project files, including configuration, Markdown and [openapi.yaml](./openapi.yaml). See the [video fixtures](./src/thumbnail/fixtures/README.md) for the FFmpeg test setup.
 
 ## NestJS
 
@@ -47,7 +88,9 @@ A route handler can return a web `Response`, a `ReadableStream` or an async gene
 
 Nest's packages are ESM only, and this project is ESM too: relative imports end in `.js`, `__dirname` doesn't exist (use `import.meta.dirname`), and tests run on Vitest, so mocks are `vi.fn()`, not `jest.fn()`.
 
-In this project, `src/main.ts` creates the app and listens on `PORT` (3000 by default), and `src/app.module.ts` is the root module that imports the feature modules. Controllers are registered in their feature modules. Unit and e2e tests sit beside the feature code under `src/` as `*.spec.ts` and `*.e2e-spec.ts`; Vitest runs them (`npm test`, `npm run test:e2e`).
+In this project, `src/main.ts` creates the app and listens on `PORT` (3000 by default). The root `src/app.module.ts` imports the feature modules. Register controllers in their feature modules. Unit and e2e tests sit beside the feature code under `src/` as `*.spec.ts` and `*.e2e-spec.ts`. Vitest runs them with `npm test` and `npm run test:e2e`.
+
+Use [createTestApp](./test/create-test-app.ts) for HTTP suites. It applies [configureHttp](./src/configure-http.ts) before initialization and replaces Mailtrap. Point file operations at temporary test directories. Keep shared HTTP behavior in `configureHttp` so it also runs in production.
 
 When a task says how to test, follow it. When it says nothing, cover the behaviour you change with focused tests rather than adding broad e2e suites.
 

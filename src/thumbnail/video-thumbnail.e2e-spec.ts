@@ -1,18 +1,16 @@
-import type { INestApplication } from '@nestjs/common';
-import { Logger } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import { Test } from '@nestjs/testing';
+import { type INestApplication, Logger } from '@nestjs/common';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import sharp from 'sharp';
 import request from 'supertest';
-import { AppModule } from '../app.module.js';
+import { createTestApp } from '../../test/create-test-app.js';
+import { groupId, sender } from '../../test/groups.js';
 import type { FileListItemDto } from '../common/file.dto.js';
 import { VideoFrameService } from './video-frame.service.js';
 
-const executable = process.env.FFMPEG_PATH?.trim() || 'ffmpeg';
+const executable = process.env['FFMPEG_PATH']?.trim() || 'ffmpeg';
 const ffmpegAvailable = await new Promise<boolean>((ready) => {
   execFile(
     executable,
@@ -25,7 +23,7 @@ const ffmpegAvailable = await new Promise<boolean>((ready) => {
 describe('Video thumbnails (e2e)', () => {
   let app: INestApplication | undefined;
   let root: string;
-  const uuid = 'videos';
+  const uuid = groupId;
   // The extension and multipart type deliberately do not identify video content.
   const filename = 'clip.bin';
   const encFilename = Buffer.from(filename).toString('base64url');
@@ -47,14 +45,7 @@ describe('Video thumbnails (e2e)', () => {
   });
 
   async function start(ffmpegPath: string) {
-    const module = await Test.createTestingModule({ imports: [AppModule] })
-      .overrideProvider(ConfigService)
-      .useValue(
-        new ConfigService({ UPLOAD_DIR: root, FFMPEG_PATH: ffmpegPath }),
-      )
-      .compile();
-    app = module.createNestApplication();
-    await app.init();
+    app = await createTestApp({ UPLOAD_DIR: root, FFMPEG_PATH: ffmpegPath });
   }
 
   function fixture(name: string) {
@@ -64,6 +55,7 @@ describe('Video thumbnails (e2e)', () => {
   async function upload(contents: Buffer) {
     await request(app!.getHttpServer())
       .post(`/upload/${uuid}`)
+      .set('Authorization', await sender(app!, uuid))
       .attach('file', contents, {
         filename,
         contentType: 'application/octet-stream',
@@ -82,7 +74,7 @@ describe('Video thumbnails (e2e)', () => {
     const response = await request(app!.getHttpServer())
       .get(`/download/${uuid}/${encFilename}`)
       .expect(200);
-    expect(response.body).toEqual(contents);
+    expect(contents.equals(response.body)).toBe(true);
   }
 
   async function preview(url: string, width: number, height: number) {
@@ -185,6 +177,7 @@ describe('Video thumbnails (e2e)', () => {
       }
       await request(app!.getHttpServer())
         .delete(`/upload/${uuid}/${encFilename}`)
+        .set('Authorization', await sender(app!, uuid))
         .expect(204);
       expect(await list()).toEqual([]);
       for (const url of urls) {

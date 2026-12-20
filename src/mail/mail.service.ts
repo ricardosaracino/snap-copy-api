@@ -1,8 +1,10 @@
 import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { MailtrapClient } from 'mailtrap';
-
+import { z } from 'zod';
 import type { SendSupportEmail } from './send-support-email.schema.js';
+
+const providerFailure = z.object({ response: z.object({ status: z.int().min(300).max(599) }) });
 
 @Injectable()
 export class MailService {
@@ -27,12 +29,14 @@ export class MailService {
 
   async sendSupportEmail({ from, subject, body }: SendSupportEmail): Promise<void> {
 
+    const message = escapeHtml(body).replace(/\r\n|\r|\n/g, '<br/>');
+
     const html = `
-          <div style="font-family: Arial, Helvetica, sans-serif; font-size: 14px; line-height: 1.5;">
-            <p><strong>From:</strong> ${escapeHtml(from)}</p>
-            <p><strong>Subject:</strong> ${escapeHtml(subject)}</p>
-            <div style="white-space: pre-wrap;">${escapeHtml(body).replace(/\r\n|\r|\n/g, '<br/>')}</div>
-          </div>`;
+      <div style="font-family: Arial, Helvetica, sans-serif; font-size: 14px; line-height: 1.5;">
+        <p><strong>From:</strong> ${escapeHtml(from)}</p>
+        <p><strong>Subject:</strong> ${escapeHtml(subject)}</p>
+        <div style="white-space: pre-wrap;">${message}</div>
+      </div>`;
 
     let code: number | undefined;
 
@@ -55,7 +59,9 @@ export class MailService {
     } catch (error: unknown) {
 
       // SDK errors can include the token and message in their cause. Keep only status.
-      code = providerStatus(error);
+      if (error instanceof Error) {
+        code = providerFailure.safeParse(error.cause).data?.response.status;
+      }
     }
 
     this.logger.error('Support email delivery failed', { code });
@@ -70,30 +76,5 @@ function escapeHtml(value: string): string {
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
-
-function providerStatus(error: unknown): number | undefined {
-
-  // Mailtrap wraps the HTTP error in Error.cause.
-  if (!(error instanceof Error) || !error.cause || typeof error.cause !== 'object') {
-    return undefined;
-  }
-
-  if (!('response' in error.cause)) {
-    return undefined;
-  }
-
-  const response = error.cause.response;
-
-  if (!response || typeof response !== 'object' || !('status' in response)) {
-    return undefined;
-  }
-
-  const status = response.status;
-
-  return typeof status === 'number' && Number.isInteger(status) && status >= 300 && status <= 599
-    ? status
-    : undefined;
+    .replace(/["']/g, (quote) => (quote === '"' ? '&quot;' : '&#39;'));
 }

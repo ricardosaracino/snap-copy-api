@@ -1,6 +1,5 @@
 import { ConfigModule, ConfigService } from '@nestjs/config';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
+import { Test, type TestingModule } from '@nestjs/testing';
 import { MailtrapClient } from 'mailtrap';
 import { mailEnvironmentSchema } from './mail.config.js';
 import { MailModule } from './mail.module.js';
@@ -79,6 +78,8 @@ describe('mail configuration', () => {
     ['MAIL_TO', 'not-an-email'],
     ['MAIL_TO', 'first@example.com,second@example.com'],
     ['MAIL_SUBJECT', '   '],
+    ['MAIL_SUBJECT', '\rSupport'],
+    ['MAIL_SUBJECT', 'Support\n'],
     ['MAIL_SUBJECT', 'Support\r\nBcc: other@example.com'],
   ])('refuses to start with invalid %s (%s)', async (key, value) => {
     vi.stubEnv(key, value);

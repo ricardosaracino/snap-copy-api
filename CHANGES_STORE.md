@@ -1,3 +1,23 @@
+## Release 2.0.0
+
+- Only the sender can add or remove files in Standard Share and Secure Share.
+- Choose Secure to encrypt files, filenames and previews in your browser before uploading.
+- Create a transfer key or generate one with six random words.
+- Send the key separately from the link so recipients can unlock the files in their browser.
+- Keep your key safe. Snap Copy can’t recover it.
+- You can remove a whole transfer at once in either sharing mode.
+- Share up to 1,000 files per transfer, with a limit of 100 MB per file and 1 GiB including previews.
+- See a size limit message when an upload is too large in either sharing mode.
+- Adding or removing a file normally gives you another hour to manage the transfer.
+- Failed uploads and deletions leave the transfer deadline unchanged.
+- Each file keeps its own one-hour lifetime, even when you add more files.
+- Expired files disappear from the list even while previews are loading.
+- Add or replace files as soon as expired files free up space.
+- See the same filename in Standard Share and when you download the file.
+- Keep downloading shared files and previews if the upload size limit goes down.
+- Replace or remove a Secure file even if its preview is unusually large.
+- Shared links stop working as soon as the transfer expires.
+
 ## Release 1.0.1
 
 - Share files by link or QR code without an account.

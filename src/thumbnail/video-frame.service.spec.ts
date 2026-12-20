@@ -111,6 +111,19 @@ describe('VideoFrameService', () => {
     },
   );
 
+  it('reuses a single output buffer and joins fragmented frames in order', async () => {
+    const single = extractMp4();
+    await started(1);
+    children[0].close(frame);
+    expect(await single).toBe(frame);
+
+    const fragmented = extractMp4();
+    await started(2);
+    children[1].stdout.write(frame.subarray(0, 3));
+    children[1].close(frame.subarray(3));
+    expect(await fragmented).toEqual(frame);
+  });
+
   it('falls back once to the first frame when seeking produces no frame', async () => {
     const result = extractMp4();
     await started(1);

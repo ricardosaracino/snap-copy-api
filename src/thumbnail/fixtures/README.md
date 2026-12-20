@@ -2,12 +2,30 @@
 
 Generated from FFmpeg's solid-color sources with FFmpeg 9.1. These files contain no third-party media and are covered by the repository's MIT license.
 
-- `landscape.mp4`: H.264, 800×400, two seconds at 10 fps. Red for the first second, blue for the second. Checks selection at one second.
-- `rotated.mov`: The same video with a 90-degree display rotation matrix. Checks portrait previews.
-- `landscape.webm`: The same video encoded as VP9. Checks WebM detection and decoding.
-- `short.mp4`: H.264, 160×80, 0.2 seconds, solid green. Checks first-frame fallback and no enlargement.
+## Run the video tests
 
-To regenerate from this directory with FFmpeg on PATH:
+From the repository root, run `npm run test:e2e -- src/thumbnail/video-thumbnail.e2e-spec.ts`.
+The [video tests](../video-thumbnail.e2e-spec.ts) check `FFMPEG_PATH` in the shell or use
+`ffmpeg` on PATH. If the version check fails, Vitest skips the decoding tests. The tests for
+uploads without FFmpeg still run. See the [setup guide](../../../README.md#optional-ffmpeg-setup).
+
+For release checks, set `FFMPEG_PATH` in the test shell if FFmpeg is outside `PATH`.
+Run `npm run check` from the repository root and confirm the video tests ran without skips.
+
+The three two-second clips use 800×400 frames at 10 fps. The first second is red and the
+second is blue, so a blue preview confirms selection at one second. The 0.2-second green
+clip exercises the fallback to the first frame without enlargement.
+
+| File             | Video                   | Small WebP | Large WebP | Frame |
+|------------------|-------------------------|------------|------------|-------|
+| `landscape.mp4`  | H.264                   | 256×128    | 768×384    | Blue  |
+| `rotated.mov`    | H.264 with 90° rotation | 128×256    | 384×768    | Blue  |
+| `landscape.webm` | VP9                     | 256×128    | 768×384    | Blue  |
+| `short.mp4`      | H.264 at 160×80         | 160×80     | 160×80     | Green |
+
+## Regenerate the fixtures
+
+Run these commands in this directory with FFmpeg on PATH. They overwrite all four files.
 
 ```bash
 ffmpeg -y -f lavfi -i "color=c=red:s=800x400:r=10:d=1" -f lavfi -i "color=c=blue:s=800x400:r=10:d=1" -filter_complex "[0:v][1:v]concat=n=2:v=1:a=0" -c:v libx264 -threads 1 -preset ultrafast -pix_fmt yuv420p -movflags +faststart landscape.mp4

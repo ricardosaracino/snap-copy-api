@@ -1,11 +1,10 @@
 import type { INestApplication } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import { Test } from '@nestjs/testing';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import request from 'supertest';
-import { AppModule } from '../app.module.js';
+import { createTestApp } from '../../test/create-test-app.js';
+import { groupId, otherId, sender } from '../../test/groups.js';
 
 function listItem(encFilename: string, size: number) {
   return {
@@ -18,7 +17,7 @@ function listItem(encFilename: string, size: number) {
   };
 }
 
-describe('DownloadController (e2e)', () => {
+describe('Standard downloads (e2e)', () => {
   let app: INestApplication;
   let directory: string;
   let uploadDirectory: string;
@@ -26,40 +25,34 @@ describe('DownloadController (e2e)', () => {
   beforeEach(async () => {
     directory = await mkdtemp(join(tmpdir(), 'snap-copy-download-test-'));
     uploadDirectory = join(directory, 'uploads');
-    const module = await Test.createTestingModule({ imports: [AppModule] })
-      .overrideProvider(ConfigService)
-      .useValue(
-        new ConfigService({
-          UPLOAD_DIR: uploadDirectory,
-          UPLOAD_RETENTION_MINUTES: '15',
-        }),
-      )
-      .compile();
-    app = module.createNestApplication();
-    await app.init();
+    app = await createTestApp({ UPLOAD_DIR: uploadDirectory, UPLOAD_RETENTION_MINUTES: 15 });
   });
 
   async function upload(uuid: string, filename: string, contents: Buffer) {
     const encFilename = Buffer.from(filename, 'utf8').toString('base64url');
     await request(app.getHttpServer())
       .post(`/upload/${encodeURIComponent(uuid)}`)
+      .set('Authorization', await sender(app, uuid))
       .attach('file', contents, filename)
       .expect(200, { encFilename, filename });
     return encFilename;
   }
 
   async function expectSingleFile(endpoint: string, encFilename: string, size: number) {
-    const response = await request(app.getHttpServer()).get(endpoint).expect(200);
+    const response = await request(app.getHttpServer())
+      .get(endpoint)
+      .expect(200)
+      .expect('Cache-Control', 'no-store');
     expect(response.body).toEqual({ files: [listItem(encFilename, size)] });
   }
 
-  it('calculates expiry from the file creation time and configured retention', async () => {
-    const uuid = 'timestamps';
+  it('calculates expiry from the stored publication time and configured retention', async () => {
+    const uuid = groupId;
     const encFilename = await upload(uuid, 'file.txt', Buffer.from('contents'));
     const encodedUuid = Buffer.from(uuid).toString('base64url');
     const path = join(uploadDirectory, encodedUuid, encFilename);
     await utimes(path, new Date(), new Date(Date.now() - 60_000));
-    const { birthtimeMs, mtimeMs } = await stat(path);
+    const { mtimeMs } = await stat(path);
 
     const response = await request(app.getHttpServer())
       .get(`/download/${uuid}`)
@@ -67,18 +60,18 @@ describe('DownloadController (e2e)', () => {
 
     expect(response.body.files[0]).toEqual({
       ...listItem(encFilename, 8),
-      expiresAt: new Date(Math.ceil(birthtimeMs || mtimeMs) + 15 * 60_000).toISOString(),
+      expiresAt: new Date(Math.ceil(mtimeMs) + 15 * 60_000).toISOString(),
     });
   });
 
   it('lists regular files belonging to the supplied identifier', async () => {
-    const uuid = 'group name.v1';
+    const uuid = groupId;
     const encodedUuid = Buffer.from(uuid, 'utf8').toString('base64url');
     const encFilenames = await Promise.all([
       upload(uuid, 'z-last.txt', Buffer.from('last')),
       upload(uuid, 'a-first.txt', Buffer.from('first')),
     ]);
-    await upload('other-uuid', 'other.txt', Buffer.from('other'));
+    await upload(otherId, 'other.txt', Buffer.from('other'));
     await mkdir(join(uploadDirectory, encodedUuid, 'Zm9sZGVy'));
     await writeFile(
       join(uploadDirectory, encodedUuid, 'legacy.txt'),
@@ -101,31 +94,33 @@ describe('DownloadController (e2e)', () => {
     expect(response.body.files).toHaveLength(2);
   });
 
-  it('returns an empty list without creating a missing storage directory', async () => {
+  it('returns 404 without creating a missing storage directory', async () => {
     await request(app.getHttpServer())
-      .get('/download/missing-uuid')
-      .expect(200, { files: [] });
+      .get(`/download/${otherId}`)
+      .expect(404);
     expect(await readdir(directory)).toEqual([]);
   });
 
-  it('returns an empty list for empty and missing UUID directories', async () => {
-    const encodedUuid = Buffer.from('empty-uuid', 'utf8').toString('base64url');
-    await mkdir(join(uploadDirectory, encodedUuid), { recursive: true });
+  it('distinguishes an empty transfer from a missing transfer', async () => {
+    const encodedUuid = Buffer.from(groupId, 'utf8').toString('base64url');
+    await sender(app, groupId);
     await request(app.getHttpServer())
-      .get('/download/empty-uuid')
+      .get(`/download/${groupId}`)
       .expect(200, { files: [] });
     await request(app.getHttpServer())
-      .get('/download/missing-uuid')
-      .expect(200, { files: [] });
+      .get(`/download/${otherId}`)
+      .expect(404);
     expect(await readdir(uploadDirectory)).toEqual([encodedUuid]);
   });
 
   it('streams the original binary bytes with the original attachment name and length', async () => {
     const contents = Buffer.from([0, 1, 2, 127, 128, 254, 255]);
-    const encFilename = await upload('arbitrary-uuid', 'sample.bin', contents);
+    const encFilename = await upload(groupId, 'sample.bin', contents);
     const response = await request(app.getHttpServer())
-      .get(`/download/arbitrary-uuid/${encFilename}`)
+      .get(`/download/${groupId}/${encFilename}`)
       .expect(200)
+      .expect('Cache-Control', 'no-store')
+      .expect('X-Content-Type-Options', 'nosniff')
       .expect('Content-Type', 'application/octet-stream')
       .expect('Content-Length', String(contents.length))
       .expect(
@@ -133,15 +128,15 @@ describe('DownloadController (e2e)', () => {
         /^attachment; filename=(sample\.bin|"sample\.bin")$/,
       );
 
-    expect(response.body).toEqual(contents);
-    await expectSingleFile('/download/arbitrary-uuid', encFilename, contents.length);
+    expect(contents.equals(response.body)).toBe(true);
+    await expectSingleFile(`/download/${groupId}`, encFilename, contents.length);
     await request(app.getHttpServer())
-      .get(`/download/other-uuid/${encFilename}`)
+      .get(`/download/${otherId}/${encFilename}`)
       .expect(404);
   });
 
-  it('preserves Unicode UUIDs and filenames through overwrite, listing and download', async () => {
-    const uuid = 'équipe 📁';
+  it('preserves Unicode filenames through overwrite, listing and download', async () => {
+    const uuid = groupId;
     const originalFilename = 'résumé 📄.txt';
     const contents = Buffer.from('a Unicode document: résumé 📄');
     const endpoint = `/download/${encodeURIComponent(uuid)}`;
@@ -159,7 +154,7 @@ describe('DownloadController (e2e)', () => {
       .get(`${endpoint}/${encFilename}`)
       .expect(200);
 
-    expect(response.body).toEqual(contents);
+    expect(contents.equals(response.body)).toBe(true);
     expect(response.headers['content-disposition']).toContain(
       `filename*=UTF-8''${encodeURIComponent(originalFilename)}`,
     );
@@ -167,12 +162,12 @@ describe('DownloadController (e2e)', () => {
 
   it('escapes quotes in download attachment names', async () => {
     const encFilename = await upload(
-      'arbitrary-uuid',
+      groupId,
       'report "final".txt',
       Buffer.from('quoted name'),
     );
     await request(app.getHttpServer())
-      .get(`/download/arbitrary-uuid/${encFilename}`)
+      .get(`/download/${groupId}/${encFilename}`)
       .expect(200)
       .expect(
         'Content-Disposition',
@@ -187,10 +182,10 @@ describe('DownloadController (e2e)', () => {
       { name: 'empty.bin', contents: Buffer.alloc(0) },
     ];
     const encFilenames = await Promise.all(
-      files.map((file) => upload('arbitrary-uuid', file.name, file.contents)),
+      files.map((file) => upload(groupId, file.name, file.contents)),
     );
     const listing = await request(app.getHttpServer())
-      .get('/download/arbitrary-uuid')
+      .get(`/download/${groupId}`)
       .expect(200);
     expect(listing.body).toEqual({
       files: expect.arrayContaining(
@@ -203,13 +198,13 @@ describe('DownloadController (e2e)', () => {
     const responses = await Promise.all(
       encFilenames.map((encFilename) =>
         request(app.getHttpServer())
-          .get(`/download/arbitrary-uuid/${encFilename}`)
+          .get(`/download/${groupId}/${encFilename}`)
           .expect(200),
       ),
     );
 
     responses.forEach((response, index) => {
-      expect(response.body).toEqual(files[index].contents);
+      expect(files[index].contents.equals(response.body)).toBe(true);
       expect(response.headers['content-length']).toBe(
         String(files[index].contents.length),
       );
@@ -217,17 +212,17 @@ describe('DownloadController (e2e)', () => {
   });
 
   it('returns 404 for a missing file or an encoded name belonging to a directory', async () => {
-    const encodedUuid = Buffer.from('arbitrary-uuid', 'utf8').toString(
+    const encodedUuid = Buffer.from(groupId, 'utf8').toString(
       'base64url',
     );
     await mkdir(join(uploadDirectory, encodedUuid, 'Zm9sZGVy'), {
       recursive: true,
     });
     await request(app.getHttpServer())
-      .get('/download/arbitrary-uuid/c2FtcGxlLnR4dA')
+      .get(`/download/${groupId}/c2FtcGxlLnR4dA`)
       .expect(404);
     await request(app.getHttpServer())
-      .get('/download/arbitrary-uuid/Zm9sZGVy')
+      .get(`/download/${groupId}/Zm9sZGVy`)
       .expect(404);
   });
 
@@ -240,77 +235,64 @@ describe('DownloadController (e2e)', () => {
     '..%5Coutside.txt',
   ])('rejects malformed encoded filename %s', async (encFilename) => {
     await request(app.getHttpServer())
-      .get(`/download/arbitrary-uuid/${encFilename}`)
+      .get(`/download/${groupId}/${encFilename}`)
       .expect(400);
   });
 
-  it('resolves an encoded path-like filename as a literal storage name', async () => {
-    const uuid = 'arbitrary-uuid';
-    const encodedUuid = Buffer.from(uuid, 'utf8').toString('base64url');
-    const encFilename = 'Li4vb3V0c2lkZS50eHQ';
-    const endpoint = `/download/${uuid}`;
-    await mkdir(join(uploadDirectory, encodedUuid), { recursive: true });
-    await writeFile(
-      join(uploadDirectory, 'outside.txt'),
-      'outside UUID directory',
-    );
-
-    await request(app.getHttpServer())
-      .get(`${endpoint}/${encFilename}`)
-      .expect(404);
-
-    const contents = Buffer.from('encoded entry contents');
-    await writeFile(join(uploadDirectory, encodedUuid, encFilename), contents);
-    await expectSingleFile(endpoint, encFilename, contents.length);
-    const response = await request(app.getHttpServer())
-      .get(`${endpoint}/${encFilename}`)
-      .expect(200)
-      .expect('Content-Type', 'application/octet-stream')
-      .expect('Content-Length', String(contents.length))
-      .expect(
-        'Content-Disposition',
-        /^attachment; filename=(outside\.txt|"outside\.txt")$/,
-      );
-
-    expect(response.body).toEqual(contents);
-    expect(await readFile(join(uploadDirectory, 'outside.txt'), 'utf8')).toBe(
-      'outside UUID directory',
-    );
-  });
-
-  it.each(['../outside', '..\\outside'])(
-    'treats UUID %s as a literal identifier inside the configured storage root',
-    async (uuid) => {
-      await mkdir(uploadDirectory);
-      await mkdir(join(directory, 'outside'));
+  it.each(['../outside.txt', '..\\outside.txt', 'C:\\folder/sub\\outside.txt'])(
+    'lists and downloads the same basename for %j while preserving the storage token',
+    async (name) => {
+      const uuid = groupId;
+      const encodedUuid = Buffer.from(uuid, 'utf8').toString('base64url');
+      const encFilename = Buffer.from(name).toString('base64url');
+      const endpoint = `/download/${uuid}`;
+      await sender(app, uuid);
       await writeFile(
-        join(directory, 'outside', 'c2FtcGxlLnR4dA'),
-        'outside storage',
+        join(uploadDirectory, 'outside.txt'),
+        'outside UUID directory',
       );
-      const endpoint = `/download/${encodeURIComponent(uuid)}`;
 
       await request(app.getHttpServer())
-        .get(endpoint)
-        .expect(200, { files: [] });
-      await request(app.getHttpServer())
-        .get(`${endpoint}/c2FtcGxlLnR4dA`)
+        .get(`${endpoint}/${encFilename}`)
         .expect(404);
 
-      const contents = Buffer.from('inside storage');
-      const encFilename = await upload(uuid, 'sample.txt', contents);
-      await expectSingleFile(endpoint, encFilename, contents.length);
+      const contents = Buffer.from('encoded entry contents');
+      await writeFile(join(uploadDirectory, encodedUuid, encFilename), contents);
+      const listing = await request(app.getHttpServer()).get(endpoint).expect(200);
+      expect(listing.body.files).toEqual([
+        { ...listItem(encFilename, contents.length), filename: 'outside.txt' },
+      ]);
       const response = await request(app.getHttpServer())
         .get(`${endpoint}/${encFilename}`)
-        .expect(200);
-      expect(response.body).toEqual(contents);
-      const encodedUuid = Buffer.from(uuid, 'utf8').toString('base64url');
-      expect(await readdir(uploadDirectory)).toEqual([
-        '.incoming',
-        encodedUuid,
-      ]);
-      expect(
-        await readFile(join(directory, 'outside', encFilename), 'utf8'),
-      ).toBe('outside storage');
+        .expect(200)
+        .expect('Content-Type', 'application/octet-stream')
+        .expect('Content-Length', String(contents.length))
+        .expect(
+          'Content-Disposition',
+          /^attachment; filename=(outside\.txt|"outside\.txt")$/,
+        );
+
+      expect(contents.equals(response.body)).toBe(true);
+      expect(await readFile(join(uploadDirectory, 'outside.txt'), 'utf8')).toBe(
+        'outside UUID directory',
+      );
+    },
+  );
+
+  it.each(['../outside', '..\\outside', 'not-a-uuid', 'équipe 📁', 'group/child'])(
+    'rejects %j on all standard routes without publishing any files',
+    async (id) => {
+      const segment = encodeURIComponent(id);
+      const name = 'c2FtcGxlLnR4dA';
+      const server = app.getHttpServer();
+      await request(server).get('/download/' + segment).expect(400);
+      await request(server).get('/download/' + segment + '/' + name).expect(400);
+      await request(server).get('/thumbnail/' + segment + '/' + name).expect(400);
+      await request(server).get('/thumbnail/large/' + segment + '/' + name).expect(400);
+      await request(server).delete('/upload/' + segment + '/' + name).expect(400);
+      await request(server).post('/upload/' + segment)
+        .attach('file', Buffer.from('inside storage'), 'sample.txt').expect(400);
+      expect(await readdir(directory)).toEqual([]);
     },
   );
 

@@ -1,8 +1,13 @@
 # Data recipes
 
-Every snippet here was run on Nest 12.5.1, with `@nestjs/drizzle` 0.0.2, `drizzle-orm` and `drizzle-kit` 1.0.0-rc and `@libsql/client` 0.18, and with `@nestjs/typeorm` 12.0.3, `typeorm` 1.1.3 and `better-sqlite3` 12 (TypeORM 1.1 wants `better-sqlite3@^12`). Docs: https://docs.nestjs.com/data/drizzle.md, https://docs.nestjs.com/data/typeorm.md
+Every snippet here was run on Nest 12.5.1, with `@nestjs/drizzle` 0.0.2, `drizzle-orm` and
+`drizzle-kit` 1.0.0-rc and `@libsql/client` 0.18, and with `@nestjs/typeorm` 12.0.3, `typeorm` 1.1.3
+and `better-sqlite3` 12 (TypeORM 1.1 wants `better-sqlite3@^12`). Docs:
+https://docs.nestjs.com/data/drizzle.md, https://docs.nestjs.com/data/typeorm.md
 
-Contents: Drizzle (schema, relations, registration with migrations, a repository with paging and 409s, transactions, migrations), TypeORM (entities, the same repository, transactions, migrations), and rules for both.
+Contents: Drizzle (schema, relations, registration with migrations, a repository with paging and
+409s, transactions, migrations), TypeORM (entities, the same repository, transactions, migrations),
+and rules for both.
 
 ## Drizzle
 
@@ -11,7 +16,9 @@ npm i @nestjs/drizzle drizzle-orm@rc @libsql/client
 npm i -D drizzle-kit@rc
 ```
 
-Drizzle v1 is published under the `rc` tag; its docs and these recipes are for v1. Other drivers work the same way: install the driver and import `drizzle` from its entry point (`drizzle-orm/node-postgres` with `connection: process.env.DATABASE_URL`, `drizzle-orm/better-sqlite3`, `drizzle-orm/pglite`, ...).
+Drizzle v1 is published under the `rc` tag; its docs and these recipes are for v1. Other drivers
+work the same way: install the driver and import `drizzle` from its entry point (`drizzle-orm/node-postgres` with `connection: process.env.DATABASE_URL`,
+`drizzle-orm/better-sqlite3`, `drizzle-orm/pglite`, ...).
 
 ### Schema and relations
 
@@ -29,9 +36,13 @@ export const notes = sqliteTable(
   'notes',
   {
     id: integer().primaryKey({ autoIncrement: true }),
-    userId: integer('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
     title: text().notNull(),
-    createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull().default(sql`(unixepoch() * 1000)`),
+    createdAt: integer('created_at', { mode: 'timestamp_ms' })
+      .notNull()
+      .default(sql`(unixepoch() * 1000)`),
   },
   (t) => [index('notes_user_id_idx').on(t.userId, t.id)], // serves "this user's notes, by id"
 );
@@ -57,7 +68,8 @@ import type { relations } from './relations.js';
 export type Database = LibSQLDatabase<typeof relations>;
 ```
 
-`import type` is right for `Database`: it's a type, injected with the `@InjectDrizzle()` token rather than by class.
+`import type` is right for `Database`: it's a type, injected with the `@InjectDrizzle()` token
+rather than by class.
 
 ### Registration, with migrations at startup
 
@@ -79,7 +91,9 @@ DrizzleModule.forRootAsync({
 }),
 ```
 
-Nest creates nothing that injects the database until the factory resolves, so the schema is current before the first request. With several instances starting at once, run `npx drizzle-kit migrate` as a release step instead. The parent folder of a file database must exist (`data/` here).
+Nest creates nothing that injects the database until the factory resolves, so the schema is current
+before the first request. With several instances starting at once, run `npx drizzle-kit migrate` as
+a release step instead. The parent folder of a file database must exist (`data/` here).
 
 ```typescript
 // drizzle.config.ts (project root)
@@ -93,7 +107,9 @@ export default defineConfig({
 });
 ```
 
-After every schema change: `npx drizzle-kit generate --name=<what changed>`, and commit the generated `drizzle/<timestamp>_<name>/migration.sql`. Read the SQL before committing it, especially for renamed columns or tables.
+After every schema change: `npx drizzle-kit generate --name=<what changed>`, and commit the
+generated `drizzle/<timestamp>_<name>/migration.sql`. Read the SQL before committing it, especially
+for renamed columns or tables.
 
 ### A repository: owner-scoped queries, cursor paging, 409s
 
@@ -148,15 +164,24 @@ export class NotesRepository {
 
 /** Drizzle wraps the driver's error: walk the causes. */
 export function isUniqueViolation(error: unknown): boolean {
-  for (let e = error as { code?: string; rawCode?: number; cause?: unknown } | undefined; e; e = e.cause as typeof e) {
-    if (e.code === 'SQLITE_CONSTRAINT_UNIQUE' || e.rawCode === 2067 || e.code === '23505') return true;
+  for (
+    let e = error as { code?: string; rawCode?: number; cause?: unknown } | undefined;
+    e;
+    e = e.cause as typeof e
+  ) {
+    if (e.code === 'SQLITE_CONSTRAINT_UNIQUE' || e.rawCode === 2067 || e.code === '23505')
+      return true;
   }
   return false;
 }
 ```
 
-- Checked: a duplicate insert surfaces as `DrizzleQueryError` → `LibsqlError` (`code: 'SQLITE_CONSTRAINT'`, `rawCode: 2067`) → `SqliteError` (`code: 'SQLITE_CONSTRAINT_UNIQUE'`). The top-level `code` is generic, so check the chain. PostgreSQL's code is `23505`.
-- Insert, then catch the violation. "Look it up, then insert" lets two concurrent requests both pass the lookup.
+- Checked: a duplicate insert surfaces as `DrizzleQueryError` → `LibsqlError`
+  (`code: 'SQLITE_CONSTRAINT'`, `rawCode: 2067`) → `SqliteError`
+  (`code: 'SQLITE_CONSTRAINT_UNIQUE'`). The top-level `code` is generic, so check the chain.
+  PostgreSQL's code is `23505`.
+- Insert, then catch the violation. "Look it up, then insert" lets two concurrent requests both pass
+  the lookup.
 
 ### Transactions
 
@@ -167,11 +192,15 @@ await this.db.transaction(async (tx) => {
 }); // a throw (or tx.rollback()) rolls back; otherwise it commits and resolves with the callback's value
 ```
 
-Use `tx` inside, not `this.db` or a repository that holds `this.db`: with a pool those run on another connection, outside the transaction. To span several providers, propagate the transaction with `AsyncLocalStorage` (`nestjs-cls` has a Drizzle transactional plugin; docs: `/recipes/async-local-storage`).
+Use `tx` inside, not `this.db` or a repository that holds `this.db`: with a pool those run on
+another connection, outside the transaction. To span several providers, propagate the transaction
+with `AsyncLocalStorage` (`nestjs-cls` has a Drizzle transactional plugin; docs:
+`/recipes/async-local-storage`).
 
 ### Testing
 
-Override the database: `.overrideProvider(getDrizzleToken()).useValue(testDb)`, where `testDb` points at a fresh file (or PGlite for PostgreSQL) with the migrations applied.
+Override the database: `.overrideProvider(getDrizzleToken()).useValue(testDb)`, where `testDb`
+points at a fresh file (or PGlite for PostgreSQL) with the migrations applied.
 
 ## TypeORM
 
@@ -285,15 +314,24 @@ number
 }
 ```
 
-- Checked: loading a row, deleting it, then `save()`-ing the loaded entity inserts it again; `update({ id, userId }, ...)` on the deleted row reports `affected: 0`.
-- Migrations are TypeORM's own classes, generated and run by its CLI from a `DataSource` file with the same options; they can't use Nest's dependency injection. Commands: https://typeorm.io/docs/advanced-topics/migrations/
-- A `Repository` call is async even on `better-sqlite3`, so another request can run between a read and a write.
+- Checked: loading a row, deleting it, then `save()`-ing the loaded entity inserts it again;
+  `update({ id, userId }, ...)` on the deleted row reports `affected: 0`.
+- Migrations are TypeORM's own classes, generated and run by its CLI from a `DataSource` file with
+  the same options; they can't use Nest's dependency injection. Commands:
+  https://typeorm.io/docs/advanced-topics/migrations/
+- A `Repository` call is async even on `better-sqlite3`, so another request can run between a read
+  and a write.
 
 ## Rules for both
 
-- Keep queries in a repository or service, never in controllers, and scope every query by owner or tenant in the `WHERE`, not after loading.
-- Read the relation in the same query (`with` / `relations`) or with one `IN (...)` query, not one query per row in a loop (N+1).
+- Keep queries in a repository or service, never in controllers, and scope every query by owner or
+  tenant in the `WHERE`, not after loading.
+- Read the relation in the same query (`with` / `relations`) or with one `IN (...)` query, not one
+  query per row in a loop (N+1).
 - Index what you filter and sort by together (`(userId, id)` for "a user's items in id order").
-- Use database constraints (unique, foreign keys, `NOT NULL`) as the final check, and map their violations to 409/404 rather than letting them become 500s.
-- Return what the API promises, not the row: drop password hashes and internal columns in the repository, or map to a response type.
-- Don't use `:memory:` for data that must survive a restart, and don't use `synchronize: true` or `drizzle-kit push` against a database with data you care about.
+- Use database constraints (unique, foreign keys, `NOT NULL`) as the final check, and map their
+  violations to 409/404 rather than letting them become 500s.
+- Return what the API promises, not the row: drop password hashes and internal columns in the
+  repository, or map to a response type.
+- Don't use `:memory:` for data that must survive a restart, and don't use `synchronize: true` or
+  `drizzle-kit push` against a database with data you care about.

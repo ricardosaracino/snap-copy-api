@@ -1,20 +1,21 @@
 {
   "name": "snap-copy-api",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "description": "Temporary file sharing, image and video previews, and support email for Snap Copy.",
   "private": true,
   "license": "MIT",
   "type": "module",
   "scripts": {
     "build": "nest build",
+    "check": "npm run format:check && npm run lint && npm run typecheck && npm test && npm run test:e2e && npm run build",
     "deploy": "nest deploy",
-    "format": "prettier --write \"src/**/*.ts\" \"scripts/*.cjs\"",
-    "format:check": "prettier --check \"src/**/*.ts\" \"scripts/*.cjs\"",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
     "start": "nest start",
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main.js",
-    "lint": "oxlint --type-aware src/ scripts/",
+    "lint": "oxlint --type-aware src/ scripts/ test/ vitest.config.ts vitest.config.e2e.ts",
     "lint:fix": "npm run lint -- --fix",
     "typecheck": "tsc --noEmit --noUnusedLocals --noUnusedParameters",
     "test": "vitest run",
@@ -29,6 +30,8 @@
     "@nestjs/core": "^12.0.1",
     "@nestjs/platform-express": "^12.0.1",
     "@nestjs/schedule": "^12.0.4",
+    "@nestjs/throttler": "^6.8.0",
+    "express": "^5.3.0",
     "file-type": "22.3.0",
     "mailtrap": "^6.2.1",
     "multer": "^2.5.0",
@@ -61,7 +64,7 @@
     "prettier": "^3.4.2",
     "supertest": "^7.0.0",
     "typescript": "^6.0.2",
-    "vite": "^8.0.0",
-    "vitest": "^4.1.2"
+    "vitest": "^4.1.2",
+    "yaml": "^2.9.1"
   }
 }

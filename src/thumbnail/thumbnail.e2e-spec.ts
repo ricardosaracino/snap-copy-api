@@ -1,31 +1,25 @@
 import type { INestApplication } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import { Test } from '@nestjs/testing';
 import { mkdtemp, readdir, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import sharp from 'sharp';
 import request from 'supertest';
-import { AppModule } from '../app.module.js';
+import { createTestApp } from '../../test/create-test-app.js';
+import { groupId, otherId, sender } from '../../test/groups.js';
 import type { FileListItemDto } from '../common/file.dto.js';
 import { ThumbnailService } from './thumbnail.service.js';
 
-describe('ThumbnailController (e2e)', () => {
+describe('Standard thumbnails (e2e)', () => {
   let app: INestApplication;
   let root: string;
-  const uuid = 'équipe 📁/photos';
+  const uuid = groupId;
   const encodedUuid = encodeURIComponent(uuid);
   const filename = 'photo 📷.png';
   const encFilename = Buffer.from(filename).toString('base64url');
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'snap-copy-thumbnail-e2e-'));
-    const module = await Test.createTestingModule({ imports: [AppModule] })
-      .overrideProvider(ConfigService)
-      .useValue(new ConfigService({ UPLOAD_DIR: root }))
-      .compile();
-    app = module.createNestApplication();
-    await app.init();
+    app = await createTestApp({ UPLOAD_DIR: root });
   });
 
   afterEach(async () => {
@@ -38,6 +32,7 @@ describe('ThumbnailController (e2e)', () => {
   async function upload(contents: Buffer) {
     await request(app.getHttpServer())
       .post(`/upload/${encodedUuid}`)
+      .set('Authorization', await sender(app, uuid))
       .attach('file', contents, filename)
       .expect(200, { encFilename, filename });
   }
@@ -95,37 +90,37 @@ describe('ThumbnailController (e2e)', () => {
         width,
         height,
       });
-      expect(preview.headers.etag).toBeUndefined();
+      expect(preview.headers['etag']).toBeUndefined();
       const conditional = await request(app.getHttpServer())
         .get(url)
         .set('If-None-Match', '*')
         .expect(200);
-      expect(conditional.body).toEqual(data);
-      expect(conditional.headers.etag).toBeUndefined();
+      expect(data.equals(conditional.body)).toBe(true);
+      expect(conditional.headers['etag']).toBeUndefined();
       const obsoleteVersion = await request(app.getHttpServer())
         .get(`${url}?v=obsolete`)
         .set('If-None-Match', '"obsolete"')
         .expect(200);
-      expect(obsoleteVersion.body).toEqual(data);
-      expect(obsoleteVersion.headers.etag).toBeUndefined();
+      expect(data.equals(obsoleteVersion.body)).toBe(true);
+      expect(obsoleteVersion.headers['etag']).toBeUndefined();
     }
     expect(renderer).not.toHaveBeenCalled();
     const original = await request(app.getHttpServer())
       .get(`/download/${encodedUuid}/${encFilename}`)
       .expect(200);
-    expect(original.body).toEqual(contents);
+    expect(contents.equals(original.body)).toBe(true);
     expect(original.headers['content-disposition']).toContain(
       `filename*=UTF-8''${encodeURIComponent(filename)}`,
     );
     expect(
       await readdir(join(root, Buffer.from(uuid).toString('base64url'))),
-    ).toEqual([encFilename]);
+    ).toEqual(['access.json', encFilename].sort());
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
     expect(
       await readdir(
         join(
           root,
-          '.thumbnails',
+          '.thumbs',
           Buffer.from(uuid).toString('base64url'),
           encFilename,
         ),
@@ -148,8 +143,8 @@ describe('ThumbnailController (e2e)', () => {
         .get(oldUrl)
         .expect(200)
         .expect('Cache-Control', 'no-store');
-      expect(newPreview.body).not.toEqual(oldPreview.body);
-      expect(newPreview.headers.etag).toBeUndefined();
+      expect((newPreview.body as Buffer).equals(oldPreview.body)).toBe(false);
+      expect(newPreview.headers['etag']).toBeUndefined();
 
       await upload(Buffer.from('89504e470d0a1a0a00000000626164', 'hex'));
       expect((await list())[0][field]).toBeNull();
@@ -159,6 +154,7 @@ describe('ThumbnailController (e2e)', () => {
       const url = (await list())[0][field]!;
       await request(app.getHttpServer())
         .delete(`/upload/${encodedUuid}/${encFilename}`)
+        .set('Authorization', await sender(app, uuid))
         .expect(204);
       expect(await list()).toEqual([]);
       await request(app.getHttpServer()).get(url).expect(404);
@@ -167,7 +163,7 @@ describe('ThumbnailController (e2e)', () => {
         .expect(404);
       expect(
         await readdir(
-          join(root, '.thumbnails', Buffer.from(uuid).toString('base64url')),
+          join(root, '.thumbs', Buffer.from(uuid).toString('base64url')),
         ),
       ).toEqual([]);
     },
@@ -196,11 +192,11 @@ describe('ThumbnailController (e2e)', () => {
           error: 'Not Found',
         });
       await request(app.getHttpServer())
-        .get(`${prefix}/missing/${encFilename}`)
+        .get(`${prefix}/${otherId}/${encFilename}`)
         .expect(404);
     }
     expect(renderer).not.toHaveBeenCalled();
-    expect(await readdir(root)).not.toContain('.thumbnails');
+    expect(await readdir(root)).not.toContain('.thumbs');
   });
 
   it.each([
@@ -214,7 +210,7 @@ describe('ThumbnailController (e2e)', () => {
       await unlink(
         join(
           root,
-          '.thumbnails',
+          '.thumbs',
           Buffer.from(uuid).toString('base64url'),
           encFilename,
           previewFilename,
@@ -244,7 +240,7 @@ describe('ThumbnailController (e2e)', () => {
     async (encFilename) => {
       for (const prefix of ['/thumbnail', '/thumbnail/large']) {
         await request(app.getHttpServer())
-          .get(`${prefix}/group/${encodeURIComponent(encFilename)}`)
+          .get(`${prefix}/${groupId}/${encodeURIComponent(encFilename)}`)
           .expect(400, {
             statusCode: 400,
             message: 'Invalid Base64URL encFilename',

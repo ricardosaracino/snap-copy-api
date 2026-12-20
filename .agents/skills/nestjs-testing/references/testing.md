@@ -1,6 +1,9 @@
 # Testing recipes
 
-Every recipe here ran with Vitest 4 on the configuration `nest new` generates (Nest 12.5.1, `@nestjs/authentication` 0.1.6, `@nestjs/authorization` 0.1.4, `@nestjs/throttler` 6.8.0, Supertest). Docs: https://docs.nestjs.com/fundamentals/testing.md; testing sections of `/security/authentication` and `/security/authorization`.
+Every recipe here ran with Vitest 4 on the configuration `nest new` generates (Nest 12.5.1,
+`@nestjs/authentication` 0.1.6, `@nestjs/authorization` 0.1.4, `@nestjs/throttler` 6.8.0,
+Supertest). Docs: https://docs.nestjs.com/fundamentals/testing.md; testing sections of
+`/security/authentication` and `/security/authorization`.
 
 ## A unit test with the container
 
@@ -30,7 +33,8 @@ describe('NotesService', () => {
 });
 ```
 
-`useMocker((token) => ...)` stubs every dependency you didn't list, for classes with many collaborators.
+`useMocker((token) => ...)` stubs every dependency you didn't list, for classes with many
+collaborators.
 
 ## Policies and services with the real authorization
 
@@ -53,7 +57,10 @@ const moduleRef = await Test.createTestingModule({
     { provide: AuthenticationContext, useValue: { requireUser: () => alice } },
   ],
 }).compile();
-await expect(moduleRef.get(NotesService).create('x')).rejects.toMatchObject({ reason: 'forbidden', ability: 'createMore' });
+await expect(moduleRef.get(NotesService).create('x')).rejects.toMatchObject({
+  reason: 'forbidden',
+  ability: 'createMore',
+});
 ```
 
 ## End to end
@@ -100,18 +107,33 @@ describe('Notes (e2e)', () => {
   };
 
   it('signs in through the real route', async () => {
-    await request(app.getHttpServer()).post('/auth/sign-up').send({ email: 'a@test.io', password: 'correct horse battery' }).expect(201);
-    const { body } = await request(app.getHttpServer()).post('/auth/token').send({ email: 'a@test.io', password: 'correct horse battery' }).expect(200);
-    await request(app.getHttpServer()).get('/me').set('authorization', `Bearer ${body.accessToken}`).expect(200);
+    await request(app.getHttpServer())
+      .post('/auth/sign-up')
+      .send({ email: 'a@test.io', password: 'correct horse battery' })
+      .expect(201);
+    const { body } = await request(app.getHttpServer())
+      .post('/auth/token')
+      .send({ email: 'a@test.io', password: 'correct horse battery' })
+      .expect(200);
+    await request(app.getHttpServer())
+      .get('/me')
+      .set('authorization', `Bearer ${body.accessToken}`)
+      .expect(200);
   });
 
   it('rejects a note without a title', async () => {
-    await request(app.getHttpServer()).post('/notes').set('authorization', await tokenFor('b@test.io')).send({}).expect(400);
+    await request(app.getHttpServer())
+      .post('/notes')
+      .set('authorization', await tokenFor('b@test.io'))
+      .send({})
+      .expect(400);
   });
 
   it('runs service code as a user, without HTTP', async () => {
     const user = await app.get(UsersRepository).create('c@test.io', 'unused-hash');
-    const note = await app.get(AuthenticationContext).run({ user }, () => app.get(NotesService).create('from a test'));
+    const note = await app
+      .get(AuthenticationContext)
+      .run({ user }, () => app.get(NotesService).create('from a test'));
     expect(note.ownerId).toBe(user.id);
   });
 });
@@ -127,7 +149,12 @@ providers: [
 ],
 ```
 
-Checked with a limit of 1 request: with this registration, `.overrideProvider(ThrottlerGuard).useValue({ canActivate: () => true })` let three requests through. With `{ provide: APP_GUARD, useClass: ThrottlerGuard }`, the second request was a 429 under `.overrideGuard(ThrottlerGuard)` and under `.overrideProvider(ThrottlerGuard)` alike: the `useClass` instance belongs to the `APP_GUARD` token, which neither override reaches. `.overrideGuard()` is for guards bound with `@UseGuards()`.
+Checked with a limit of 1 request: with this registration,
+`.overrideProvider(ThrottlerGuard).useValue({ canActivate: () => true })` let three requests
+through. With `{ provide: APP_GUARD, useClass: ThrottlerGuard }`, the second request was a 429 under
+`.overrideGuard(ThrottlerGuard)` and under `.overrideProvider(ThrottlerGuard)` alike: the `useClass`
+instance belongs to the `APP_GUARD` token, which neither override reaches. `.overrideGuard()` is for
+guards bound with `@UseGuards()`.
 
 ## Server-Sent Events
 
@@ -146,10 +173,15 @@ it('streams three ticks', async () => {
 });
 ```
 
-This works for a stream that completes. For an endless one, listen on a port (`await app.listen(0)`), read with `fetch()` and its body reader, and abort the request once the events you expect have arrived.
+This works for a stream that completes. For an endless one, listen on a port (`await app.listen(0)`), read with `fetch()` and its body reader, and abort the request once the
+events you expect have arrived.
 
 ## Databases
 
-- A temporary file per test file (above), or a schema per file on PostgreSQL; PGlite runs PostgreSQL in-process with no server (`drizzle-orm/pglite`). Apply the real migrations, not `synchronize`, so the tests check them too.
-- Override the database provider when the module creates it from config you can't set early: `.overrideProvider(getDrizzleToken()).useValue(testDb)`.
-- Clean up between tests by deleting what each test created, or use a fresh database per file; avoid tests that depend on each other's rows.
+- A temporary file per test file (above), or a schema per file on PostgreSQL; PGlite runs PostgreSQL
+  in-process with no server (`drizzle-orm/pglite`). Apply the real migrations, not `synchronize`, so
+  the tests check them too.
+- Override the database provider when the module creates it from config you can't set early:
+  `.overrideProvider(getDrizzleToken()).useValue(testDb)`.
+- Clean up between tests by deleting what each test created, or use a fresh database per file; avoid
+  tests that depend on each other's rows.

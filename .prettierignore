@@ -12,4 +12,5 @@ coverage/
 dist/
 .tmp/
 uploads/
+secure-uploads/
 package-lock.json

@@ -1,9 +1,7 @@
 import { BadGatewayException, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import type { TestingModule } from '@nestjs/testing';
-import { Test } from '@nestjs/testing';
-import type { SendResponse } from 'mailtrap';
-import { MailtrapClient } from 'mailtrap';
+import { Test, type TestingModule } from '@nestjs/testing';
+import { MailtrapClient, type SendResponse } from 'mailtrap';
 import { inspect } from 'node:util';
 import { MailService } from './mail.service.js';
 
@@ -97,6 +95,14 @@ describe('MailService', () => {
       ['Support email delivery failed', { code: status }],
     ]);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([200, 600, 400.1, '401', null])('discards an invalid provider status %s', async (status) => {
+    send.mockRejectedValueOnce(new Error('private', { cause: { response: { status } } }));
+    await expect(service.sendSupportEmail(input)).rejects.toThrow(BadGatewayException);
+    expect(log.mock.calls).toEqual([
+      ['Support email delivery failed', { code: undefined }],
+    ]);
   });
 
   it('does not report success when Mailtrap does not confirm acceptance', async () => {

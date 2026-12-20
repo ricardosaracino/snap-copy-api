@@ -1,14 +1,42 @@
 # Snap Copy API
 
-[Live Snap Copy demo](https://snapcopy.cc/) · [OpenAPI contract](./openapi.yaml) · [API reference](#api-reference) · [Storage and cleanup](#storage-and-cleanup) · [Deployment](#droplet-deployment) · [Privacy Policy](#privacy-policy) · [License](#license)
+[Live Snap Copy demo](https://snapcopy.cc/) · [Architecture](#architecture) · [OpenAPI contract](./openapi.yaml) · [API reference](#api-reference) · [Secure Transfer](#secure-transfer) · [Storage and cleanup](#storage-and-cleanup) · [Development commands](#development-commands) · [Deployment](#droplet-deployment) · [Privacy Policy](#privacy-policy) · [License](#license)
 
-Snap Copy is a NestJS 12 API for temporary file sharing. It stores originals on local disk, generates WebP previews with Sharp and optional FFmpeg, and sends support requests through Mailtrap. Files and folders expire after 60 minutes by default.
+Snap Copy API 2.0.0 is a NestJS 12 service for temporary file sharing. It stores files on local disk, generates Standard previews with Sharp and optional FFmpeg, and sends support requests through Mailtrap. Each file expires 60 minutes after upload by default. Sender access has a separate deadline.
 
-**Anyone who knows a group identifier can list, download, replace, or delete its files.** The API has no authentication. Use a dedicated upload directory and review [cleanup behavior](#storage-and-cleanup) before storing any files.
+**Only the sender can add, replace or delete files in either mode.** Anyone with a standard link can read the files. [Secure Transfer](#secure-transfer) also requires a transfer key to decrypt names and contents locally. Review [cleanup behavior](#storage-and-cleanup) before storing files.
+
+## Architecture
+
+`StandardController` and `SecureController` inherit their shared routes from [`TransferController`](./src/transfer/transfer.controller.ts).
+Standard adds a route for large previews. Dashed arrows show how Secure reads and writes manifests.
+
+```mermaid
+flowchart TD
+  CleanupService --> TransferService
+  StandardController -->|extends| shared["TransferController (abstract)"]
+  SecureController -->|extends| shared
+  SecureController -.->|Manifests| SecureService
+  MailController --> MailService
+  TransferService -->|Creates one per mode| TransferManager
+  shared --> TransferManager
+  SecureService -.-> TransferManager
+  TransferManager --> TransferReader
+  TransferManager --> StagedUpload
+  TransferManager --> TransferStorage
+  TransferManager -->|Standard previews| ThumbnailService
+  TransferStorage --> TransferLimits
+  TransferLimits --> StorageBudget
+  ThumbnailService --> VideoFrameService
+```
+
+[`TransferService`](./src/transfer/transfer.service.ts) creates a `TransferManager` and a `TransferStorage` for each mode.
+Both modes share one [`TransferLimits`](./src/transfer/transfer-limits.ts) instance that tracks active transfers,
+concurrent uploads and the storage budget. [`CleanupService`](./src/cleanup.service.ts) calls `cleanup()` on both managers every minute.
 
 ## Local development
 
-Use npm with **Node.js 24.15+** on the 24.x line or **22.22.3+** on the 22.x line. The locked Nest CLI tooling also supports Node.js 26+. In Windows PowerShell, use `npm.cmd` if script execution is blocked and `curl.exe` for the curl examples.
+Use npm with Node.js `^22.22.3 || ^24.15.0 || >=26.0.0` to match the locked build tools. In Windows PowerShell, use `npm.cmd` if script execution is blocked and `curl.exe` for the curl examples.
 
 Install the locked dependencies from the repository root.
 
@@ -24,16 +52,45 @@ Start the development server.
 npm run start:dev
 ```
 
-In a second terminal at the repository root, use the included `LICENSE` file to try a round trip. These commands use a local group named `readme-smoke` and delete the uploaded copy at the end.
+### Try a Standard transfer
+
+In a second terminal at the repository root, create a disposable transfer, upload `LICENSE`, list and download the file, then delete the transfer. Run one of the following examples. Both use a fresh UUID and keep the sender token out of the output.
+
+**Bash**
 
 ```bash
-curl --fail -F "file=@LICENSE" http://localhost:3000/upload/readme-smoke
-curl --fail http://localhost:3000/download/readme-smoke
-curl --fail http://localhost:3000/download/readme-smoke/TElDRU5TRQ
-curl --fail -X DELETE http://localhost:3000/upload/readme-smoke/TElDRU5TRQ
+(
+  set -euo pipefail
+  api=http://localhost:3000
+  uuid=$(node -p 'crypto.randomUUID()')
+  token=$(curl -fsS -X PUT "$api/transfer/$uuid" |
+    node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).writeToken')
+  curl -fsS -H "Authorization: Bearer $token" -F "file=@LICENSE" "$api/upload/$uuid"
+  curl -fsS "$api/download/$uuid"
+  curl -fsS "$api/download/$uuid/TElDRU5TRQ" | cmp - LICENSE
+  curl -fsS -X DELETE -H "Authorization: Bearer $token" "$api/transfer/$uuid"
+)
 ```
 
-The upload returns `{"encFilename":"TElDRU5TRQ","filename":"LICENSE"}`. The download prints the license text. A successful delete returns HTTP 204 with an empty body.
+**PowerShell**
+
+```powershell
+& {
+  $ErrorActionPreference = 'Stop'
+  $api = 'http://localhost:3000'
+  $uuid = [guid]::NewGuid()
+  $grant = Invoke-RestMethod -Method Put -Uri "$api/transfer/$uuid"
+  $auth = "Bearer $($grant.writeToken)"
+  $file = curl.exe -fsS -H "Authorization: $auth" -F "file=@LICENSE" "$api/upload/$uuid" | ConvertFrom-Json
+  if ($LASTEXITCODE -ne 0) { throw 'Upload failed' }
+  (Invoke-RestMethod -Uri "$api/download/$uuid").files
+  curl.exe -fsS "$api/download/$uuid/$($file.encFilename)"
+  if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+  Invoke-RestMethod -Method Delete -Uri "$api/transfer/$uuid" -Headers @{ Authorization = $auth }
+}
+```
+
+The listing should contain one file named `LICENSE` with `encFilename` set to `TElDRU5TRQ`. Bash compares the download with the original. PowerShell prints the license text. Deleting the transfer returns HTTP `204` with no body.
 
 ## Configuration
 
@@ -41,18 +98,28 @@ The app loads settings through `@nestjs/config`. Values from the process environ
 
 | Variable                   | Default                     | Purpose                                                                                                           |
 |----------------------------|-----------------------------|-------------------------------------------------------------------------------------------------------------------|
-| `PORT`                     | `3000`                      | Port the API listens on.                                                                                          |
+| `PORT`                     | `3000`                      | Decimal TCP port from 0 to 65535. Use 0 to let the operating system choose a port.                                |
 | `UPLOAD_DIR`               | `./uploads`                 | Dedicated storage folder, absolute or relative to the app's working directory.                                    |
-| `UPLOAD_RETENTION_MINUTES` | `60`                        | Age in minutes at which files and folders expire. Must be a positive integer.                                     |
+| `SECURE_UPLOAD_DIR`        | `./secure-uploads`          | Private directory for secure transfers, separate from standard uploads and the web root.                          |
+| `MAX_FILE_BYTES`           | `100000000`                 | Maximum original bytes per file. Secure allows additional encryption overhead.                                    |
+| `MAX_FILES_PER_TRANSFER`   | `1000`                      | Maximum originals per transfer. Replacing a file keeps its slot.                                                  |
+| `MAX_TRANSFER_BYTES`       | `1073741824`                | Maximum bytes per transfer including previews and the Secure manifest (1 GiB).                                    |
+| `MAX_STORAGE_BYTES`        | `10737418240`               | Combined file bytes under both roots, including staged files and metadata (10 GiB).                               |
+| `MAX_CONCURRENT_UPLOADS`   | `16`                        | Simultaneous upload requests across both modes.                                                                   |
+| `MAX_ACTIVE_TRANSFERS`     | `10000`                     | Total registered transfers across both modes, including empty transfers.                                          |
+| `WEB_ROOT`                 | `./public`                  | Public web directory used for the storage overlap check. Set it to the actual static site directory.              |
+| `UPLOAD_RETENTION_MINUTES` | `60`                        | Initial sender lifetime and file retention in minutes. Must be a positive integer.                                |
 | `FFMPEG_PATH`              | `ffmpeg`                    | Optional executable name or absolute path for video previews. Missing FFmpeg does not prevent startup or uploads. |
 | `MAILTRAP_API_TOKEN`       | Required                    | Nonblank Mailtrap Email Sending API token, without URL encoding.                                                  |
 | `MAIL_FROM`                | Required                    | One sender email address on a verified Mailtrap sending domain.                                                   |
 | `MAIL_TO`                  | Required                    | One support email address to receive messages.                                                                    |
 | `MAIL_SUBJECT`             | `Snap Copy support request` | Subject used for every email. It can't be blank or contain line breaks or NUL characters.                         |
 
-Startup validates the mail settings and retention period locally. Mailtrap checks the token when you send a message. Keep `.env` out of version control.
+All transfer limits must be positive integers. Set `MAX_STORAGE_BYTES` to change the shared storage budget from its default of 10 GiB.
 
-Startup rejects a blank `UPLOAD_DIR`, a filesystem root, the app's working directory, or any parent of that working directory. Omitting the variable selects `./uploads`. Use a directory that contains only files the API can delete.
+Startup validates the port, mail settings, transfer limits and retention period locally. The retention period must fit a valid expiry date. Mailtrap checks the token when you send a message. Keep `.env` out of version control.
+
+Startup rejects blank storage paths, filesystem roots, the working directory and its parents. Use dedicated directories with no symbolic links or junctions in their paths. `UPLOAD_DIR`, `SECURE_UPLOAD_DIR` and `WEB_ROOT` must be separate. Startup fails if any two are the same or one contains another. The API does not serve static content from either storage directory.
 
 ### Optional FFmpeg setup
 
@@ -62,54 +129,83 @@ Install FFmpeg separately to enable MP4, MOV, and WebM previews. On Windows, use
 FFMPEG_PATH=C:/tools/ffmpeg/bin/ffmpeg.exe
 ```
 
-#### Rocky Linux 9
-
-Run this one-time setup on the Droplet before stopping the API for deployment. Enable [Rocky's CRB and EPEL repositories](https://docs.rockylinux.org/teams/rel_eng/repo/), add RPM Fusion Free, then install its [FFmpeg package](https://download1.rpmfusion.org/free/el/updates/9/x86_64/repoview/ffmpeg.html).
-
-| Step                        | Command on the Droplet                                                                          |
-|-----------------------------|-------------------------------------------------------------------------------------------------|
-| Install DNF plugins         | `sudo dnf install -y dnf-plugins-core`                                                          |
-| Enable CRB                  | `sudo dnf config-manager --set-enabled crb`                                                     |
-| Enable EPEL                 | `sudo dnf install -y epel-release`                                                              |
-| Enable RPM Fusion Free      | `sudo dnf install -y https://mirrors.rpmfusion.org/free/el/rpmfusion-free-release-9.noarch.rpm` |
-| Install FFmpeg              | `sudo dnf install -y ffmpeg`                                                                    |
-| Confirm executable location | `command -v ffmpeg`                                                                             |
-| Verify installation         | `/usr/bin/ffmpeg -version`                                                                      |
-
-Set the absolute path printed by `command -v ffmpeg` in `/opt/snapcopy/api/.env`.
-
-```dotenv
-FFMPEG_PATH=/usr/bin/ffmpeg
-```
-
-The account running the API must be able to execute FFmpeg. If it is missing or cannot run, the API still starts and accepts video uploads with both thumbnail URLs set to `null`. The first failed executable launch logs a warning once per app process. Images and GIFs continue to use Sharp. Decoding support depends on the installed FFmpeg build.
+For a production installation, see the [Rocky Linux 9 FFmpeg setup](https://github.com/ricardosaracino/snap-copy-ops#rocky-linux-9) in Snap Copy Ops.
 
 ## API reference
 
-Use [openapi.yaml](./openapi.yaml) to generate a client or look up request and error schemas. The default base URL is `http://localhost:3000`. Browser apps need a shared origin or a proxy because the API does not enable CORS.
+Use [openapi.yaml](./openapi.yaml) to generate a client or look up request and error schemas. The default base URL is `http://localhost:3000`. The 2.0.0 web app uses the same-origin `/api/v2` base URL. Nginx and the development proxy strip that prefix, so `GET /api/v2/download/:uuid` reaches Nest as `GET /download/:uuid`. The API exposes `Transfer-Expires-At` and `Date` through `Access-Control-Expose-Headers` without granting access to additional origins.
 
-| Operation           | Request                                   | Success                                 |
-|---------------------|-------------------------------------------|-----------------------------------------|
-| `uploadFile`        | `POST /upload/:uuid`                      | `200` with `{ encFilename, filename }`. |
-| `listFiles`         | `GET /download/:uuid`                     | `200` with `{ files: [...] }`.          |
-| `downloadFile`      | `GET /download/:uuid/:encFilename`        | `200` with the original file bytes.     |
-| `getThumbnail`      | `GET /thumbnail/:uuid/:encFilename`       | `200` with a WebP image.                |
-| `getLargeThumbnail` | `GET /thumbnail/large/:uuid/:encFilename` | `200` with a larger WebP image.         |
-| `deleteFile`        | `DELETE /upload/:uuid/:encFilename`       | `204` with no response body.            |
-| `sendSupportEmail`  | `POST /mail`                              | `200` with `{ sent: true }`.            |
+### Sender permissions
 
-- `uuid` groups files together. Any nonempty identifier works. URL-encode the original identifier as one path segment.
-- `filename` is the display name, including the extension.
+When the first file is ready to upload, create the transfer with `PUT /transfer/:uuid` or `PUT /secure/transfer/:uuid`. Use a fresh UUID in the path and send no body. The API normalizes the UUID to lowercase and returns `201` with `{ expiresAt, writeToken }`. An invalid UUID or a nonempty request body returns `400`. Reusing a UUID in the same mode returns `409` and never reveals its token.
+
+Keep the token in memory. Send `Authorization: Bearer <writeToken>` on file uploads, manifest publication and deletions. Missing or incorrect credentials return `401` for active transfers. Reads need only the link. Neither the link nor the QR code includes the sender token. Losing it ends write access. Both modes store only the token digest and expiry in `access.json`.
+
+Sender access starts with the configured retention period. Only a successful operation with a valid sender token can renew it. The new deadline is one hour from success, or the configured retention period if longer. This includes authenticated reads, successful file uploads and deletions, and accepted Secure manifest writes. Uploads must finish publication while the transfer is active.
+
+Failed requests, anonymous reads and transfer status checks leave the deadline unchanged. Deleting an entire transfer ends access. If the budget cannot fit a temporary copy of `access.json`, the existing deadline stays in place so senders can still delete files.
+
+### Upload validation
+
+Both modes validate the request body type before authentication. Uploads require `multipart/form-data` without `Content-Encoding`. Other upload types and encoded request bodies return `415`. Once authenticated, a malformed multipart upload or missing file field returns `400`. Transfer creation, reads, status checks and deletions require an empty body.
+
+After authentication, both modes check the whole request's `Content-Length` and count incoming bytes. Standard allows the original file limit plus 64 KiB for multipart framing. Secure allows the transfer limit plus the same framing allowance because the request can include a preview. Available storage can lower the payload allowance. The API also checks each part, the combined bytes and the staged files before publication. The framing allowance never increases the file or storage limits.
+
+When the API detects an oversized upload, it stops processing the file, releases the upload slot and sends `413`. It discards additional bytes so the connection can deliver the error. A browser may finish sending the request before it reports the status to the app. Handle `413` without an automatic retry. Clients do not need a copy of the server limits or a separate size check.
+
+Both modes return `404` for a missing or expired transfer, even before the next cleanup. The API rechecks access after preparing a listing, original or preview. Downloads already streaming can finish. An expired token cannot renew access. All transfer responses in both modes include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, including errors.
+
+Upload requests need a transfer UUID. Both `POST /upload` and `POST /secure/upload` return `404` even when the request includes a body. Requests for a missing or empty preview return `404` with `Thumbnail not found` in both modes.
+
+### Transfer and file deadlines
+
+Successful creation, upload, file deletion, manifest, listing, download and preview responses include `Transfer-Expires-At`, the current transfer deadline in ISO 8601 UTC. Whole-transfer deletion leaves no deadline. Each file in a listing has its own fixed `expiresAt`. Listings omit files that expire while the API checks preview availability. Adding another file extends transfer access without extending earlier files.
+
+At the last known transfer deadline, check `HEAD /transfer/:uuid` or `HEAD /secure/transfer/:uuid` without a token. A `204` reports the current deadline in `Transfer-Expires-At`. A `404` means the transfer is unavailable. These checks never renew access, even if a client includes a sender token. They do not list files or require a Secure manifest.
+
+Clients can compare the HTTP `Date` header with the local clock. Recheck after returning to a backgrounded page. A file or preview `404` alone does not mean that the transfer has ended. Keep Secure keys for the remaining files until the transfer ends.
+
+### Transfer limits
+
+By default, each transfer holds up to 1,000 originals and 1 GiB of originals, previews and any Secure manifest. Standard accepts up to 100,000,000 bytes per file. Secure allows the same amount plus a 24-byte header and 17 bytes per 1 MiB chunk. Lowering `MAX_FILE_BYTES` affects new uploads and replacements. Existing files and previews stay readable until expiry.
+
+Both modes stop writing an original when it exceeds the smaller of the file and transfer byte limits. Before rejecting an upload for lack of space or file slots in the transfer, the API checks for expired originals and previews it can reclaim. Exceeding a file, transfer or storage limit returns `413`.
+
+Both modes share 16 upload slots, 10,000 transfer slots and 10 GiB of storage by default. Creating an empty transfer uses a slot until its folder is removed. If all upload or transfer slots are in use, the API returns `503`. Creation allows 30 requests per minute per client address in each mode. Exceeding that rate returns `429` with the wait time in seconds in `Retry-After`.
+
+### Standard transfers and support
+
+| Operation           | Request                                   | Success                                   |
+|---------------------|-------------------------------------------|-------------------------------------------|
+| `createTransfer`    | `PUT /transfer/:uuid`                     | `201` with `{ expiresAt, writeToken }`.   |
+| `checkTransfer`     | `HEAD /transfer/:uuid`                    | `204` with `Transfer-Expires-At`.         |
+| `uploadFile`        | `POST /upload/:uuid`                      | `200` with `{ encFilename, filename }`.   |
+| `listFiles`         | `GET /download/:uuid`                     | `200` with `{ files: [...] }`.            |
+| `downloadFile`      | `GET /download/:uuid/:encFilename`        | `200` with the original file bytes.       |
+| `getThumbnail`      | `GET /thumbnail/:uuid/:encFilename`       | `200` with a WebP image.                  |
+| `getLargeThumbnail` | `GET /thumbnail/large/:uuid/:encFilename` | `200` with a larger WebP image.           |
+| `deleteFile`        | `DELETE /upload/:uuid/:encFilename`       | `204` with no response body.              |
+| `deleteTransfer`    | `DELETE /transfer/:uuid`                  | `204` after deleting the entire transfer. |
+| `sendSupportEmail`  | `POST /mail`                              | `200` with `{ sent: true }`.              |
+
+- Reuse the UUID from creation in each request path. The API encodes it on disk.
+- `filename` is the display name, including the extension. Standard listings and download attachments use the last filename component after either `/` or `\`. A name with no usable component, such as `.` or `..`, appears as `download`.
 - `encFilename` is the token returned by upload or list. Pass it unchanged when downloading, previewing, or deleting a file.
 
-Error responses are JSON with `statusCode`, a string `message`, and an `error` label when available. An invalid `encFilename` returns `400` with `Invalid Base64URL encFilename`. Missing original files and thumbnails return `404`.
+A standard filename must fit in **191 UTF-8 bytes**, including the extension. This keeps each encoded path component within 255 characters. Multibyte characters use more than one byte. An oversized name returns `400` and the server discards the staged upload.
+
+Error responses are JSON with `statusCode`, a string `message`, and an `error` label when available. An invalid `encFilename` returns `400` with `Invalid Base64URL encFilename`. Missing original files and thumbnails return `404`. If a staged file disappears during media processing or publication, the upload also returns `404`.
 
 ### Upload
 
 Send one file in the multipart field named `file`. Let the HTTP client set the multipart boundary. The following examples assume you have a 16 KiB file named `report.pdf`.
 
 ```bash
-curl "http://localhost:3000/upload/your-uuid" -F "file=@./report.pdf"
+api=http://localhost:3000
+uuid=$(node -p 'crypto.randomUUID()')
+writeToken=$(curl --fail-with-body -sS -X PUT "$api/transfer/$uuid" |
+  node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).writeToken')
+curl "$api/upload/$uuid" -H "Authorization: Bearer $writeToken" -F "file=@./report.pdf"
 ```
 
 ```json
@@ -119,14 +215,14 @@ curl "http://localhost:3000/upload/your-uuid" -F "file=@./report.pdf"
 }
 ```
 
-Uploading a file with the same name and UUID replaces the original and both previews. The app keeps the file's contents unchanged and accepts empty files too. It returns `200` once the file is saved and thumbnail processing has finished. A request without the `file` field returns `400`.
+Uploading a file with the same name and UUID replaces the original and both previews. The app keeps the file's contents unchanged and accepts empty files too. It returns `200` once the file is saved and thumbnail processing has finished. A multipart request without the `file` field returns `400`.
 
 ### List and download files
 
 List files for the same identifier.
 
 ```bash
-curl "http://localhost:3000/download/your-uuid"
+curl "$api/download/$uuid"
 ```
 
 ```json
@@ -144,46 +240,46 @@ curl "http://localhost:3000/download/your-uuid"
 }
 ```
 
-Files are listed by filesystem creation time, oldest first. Files created at the same time are sorted by `encFilename`. Reuploading a file uses the replacement's creation time for both ordering and expiry.
+Files are listed by upload completion time, oldest first, with `encFilename` breaking ties. Replacing a file gives the replacement its own completion time and deadline.
 
-`expiresAt` is an ISO 8601 timestamp in UTC. The API adds `UPLOAD_RETENTION_MINUTES` (60 minutes by default) to the file's creation time. The [cleanup job](#storage-and-cleanup) checks once a minute, so a file can remain available briefly after expiry.
+`expiresAt` is the upload completion time plus `UPLOAD_RETENTION_MINUTES` (60 minutes by default), in ISO 8601 UTC. At that instant, the API omits the file from new listings and returns `404` for new downloads, previews and single-file deletions, even before [cleanup](#storage-and-cleanup). A failed deletion leaves sender access unchanged. Open downloads can finish.
 
-The list includes only regular files with valid encoded names. A missing or empty folder returns `{ "files": [] }`. The server reads metadata in batches of up to 64 entries and checks only matching preview directories. Listing creates no folders or previews.
+The list includes only regular files with valid encoded names. An active transfer with no files returns `{ "files": [] }`. Missing, linked or expired transfers return `404`. The server reads the group directory and its preview directory once each, then checks the two known preview paths for each matching original. It runs up to 64 metadata checks at a time. Listing creates no folders or previews.
 
-`size` is the original file's current size in bytes, or `0` for an empty file. If a file disappears before its metadata can be read, it's left out of the list. `thumbnailUrl` and `thumbnailLargeUrl` are URLs relative to the API's base address. Each is `null` if its preview is unavailable.
+`size` is the original file's current size in bytes, or `0` for an empty file. The API omits missing and linked originals. Each preview URL is `null` if that variant is missing, empty, linked or a directory. The other variant can still be available.
 
 Use the file's token to download it.
 
 ```bash
-curl -OJ "http://localhost:3000/download/your-uuid/cmVwb3J0LnBkZg"
+curl -OJ "$api/download/$uuid/cmVwb3J0LnBkZg"
 ```
 
-The API streams the file as `application/octet-stream`. The response includes its size in `Content-Length` and its original attachment name in `Content-Disposition`, with support for Unicode filenames. You can download each file in a separate request. If the file is missing or the token points to a folder, the API returns `404`.
+The API streams the file as `application/octet-stream`. The response includes its size in `Content-Length` and the same display name as the listing in `Content-Disposition`, with support for Unicode filenames. You can download each file in a separate request. If the file is missing or the token points to a link or folder, the API returns `404`.
 
 ### Thumbnails
 
 For JPEG, PNG, WebP, and GIF uploads, Sharp generates both WebP previews at quality 80 from one shared input stream. With FFmpeg available, MP4, MOV, and WebM uploads get both previews from a single video frame.
 
-| Client  | File-list field     | Maximum dimensions | Example URL for `photo.png`               |
-|---------|---------------------|--------------------|-------------------------------------------|
-| Desktop | `thumbnailUrl`      | 256 by 256 pixels  | `/thumbnail/your-uuid/cGhvdG8ucG5n`       |
-| Android | `thumbnailLargeUrl` | 768 by 768 pixels  | `/thumbnail/large/your-uuid/cGhvdG8ucG5n` |
+| Client  | File-list field     | Maximum dimensions | Example URL for `photo.png`                                          |
+|---------|---------------------|--------------------|----------------------------------------------------------------------|
+| Desktop | `thumbnailUrl`      | 256 by 256 pixels  | `/thumbnail/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/cGhvdG8ucG5n`       |
+| Android | `thumbnailLargeUrl` | 768 by 768 pixels  | `/thumbnail/large/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/cGhvdG8ucG5n` |
 
 Both sizes preserve aspect ratio and orientation without cropping, padding, or enlargement. An 800 by 400 image produces 256 by 128 and 768 by 384 previews. Animations use the first frame. FFmpeg seeks to one second and tries the first frame if that seek produces no frame. The app detects formats from the uploaded bytes and preserves the original file.
 
 Unsupported or corrupt media still uploads successfully without previews. Video previews are also skipped if FFmpeg is unavailable, its queue is full, or processing exceeds a limit. Each process runs up to two extractions and queues up to twenty in arrival order. A queued extraction can wait ten seconds. Once started, both frame attempts share a ten-second deadline. Frame output is limited to 4 MiB and diagnostic output to 64 KiB. Raw FFmpeg diagnostics stay out of the logs. Storage I/O errors still fail the upload.
 
-Resolve the URL against the API origin. Previews are served inline as `image/webp` with `Cache-Control: no-store`. The URL stays the same after an overwrite, so fetch it again to show the replacement. Show a file-type icon if the URL is `null` or the preview request fails. Missing originals and previews return JSON `404` responses.
+Previews are served inline as `image/webp` with `Cache-Control: no-store`. The URLs start with `/thumbnail/` and use lowercase UUIDs even when the request used uppercase letters. Prepend the configured API base path (`/api/v2` for the web proxy) before requesting the preview. The URL stays the same after an overwrite, so fetch it again to show the replacement. Show a file-type icon if the URL is `null` or the preview request fails. Missing originals and previews return JSON `404` responses.
 
 ### Delete a file
 
 Send the original UUID and the file's `encFilename` without a request body.
 
 ```bash
-curl -X DELETE "http://localhost:3000/upload/your-uuid/cmVwb3J0LnBkZg"
+curl -X DELETE "$api/upload/$uuid/cmVwb3J0LnBkZg" -H "Authorization: Bearer $writeToken"
 ```
 
-On success, the API returns `204` and removes the file and both previews. The UUID folder and other files stay in place. It returns `404` if the file is missing, has already been deleted, or the token points to a folder.
+On success, the API returns `204` and removes the file and both previews. The UUID folder and other files stay in place. To revoke the link and delete everything at once, send the same bearer token to `DELETE /transfer/:uuid`. Single-file deletion returns `404` if the file is missing, has already been deleted, or the token points to a folder.
 
 ### Support email
 
@@ -211,62 +307,139 @@ The app sends through the Mailtrap SDK once and doesn't retry. After Mailtrap ac
 
 Invalid input returns `400`. A provider rejection, network failure, timeout, or response that doesn't confirm acceptance returns `502` with `Unable to send support email`. If sending fails, the log contains a generic message and the provider's HTTP status when available. Credentials and submitted content stay out of the logs.
 
+## Secure Transfer
+
+Choose **Secure Copy** in the web app, enter a key or choose **Generate passphrase**, then confirm it. Save the key and send it separately from the link. Recipients open the web page at `/secure/download/:uuid` and enter the key to unlock their files locally. Snap Copy can’t recover the key.
+
+The browser encrypts each filename, original and optional preview before upload. The API saves the encrypted filename exactly as sent.
+
+### Key names
+
+The key entered in the UI is `userSecret`. The browser uses it to derive a `wrappingKey` that protects a random `transferKey`. The browser derives separate `nameKey` and `streamKey` values from that key. Only the wrapped key, format, key derivation parameters, salt and nonce go in `manifest.json`. The API issues a separate `writeToken` for sender permissions. It cannot decrypt files.
+
+### Secure API operations
+
+| Operation                | Request                                    | Success                                                      |
+|--------------------------|--------------------------------------------|--------------------------------------------------------------|
+| `createSecureTransfer`   | `PUT /secure/transfer/:uuid`               | `201` with `{ expiresAt, writeToken }`.                      |
+| `checkSecureTransfer`    | `HEAD /secure/transfer/:uuid`              | `204` with `Transfer-Expires-At`.                            |
+| `publishSecureManifest`  | `PUT /secure/manifest/:uuid`               | `201` for the JSON manifest or `204` for an identical retry. |
+| `uploadSecureFile`       | `POST /secure/upload/:uuid`                | `200` with the encrypted name in both filename fields.       |
+| `downloadSecureManifest` | `GET /secure/manifest/:uuid`               | `200` with the JSON manifest and `Transfer-Expires-At`.      |
+| `listSecureFiles`        | `GET /secure/download/:uuid`               | `200` with `{ files: [...] }` in the standard listing shape. |
+| `downloadSecureFile`     | `GET /secure/download/:uuid/:encFilename`  | `200` with encrypted bytes.                                  |
+| `getSecureThumbnail`     | `GET /secure/thumbnail/:uuid/:encFilename` | `200` with the encrypted preview.                            |
+| `deleteSecureFile`       | `DELETE /secure/upload/:uuid/:encFilename` | `204` after deleting the file and its preview.               |
+| `deleteSecureTransfer`   | `DELETE /secure/transfer/:uuid`            | `204` after revoking the token and removing the transfer.    |
+
+The browser prepares the key locally. On the first upload, `PUT /secure/transfer/:uuid` creates the transfer directory and its `access.json` and starts the expiry timer. With the returned token, the browser sends `PUT /secure/manifest/:uuid` and `POST /secure/upload/:uuid` in parallel. Either request can finish first.
+
+Creation reserves space for the compact manifest in both `MAX_TRANSFER_BYTES` and `MAX_STORAGE_BYTES`. If the manifest cannot fit, creation returns `413`. The API restores the reservation after a restart and keeps it through failed publication attempts. A successful write replaces the reservation with the stored bytes. Deleting the transfer releases any unused reservation.
+
+The API accepts authorized file uploads even if the manifest is missing. Until it arrives, `GET /secure/manifest/:uuid` returns `404`. Recipients need the manifest to decrypt the files. Retry a failed manifest request with the original JSON and enable sharing once the manifest and at least one file are saved.
+
+Publish `manifest.json` once as `application/json`. Requests must be uncompressed and at most 1 KiB. The request body and the GET response use the same schema. This example uses the fixed test values from [the compatibility fixture](./test/manifest.ts).
+
+```json
+{
+  "version": 2,
+  "kdf": {
+    "algorithm": "Argon2id",
+    "iterations": 2,
+    "memoryMiB": 64
+  },
+  "salt": "CAgICAgICAgICAgICAgICA",
+  "nonce": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJ",
+  "wrappedTransferKey": "BWv69VQUnOmGa3ZGn3Uff4O-tWMJ91Xdmk8rA0uPNmN-Y0E72FVupmNeh0yXWHsw"
+}
+```
+
+Encode the 16-byte salt, 24-byte nonce and 48-byte wrapped transfer key as unpadded Base64URL. Generate a fresh salt, nonce and transfer key for each transfer. The API rejects extra fields, including file lists and sender credentials. Retrying with the same values in a different order returns `204`. Changing any value after publication returns `409` for an otherwise valid manifest.
+
+Send multipart `file` and optional `thumbnail` with the same encrypted filename. Reuse that name for retries and deletions. A secure filename can contain up to 151 UTF-8 bytes before encryption.
+
+Recipients first fetch the manifest and unlock the key locally. Then `GET /api/v2/secure/download/:uuid` through the web proxy lists the encrypted names and sizes. Each entry has the same token in `filename` and `encFilename`, an expiry and optional `thumbnailUrl`. The browser decrypts names and content locally. Adding or removing a file leaves the manifest unchanged.
+
+With the default [transfer limits](#transfer-limits), each encrypted original must be between 41 and 100,001,656 bytes on upload. Stored originals shorter than 41 bytes are omitted from listings and unavailable for download or preview.
+
+The API stores and returns every nonempty `thumbnail` byte for byte. There is no separate preview size limit. The transfer and shared storage budgets still apply, and the entire request must fit any proxy limit. An empty or omitted preview clears the previous preview on replacement. The listing then returns `null` for `thumbnailUrl`. See [OpenAPI](./openapi.yaml) for the request and response schemas.
+
 ## Storage and cleanup
+
+### Standard transfers
 
 The app uses canonical, unpadded Base64URL to encode UTF-8 folder and file names. `encFilename` encodes the whole original filename, including its extension.
 
-| Content          | Location under `UPLOAD_DIR`                                        |
-|------------------|--------------------------------------------------------------------|
-| Original files   | `<base64url(uuid)>/<encFilename>`                                  |
-| Staged uploads   | `.incoming/<random-filename>`                                      |
-| Desktop previews | `.thumbnails/<base64url(uuid)>/<encFilename>/thumbnail.webp`       |
-| Large previews   | `.thumbnails/<base64url(uuid)>/<encFilename>/thumbnail-large.webp` |
+| Content          | Location under `UPLOAD_DIR`                                    |
+|------------------|----------------------------------------------------------------|
+| Sender access    | `<base64url(uuid)>/access.json`                                |
+| Original files   | `<base64url(uuid)>/<encFilename>`                              |
+| Staged uploads   | `.incoming/<random-filename>`                                  |
+| Desktop previews | `.thumbs/<base64url(uuid)>/<encFilename>/thumbnail.webp`       |
+| Large previews   | `.thumbs/<base64url(uuid)>/<encFilename>/thumbnail-large.webp` |
 
-Multer gives each staged upload a random name in `.incoming`. Only the final file uses `encFilename`. Originals and previews from earlier versions keep their paths. The cleanup job also handles older staging subdirectories.
+[`StagedUpload`](./src/transfer/staged-upload.ts) writes each multipart file to a random path in `.incoming`. Only the final file uses `encFilename`. Each file keeps its own cleanup deadline when sender access is renewed.
 
-Run **one process per storage root**. The service account needs permission to create, read, write, and delete files and folders there. Use ordinary directories with no symbolic links or junctions.
+Run **one API process for both storage roots**. The filesystem holds the transfer data and the process tracks shared limits in memory. The service account needs permission to create, read, write and delete files and folders there. Restrict write access to that account. Use ordinary directories with no symbolic links or junctions. File operations reject linked groups, originals and preview paths. Use independent files instead of hard links.
 
-Within a process, uploads and deletes for the same file run one at a time. Both previews finish rendering before the original is replaced. Each preview becomes visible only after its write completes. An upload without a preview clears both old sizes. A rendering I/O error preserves the old upload. If publishing previews fails after the original has moved, the new original stays in place, partial previews are removed, and the request fails.
+In both modes, different uploads can stream in parallel. For the same transfer, the server serializes publication, opening reads, deletion and cleanup. Both previews finish rendering before the original is replaced. Each preview becomes visible only after its write completes. An upload without a preview clears both old sizes. A rendering I/O error preserves the old upload. If publishing previews fails after the original has moved, the new original stays in place, partial previews are removed, and the request fails.
 
-While the server is running, the cleanup job checks everything under `UPLOAD_DIR` once a minute. File retention starts when the filesystem creates the file, including time spent staging the upload. If the filesystem reports a zero creation time, sorting and expiry use the file's last modification time. Folder retention starts at the folder's last modification time. The storage root stays in place.
+### Cleanup in both modes
 
-**When a folder expires, cleanup deletes it and everything inside it, including newer files.** It also searches folders that haven't expired for files and subfolders that have. This includes `.incoming` and `.thumbnails`. Writing inside a subfolder doesn't always update its parent folders' timestamps. The app recreates its internal folders as needed.
+On startup the API removes abandoned staged uploads and transfer folders due for cleanup. It restores sender deadlines and counts files in both roots, including files outside recognized transfers. It counts up to four transfers at a time and updates the counts after cleanup.
 
-Cleanup runs never overlap. Before each sweep, the job checks the real path of `UPLOAD_DIR`. If the directory or any parent is a symbolic link or Windows junction, it skips the entire sweep. Within the upload directory, it skips missing paths and does not follow links. It logs other filesystem errors and continues with the remaining entries.
+The shared budget counts the bytes in originals, all previews, `access.json`, `manifest.json` and temporary files. Streaming reserves space before writing each chunk. Replacing a file needs space for the staged copy while the old file still exists. Failed deletions stay charged until removal succeeds. The next cleanup retries discarded uploads and revoked transfers. If a transfer folder has been renamed for deletion, access stays revoked during retries.
+
+While the server is running, the cleanup job checks both `UPLOAD_DIR` and `SECURE_UPLOAD_DIR` once a minute. The API stamps each original's modification time at publication, after receiving the upload and rendering any previews. Listing, downloads, preview access and cleanup use that timestamp across restarts. Preserve modification times when moving stored files. Folder retention starts at the folder's last modification time. Both storage roots stay in place.
+
+Cleanup protects active uploads and keeps `access.json` and any `manifest.json` until it removes the transfer folder. That folder must reach the configured age and sender access must have expired. Cleanup still removes expired files and subfolders inside the group. When other folders expire, cleanup removes them and their contents. This includes `.incoming` and `.thumbs`. Publishing a preview refreshes the shared `.thumbs` folder's timestamp so older folders cannot cause early removal of new previews.
+
+Cleanup runs never overlap. Before each sweep, the job checks the real path of each root. If the directory or any parent is a symbolic link or Windows junction, it skips that root. The job processes up to eight entries at a time per directory tree. It skips missing paths and links, logs other filesystem errors and continues with the remaining entries.
+
+Cleanup rechecks each expired transfer entry under the same lock used for replacement and deletion. If an upload is waiting to publish, the API refreshes file counts and storage usage for that transfer before applying its limits.
+
+### Secure transfers
+
+The same layout applies under `SECURE_UPLOAD_DIR`. The group contains `access.json` and encrypted originals named by their tokens. Publishing the encryption details adds `manifest.json` to the same group. The optional encrypted preview is in `.thumbs/<base64url(uuid)>/<encFilename>/thumbnail.webp`. The server streams multipart bytes into `.incoming` and renames completed files without running Sharp or FFmpeg.
+
+Both modes create preview directories with mode `0700` and preview files with mode `0600` on systems that support Unix permissions. Use each file’s `expiresAt` from the listing for individual download and preview availability.
 
 ## Development commands
 
-Run these checks before deployment. The type check includes tests, which the production build excludes.
+Run `npm run check` for formatting, lint, type checking, unit and end-to-end tests, and the production build. Run `npm audit` separately to check the locked dependencies against the registry. The type check includes tests, which the production build excludes.
 
 ```bash
-npm run typecheck
-npm run lint
-npm test
-npm run test:e2e
-npm run build
+npm run check
 npm audit
 ```
 
-| Command               | Purpose                                                                                               |
-|-----------------------|-------------------------------------------------------------------------------------------------------|
-| `npm start`           | Compile and start the application.                                                                    |
-| `npm run start:dev`   | Compile and restart on changes.                                                                       |
-| `npm run start:debug` | Start watch mode with the Node debugger.                                                              |
-| `npm run build`       | Compile the application to `dist/`, with entry point `dist/main.js`.                                  |
-| `npm run start:prod`  | Run the compiled app. Build it first.                                                                 |
-| `npm run typecheck`   | Check TypeScript, including unused locals and parameters, without emitting JavaScript.                |
-| `npm test`            | Run unit tests once.                                                                                  |
-| `npm run test:watch`  | Run unit tests in watch mode.                                                                         |
-| `npm run test:e2e`    | Run HTTP end-to-end tests.                                                                            |
-| `npm run test:cov`    | Run unit tests with coverage.                                                                         |
-| `npm run test:debug`  | Run unit tests with the Node debugger.                                                                |
-| `npm run lint`        | Run type-aware Oxlint checks.                                                                         |
-| `npm run format`      | Format TypeScript source files with Prettier.                                                         |
-| `npm run deploy`      | Invoke the Nest CLI's Mau deployment workflow. The Rocky Linux Droplet uses the separate steps below. |
+| Command                | Purpose                                                                                               |
+|------------------------|-------------------------------------------------------------------------------------------------------|
+| `npm run check`        | Run all local checks and build the application.                                                       |
+| `npm start`            | Compile and start the application.                                                                    |
+| `npm run start:dev`    | Compile and restart on changes.                                                                       |
+| `npm run start:debug`  | Start watch mode with the Node debugger.                                                              |
+| `npm run build`        | Compile the application to `dist/`, with entry point `dist/main.js`.                                  |
+| `npm run start:prod`   | Run the compiled app. Build it first.                                                                 |
+| `npm run typecheck`    | Check TypeScript, including unused locals and parameters, without emitting JavaScript.                |
+| `npm test`             | Run unit tests once.                                                                                  |
+| `npm run test:watch`   | Run unit tests in watch mode.                                                                         |
+| `npm run test:e2e`     | Run HTTP end-to-end tests.                                                                            |
+| `npm run test:cov`     | Run unit tests with coverage.                                                                         |
+| `npm run test:debug`   | Run unit tests with the Node debugger.                                                                |
+| `npm run lint`         | Run type-aware Oxlint on the application, tests, helpers, scripts and Vitest configurations.          |
+| `npm run lint:fix`     | Apply available Oxlint fixes. Review the changes before committing.                                   |
+| `npm run format`       | Format all supported project files with Prettier, respecting the project ignore rules.                |
+| `npm run format:check` | Check formatting without writing files.                                                               |
+| `npm run deploy`       | Invoke the Nest CLI's Mau deployment workflow. See [Droplet deployment](#droplet-deployment) instead. |
 
 The `overrides` in [package.json](./package.json) replace specific transitive versions used by the Nest CLI and Mau. Recheck them when upgrading those tools. Use `npm audit --omit=dev` to check just the production tree.
 
-Tests run with Vitest and live beside the feature code under `src/`, in `*.spec.ts` and `*.e2e-spec.ts` files. File tests use temporary storage. Mail tests use test settings and a mock sender, so they don't send any email.
+Vitest runs feature tests beside the code under `src/` and checks the formatting plugin under `scripts/`. The HTTP suites use [createTestApp](./test/create-test-app.ts) to apply the same [HTTP setup](./src/configure-http.ts) as the server, with temporary storage and a mock mail sender. The production build excludes tests and helpers. Prettier respects [.prettierignore](./.prettierignore), including the test and fixture exclusions.
+
+Prettier and Oxlint share a [spacing rule](./scripts/block-spacing.cjs) for application code. Empty classes, constructors and other code blocks put the closing brace on the next line. Empty objects stay as `{}`. Prettier applies the same brace style to code examples in Markdown.
+
+The [API contract tests](./src/transfer/transfer-routes.spec.ts) compare the package version, public API prefix and all three controllers with [OpenAPI](./openapi.yaml). They check each shared transfer route for matching status codes and authentication requirements. The only extra transfer routes are Standard’s large preview and Secure’s manifest read and write.
 
 The video e2e suite uses generated [video fixtures](./src/thumbnail/fixtures/README.md). Real decoding tests run when `FFMPEG_PATH` (or `ffmpeg` on PATH) passes a version check. Otherwise Vitest reports them as skipped. Missing-executable upload tests always run. For complete video validation on Windows, set the path in the test shell.
 
@@ -279,62 +452,13 @@ On Linux or macOS, use `FFMPEG_PATH=/path/to/ffmpeg npm run test:e2e`, or leave 
 
 ## Droplet deployment
 
-Use these steps to update the Rocky Linux 9 Droplet at `ssh.snapcopy.cc`, with the app in `/opt/snapcopy/api` and the `snapcopy-api` systemd service. The server needs Node.js 22 or newer for Mailtrap. On your build machine, follow the [local development requirements](#local-development).
+Deploy the 2.0.0 API, Web build and `/api/v2` proxy configuration together. Allow existing transfers to expire before switching from an older format. Earlier sender credentials and encrypted manifests cannot be converted by this release. See the [2.0.0 migration notes](./CHANGES.md#breaking-changes) for storage paths, limits and client changes.
 
-Set the service to run `node dist/main.js` with `WorkingDirectory=/opt/snapcopy/api` and `NODE_ENV=production`. The service account needs write access to `UPLOAD_DIR`. The app sets no file-size cap or request rate limit. Configure appropriate limits at your proxy before exposing the upload and mail routes publicly.
+[Snap Copy Ops](https://github.com/ricardosaracino/snap-copy-ops) maintains the production configuration for the API and web app.
 
-For video previews, complete the one-time [Rocky Linux 9 FFmpeg setup](#rocky-linux-9) and set `FFMPEG_PATH=/usr/bin/ffmpeg` in `/opt/snapcopy/api/.env` before stopping the API.
-
-### Deploy from local PowerShell
-
-Run the commands from the repository root. Build locally and verify the server's [configuration](#configuration) before stopping the service. The cleanup command removes **everything inside `/opt/snapcopy/api/dist`**, including hidden files. It preserves the server's `.env` and `uploads` directory. Keep any custom `UPLOAD_DIR` outside `dist`.
-
-The API is unavailable from the service stop until the restart below. If cleanup, upload, or dependency installation fails, resolve the error and rerun the failed step successfully before restarting.
-
-| Step                                        | Command                                                                                                     |
-|---------------------------------------------|-------------------------------------------------------------------------------------------------------------|
-| Install dependencies                        | `npm ci`                                                                                                    |
-| Build                                       | `npm run build`                                                                                             |
-| Stop service and clear remote build         | `ssh root@ssh.snapcopy.cc 'systemctl stop snapcopy-api && find /opt/snapcopy/api/dist -mindepth 1 -delete'` |
-| Upload build and package files              | `scp -r dist package.json package-lock.json root@ssh.snapcopy.cc:/opt/snapcopy/api/`                        |
-| Install production dependencies and restart | `ssh root@ssh.snapcopy.cc 'cd /opt/snapcopy/api && npm ci --omit=dev && systemctl restart snapcopy-api'`    |
-
-### Verify the Droplet
-
-Connect to the Droplet to check the service or change the server configuration.
-
-```bash
-ssh root@ssh.snapcopy.cc
-```
-
-The upload command copies only the build and package files. Keep the server's mail settings and FFmpeg path in `/opt/snapcopy/api/.env`. Replace the token placeholder with the actual value on the server.
-
-```dotenv
-MAILTRAP_API_TOKEN=your-mailtrap-api-token
-MAIL_FROM=support@snapcopy.cc
-MAIL_TO=support@snapcopy.cc
-FFMPEG_PATH=/usr/bin/ffmpeg
-```
-
-See the [configuration table](#configuration) for optional settings. To edit the server's settings, run `nano /opt/snapcopy/api/.env`.
-
-Installing dependencies on the Droplet gives Sharp the native packages it needs for that server. FFmpeg is installed separately using the [Rocky Linux 9 setup table](#rocky-linux-9). Verify `/usr/bin/ffmpeg -version` as the service account before restarting.
-
-If you changed the configuration, restart the service.
-
-```bash
-systemctl restart snapcopy-api
-```
-
-Verify startup, check the API, and watch the logs.
-
-```bash
-systemctl status snapcopy-api --no-pager
-curl --fail "http://127.0.0.1:3000/download/readme-smoke"
-journalctl -u snapcopy-api -n 50 -f
-```
-
-If your `PORT` is different from `3000`, update it in the curl command. The list request should return `200`, with `{ "files": [] }` if that identifier has no files. Press `Ctrl+C` to stop following the logs. The API will keep running.
+- Review [upgrade compatibility](https://github.com/ricardosaracino/snap-copy-ops#production-layout) and the [API environment](https://github.com/ricardosaracino/snap-copy-ops#api-environment) before changing storage paths or retention.
+- Configure [Nginx](https://github.com/ricardosaracino/snap-copy-ops#nginx-reference-configuration) for both sharing modes, including upload limits and transfer headers.
+- Follow the [API deployment steps](https://github.com/ricardosaracino/snap-copy-ops#deploy-the-api) and [verification and rollback guide](https://github.com/ricardosaracino/snap-copy-ops#verify-and-roll-back).
 
 ## Privacy Policy
 

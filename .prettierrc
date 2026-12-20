@@ -6,7 +6,7 @@
   "trailingComma": "all",
   "overrides": [
     {
-      "files": "**/*.ts",
+      "files": "**/*.{ts,md}",
       "excludeFiles": [
         "**/*.{spec,e2e-spec,test}.*",
         "**/{test,tests,__tests__}/**"

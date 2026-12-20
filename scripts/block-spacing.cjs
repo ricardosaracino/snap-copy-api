@@ -3,11 +3,23 @@ const { printers } = require('prettier/plugins/estree');
 
 const bodyTypes = ['Program', 'BlockStatement', 'ClassBody', 'TSInterfaceBody'];
 
+const listTypes = ['ObjectExpression', 'ArrayExpression'];
+
 const functionTypes = new Set([
   'FunctionDeclaration',
   'FunctionExpression',
   'ArrowFunctionExpression',
 ]);
+
+// A comment can be the only content of a block without appearing in node.body.
+function isEmptyBlock(node, text) {
+
+  return (
+    (node.type === 'BlockStatement' || node.type === 'ClassBody') &&
+    node.body.length === 0 &&
+    /^\{\s*\}$/.test(text.slice(...(node.range ?? [node.start, node.end])))
+  );
+}
 
 function isImport(node) {
 
@@ -27,10 +39,6 @@ function receiver(statement, text) {
 }
 
 function canGroup(previous, current, inControlFlow, text) {
-
-  if (isImport(previous) && isImport(current)) {
-    return true;
-  }
 
   if (previous.type !== current.type) {
     return false;
@@ -53,10 +61,36 @@ function canGroup(previous, current, inControlFlow, text) {
   return false;
 }
 
-// Gap 0 is just inside the opening brace. Gap body.length is before the closing brace.
-function requiredGaps(node, parent, grandparent, text) {
+// Only the decorator's options and their direct arrays belong to the module declaration.
+function moduleEntries(node, decorator) {
 
-  const gaps = new Set();
+  if (decorator?.type !== 'Decorator' || decorator.expression.callee?.name !== 'Module') {
+    return;
+  }
+
+  const metadata = decorator.expression.arguments[0];
+
+  if (metadata === node) {
+    return node.properties;
+  }
+
+  if (metadata?.properties?.some((property) => property.value === node)) {
+    return node.elements?.filter(Boolean);
+  }
+}
+
+// Map each gap to its required newline count. The outer gaps sit just inside the braces.
+function requiredGaps(node, parent, grandparent, text, entries) {
+
+  const gaps = new Map();
+
+  if (entries) {
+    for (let index = 1; index < entries.length; index++) {
+      gaps.set(index, 1);
+    }
+
+    return gaps;
+  }
 
   const inFunction = functionTypes.has(parent?.type);
 
@@ -65,7 +99,7 @@ function requiredGaps(node, parent, grandparent, text) {
   const inTry = parent?.type === 'TryStatement' || parent?.type === 'CatchClause';
 
   if (node.type === 'ClassBody' || inFunction || inTry) {
-    gaps.add(0);
+    gaps.set(0, 2);
   }
 
   for (let index = 1; index < node.body.length; index++) {
@@ -73,13 +107,15 @@ function requiredGaps(node, parent, grandparent, text) {
 
     const current = node.body[index];
 
-    if (!canGroup(previous, current, inControlFlow, text)) {
-      gaps.add(index);
+    if (isImport(previous) && isImport(current)) {
+      gaps.set(index, 1);
+    } else if (!canGroup(previous, current, inControlFlow, text)) {
+      gaps.set(index, 2);
     }
   }
 
   if (parent?.block === node || (parent?.type === 'CatchClause' && grandparent?.finalizer)) {
-    gaps.add(node.body.length);
+    gaps.set(node.body.length, 2);
   }
 
   return gaps;
@@ -110,37 +146,55 @@ const rule = {
     type: 'layout',
     fixable: 'whitespace',
     schema: [],
-    messages: { blankLine: 'Expected one blank line before this line.' },
+    messages: {
+      blankLine: 'Expected one blank line before this line.',
+      emptyBlock: 'Put the closing brace of an empty block on the next line.',
+      imports: 'Keep imports on consecutive lines without blank lines between them.',
+      metadata: 'Remove the blank line between module entries.',
+    },
   },
   create({ sourceCode, report }) {
 
     function check(node) {
 
-      if (!node.body.length) {
+      const grandparent = node.parent?.parent;
+
+      const entries = moduleEntries(
+        node,
+        node.type === 'ArrayExpression' ? grandparent?.parent?.parent : grandparent,
+      );
+
+      const items = entries ?? node.body;
+
+      if (!items?.length && !isEmptyBlock(node, sourceCode.text)) {
         return;
       }
 
-      const gaps = requiredGaps(node, node.parent, node.parent?.parent, sourceCode.text);
+      const gaps = items.length
+        ? requiredGaps(node, node.parent, grandparent, sourceCode.text, entries)
+        : new Map([[0, 1]]);
 
-      for (const index of gaps) {
-        const previous = node.body[index - 1] ?? sourceCode.getFirstToken(node);
+      const singleNewlineMessage = entries ? 'metadata' : items.length ? 'imports' : 'emptyBlock';
+
+      for (const [index, newlines] of gaps) {
+        const previous = items[index - 1] ?? sourceCode.getFirstToken(node);
 
         const first =
-          index < node.body.length
-            ? firstToken(sourceCode, node.body[index], previous)
+          index < items.length
+            ? firstToken(sourceCode, items[index], previous)
             : sourceCode.getLastToken(node);
 
         const last = sourceCode.getTokenBefore(first, { includeComments: true });
 
         const distance = first.loc.start.line - last.loc.end.line;
 
-        if (distance === 2) {
+        if (distance === newlines || (entries && distance === 0)) {
           continue;
         }
 
         report({
           node: first,
-          messageId: 'blankLine',
+          messageId: newlines === 1 ? singleNewlineMessage : 'blankLine',
           fix(fixer) {
 
             const line = sourceCode.lines[first.loc.start.line - 1];
@@ -151,17 +205,20 @@ const rule = {
               distance === 0 &&
               node.type !== 'Program' &&
               node.loc.start.line === first.loc.start.line &&
-              index < node.body.length
+              index < items.length
                 ? '  '
                 : '';
 
-            return fixer.replaceTextRange([last.range[1], first.range[0]], '\n\n' + indent + extra);
+            return fixer.replaceTextRange(
+              [last.range[1], first.range[0]],
+              '\n'.repeat(newlines) + indent + extra,
+            );
           },
         });
       }
     }
 
-    return Object.fromEntries(bodyTypes.map((type) => [type, check]));
+    return Object.fromEntries([...bodyTypes, ...listTypes].map((type) => [type, check]));
   },
 };
 
@@ -172,34 +229,74 @@ const printer = {
 
     const { node, parent, grandparent } = path;
 
-    if (!bodyTypes.includes(node.type) || !node.body.length) {
+    if (isEmptyBlock(node, options.originalText)) {
+      return ['{', doc.builders.hardline, '}'];
+    }
+
+    // Keep the existing spacing in documentation snippets apart from empty bodies.
+    if (options.parentParser === 'markdown') {
       return printers.estree.print(path, options, print, args);
     }
 
-    const gaps = requiredGaps(node, parent, grandparent, options.originalText);
+    const entries = listTypes.includes(node.type)
+      ? moduleEntries(node, node.type === 'ArrayExpression' ? path.getParentNode(3) : grandparent)
+      : undefined;
+
+    const items = entries ?? (bodyTypes.includes(node.type) ? node.body : undefined);
+
+    if (!items?.length) {
+      return printers.estree.print(path, options, print, args);
+    }
+
+    const gaps = requiredGaps(node, parent, grandparent, options.originalText, entries);
+
+    // Prettier preserves blank lines. Mask extra newlines between entries in the parent's
+    // spacing input only, keeping source offsets and the text printed for each child intact.
+    let {originalText} = options;
+
+    for (const [index, newlines] of gaps) {
+      if (newlines !== 1) {
+        continue;
+      }
+
+      const start = options.locEnd(items[index - 1]);
+
+      const end = options.locStart(items[index]);
+
+      const gap = originalText.slice(start, end);
+
+      const compact = gap.replace(/\n(?=[ \t]*\n)/g, ' ');
+
+      if (gap !== compact) {
+        originalText = originalText.slice(0, start) + compact + originalText.slice(end);
+      }
+    }
 
     function printChild(...args) {
 
       const child = print(...args);
 
-      if (path.siblings !== node.body) {
+      if (path.siblings !== items) {
         return child;
       }
 
       // Prettier already preserves a blank line between siblings, but strips edge padding.
       const before =
-        gaps.has(path.index) &&
+        gaps.get(path.index) === 2 &&
         (path.isFirst ||
           !util.isNextLineEmpty(options.originalText, options.locEnd(path.previous)));
 
-      const after = path.isLast && gaps.has(node.body.length);
+      const after = path.isLast && gaps.get(items.length) === 2;
 
       return before || after
         ? [before ? doc.builders.hardline : '', child, after ? doc.builders.hardline : '']
         : child;
     }
 
-    return printers.estree.print(path, options, printChild, args);
+    const parentOptions =
+      originalText === options.originalText ? options : {...options, originalText};
+
+    return printers.estree.print(path, parentOptions, printChild, args);
   },
 };
 

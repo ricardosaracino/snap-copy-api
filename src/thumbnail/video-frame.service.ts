@@ -1,7 +1,5 @@
-import type { OnModuleDestroy } from '@nestjs/common';
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 
@@ -48,11 +46,6 @@ interface WaitingExtraction {
   timer: ReturnType<typeof setTimeout>;
 }
 
-interface RunningExtraction {
-  stop: (reason: FailureReason) => void;
-  closed: Promise<void>;
-}
-
 @Injectable()
 export class VideoFrameService implements OnModuleDestroy {
 
@@ -68,7 +61,7 @@ export class VideoFrameService implements OnModuleDestroy {
 
   private readonly waiting: WaitingExtraction[] = [];
 
-  private readonly running = new Set<RunningExtraction>();
+  private readonly running = new Set<() => Promise<void>>();
 
   constructor(config: ConfigService) {
 
@@ -116,13 +109,7 @@ export class VideoFrameService implements OnModuleDestroy {
       entry.ready(false);
     }
 
-    const running = [...this.running];
-
-    for (const extraction of running) {
-      extraction.stop('shutdown');
-    }
-
-    await Promise.all(running.map((extraction) => extraction.closed));
+    await Promise.all(Array.from(this.running, (shutdown) => shutdown()));
   }
 
   private acquire(): Promise<boolean> {
@@ -163,14 +150,13 @@ export class VideoFrameService implements OnModuleDestroy {
 
   private release(): void {
 
-    this.active--;
-
     const next = this.waiting.shift();
 
     if (next) {
       clearTimeout(next.timer);
-      this.active++;
       next.ready(true);
+    } else {
+      this.active--;
     }
   }
 
@@ -265,17 +251,16 @@ export class VideoFrameService implements OnModuleDestroy {
         child.kill('SIGKILL');
       };
 
-      let closed = () => {};
+      // Only shutdown needs a separate wait for the child to close.
+      const shutdown = () =>
+        new Promise<void>((closed) => {
 
-      const extraction: RunningExtraction = {
-        stop,
-        closed: new Promise<void>((ready) => {
+          child.once('close', () => closed());
 
-          closed = ready;
-        }),
-      };
+          stop('shutdown');
+        });
 
-      this.running.add(extraction);
+      this.running.add(shutdown);
 
       const timer = setTimeout(() => stop('timeout'), remaining);
 
@@ -316,9 +301,7 @@ export class VideoFrameService implements OnModuleDestroy {
 
         clearTimeout(timer);
 
-        this.running.delete(extraction);
-
-        closed();
+        this.running.delete(shutdown);
 
         if (failure) {
           done({ kind: 'failed', reason: failure });
@@ -327,7 +310,9 @@ export class VideoFrameService implements OnModuleDestroy {
         } else if (frameBytes === 0) {
           done({ kind: 'empty' });
         } else {
-          done({ kind: 'frame', data: Buffer.concat(chunks, frameBytes) });
+          const data = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, frameBytes);
+
+          done({ kind: 'frame', data });
         }
       });
     });

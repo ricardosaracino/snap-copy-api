@@ -1,59 +1,47 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
+import { Injectable } from '@nestjs/common';
 import { fileTypeFromFile } from 'file-type';
-
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-
 import sharp, { type Sharp } from 'sharp';
-
-import { fileSystemError, forEachInBatches, ignoreMissing } from '../common/file-system.js';
-import { decodeFilename, storageDirectory, uploadRoot } from '../common/storage-name.js';
+import {
+  ensureDirectory,
+  fileSystemError,
+  PRIVATE_FILE_MODE,
+  removeDirectory,
+} from '../common/file-system.js';
+import { previewNames, type ThumbnailVariant } from '../common/preview-paths.js';
 import { VideoFrameService } from './video-frame.service.js';
 
 const imageTypes = new Set(['image/jpeg', 'image/png', 'image/apng', 'image/gif', 'image/webp']);
 
-const previewNames = {
-  small: 'thumbnail.webp',
-  large: 'thumbnail-large.webp',
-};
+const PREVIEW_SIZE = { small: 256, large: 768 };
 
-export type ThumbnailVariant = keyof typeof previewNames;
+const WEBP_QUALITY = 80;
 
 type RenderedThumbnails = Record<ThumbnailVariant, Buffer>;
 
-type ThumbnailUrls = Record<ThumbnailVariant, string | null>;
+// Corrupt media can still be uploaded. A storage failure must stop publication.
+function handleMediaError(error: unknown): null {
+
+  if (error instanceof Error && 'code' in error) {
+    fileSystemError(error);
+  }
+
+  return null;
+}
 
 @Injectable()
 export class ThumbnailService {
 
-  private readonly root: string;
-
-  private readonly thumbnailRoot: string;
-
-  constructor(
-    config: ConfigService,
-    private readonly videos: VideoFrameService,
-  ) {
-
-    this.root = uploadRoot(config);
-    this.thumbnailRoot = join(this.root, '.thumbnails');
+  constructor(private readonly videos: VideoFrameService) {
   }
 
   async render(path: string): Promise<RenderedThumbnails | null> {
 
-    const type = await fileTypeFromFile(path).catch((error: unknown) => {
-
-      // Malformed media may fail detection. Storage failures still fail the upload.
-      if (error instanceof Error && 'code' in error) {
-        fileSystemError(error);
-      }
-
-      return undefined;
-    });
+    const type = await fileTypeFromFile(path).catch(handleMediaError);
 
     if (!type) {
       return null;
@@ -71,8 +59,8 @@ export class ThumbnailService {
       const image = sharp({ pages: 1 }).autoOrient();
 
       const [small, large] = await Promise.all([
-        renderImage(image.clone(), 256),
-        renderImage(image, 768),
+        renderImage(image.clone(), PREVIEW_SIZE.small),
+        renderImage(image, PREVIEW_SIZE.large),
         pipeline(typeof source === 'string' ? createReadStream(source) : [source], image),
       ]);
 
@@ -80,122 +68,29 @@ export class ThumbnailService {
 
     } catch (error) {
 
-      // Corrupt/unsupported images still upload. Filesystem failures must surface.
-      if (error instanceof Error && 'code' in error) {
-        throw error;
-      }
-
-      return null;
+      return handleMediaError(error);
     }
   }
 
-  async publish(uuid: string, encFilename: string, data: RenderedThumbnails): Promise<void> {
+  async publish(directory: string, data: RenderedThumbnails): Promise<void> {
 
-    const directory = this.directory(uuid, encFilename);
-
-    await mkdir(directory, { recursive: true });
+    await ensureDirectory(directory);
 
     try {
 
       for (const variant of ['small', 'large'] as const) {
         const temporary = join(directory, `${randomUUID()}.tmp`);
 
-        await writeFile(temporary, data[variant], { flag: 'wx' });
+        await writeFile(temporary, data[variant], { flag: 'wx', mode: PRIVATE_FILE_MODE });
         await rename(temporary, join(directory, previewNames[variant]));
       }
 
     } catch (error) {
 
-      await this.remove(uuid, encFilename);
+      await removeDirectory(directory);
 
       throw error;
     }
-  }
-
-  async remove(uuid: string, encFilename: string): Promise<void> {
-
-    // Validated/encoded path segments keep removal inside this file's preview directory.
-    await rm(this.directory(uuid, encFilename), {
-      recursive: true,
-      force: true,
-    });
-  }
-
-  async listUrls(
-    uuid: string,
-    encFilenames: readonly string[],
-  ): Promise<Map<string, ThumbnailUrls>> {
-
-    const urls = new Map<string, ThumbnailUrls>();
-
-    const directory = storageDirectory(this.thumbnailRoot, uuid);
-
-    const entries = await readdir(directory, { withFileTypes: true }).catch(ignoreMissing);
-
-    if (!entries?.length) {
-      return urls;
-    }
-
-    // Only probe preview directories that exist for the requested originals.
-    const folders = new Set(
-      entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name),
-    );
-
-    const encodedUuid = encodeURIComponent(uuid);
-
-    const available = encFilenames.filter((name) => folders.has(name));
-
-    await forEachInBatches(available, async (name) => {
-
-      const previews = await readdir(join(directory, name), {
-        withFileTypes: true,
-      }).catch(ignoreMissing);
-
-      if (!previews) {
-        return;
-      }
-
-      const has = (filename: string) =>
-        previews.some((entry) => entry.isFile() && entry.name === filename);
-
-      urls.set(name, {
-        small: has(previewNames.small) ? `/thumbnail/${encodedUuid}/${name}` : null,
-        large: has(previewNames.large) ? `/thumbnail/large/${encodedUuid}/${name}` : null,
-      });
-    });
-
-    return urls;
-  }
-
-  async get(uuid: string, encFilename: string, variant: ThumbnailVariant = 'small') {
-
-    const path = join(this.directory(uuid, encFilename), previewNames[variant]);
-
-    const original = join(storageDirectory(this.root, uuid), encFilename);
-
-    const [originalMetadata, thumbnailMetadata] = await Promise.all([
-      stat(original).catch(ignoreMissing),
-      stat(path).catch(ignoreMissing),
-    ]);
-
-    if (!originalMetadata?.isFile() || !thumbnailMetadata?.isFile()) {
-      throw new NotFoundException('Thumbnail not found');
-    }
-
-    const data = await readFile(path).catch(ignoreMissing);
-
-    if (!data) {
-      throw new NotFoundException('Thumbnail not found');
-    }
-
-    return data;
-  }
-
-  private directory(uuid: string, encFilename: string): string {
-
-    decodeFilename(encFilename);
-
-    return join(storageDirectory(this.thumbnailRoot, uuid), encFilename);
   }
 }
 
@@ -203,6 +98,6 @@ function renderImage(image: Sharp, size: number): Promise<Buffer> {
 
   return image
     .resize(size, size, { fit: 'inside', withoutEnlargement: true })
-    .webp({ quality: 80 })
+    .webp({ quality: WEBP_QUALITY })
     .toBuffer();
 }

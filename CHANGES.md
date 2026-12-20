@@ -2,12 +2,93 @@
 
 ## Unreleased
 
-## [1.2.0] - Draft
+## [2.0.0] - Draft
+
+### Added
+
+- Add [Secure Transfer](./README.md#secure-transfer) for client-encrypted filenames, originals and previews. Recipients enter a transfer key to unlock files locally.
+- Support retries using the same encrypted filename and bytes. Accept an identical manifest retry and reject a different key envelope.
+- Create transfers at the first upload with `PUT /transfer/:uuid` and `PUT /secure/transfer/:uuid`. Send no request body and receive only `expiresAt` and `writeToken`.
+- Delete a whole transfer with the sender token at `DELETE /transfer/:uuid` or `DELETE /secure/transfer/:uuid`.
+- Return encrypted filenames, ciphertext sizes, expiry times and preview paths from `GET /secure/download/:uuid`. Fetch the encryption details before listing files in the browser.
+- Report the current deadline in `Transfer-Expires-At` for both modes. Check access without renewing it with `HEAD /transfer/:uuid` or `HEAD /secure/transfer/:uuid`. Expose the deadline and server date to browser clients.
+
+### Improved
+
+- Renew access only after a successful sender operation in either mode. Extend access for one hour or the configured retention period if longer. Preserve the current deadline on failed uploads, deletions, manifest requests and reads, or when storage is too full to renew it.
+- Start individual file lifetimes at upload completion. Use `UPLOAD_RETENTION_MINUTES` for both sharing modes. Preserve the publication timestamp in the file’s modification time across restarts and leave earlier files’ deadlines unchanged.
+- Scan both storage roots in batches of eight entries. Use modification times for cleanup of files and folders, including staged uploads and previews. Check sender access once per expired transfer folder and retain its access record and any manifest until folder removal.
+- Restore up to four transfers at a time in either mode. Remove abandoned uploads and expired transfer folders on startup, protect active uploads during cleanup and update storage counts after deletion.
+- Read the original and preview group directories at most once each when listing files. Check only matching preview paths, skip large previews in Secure and limit concurrent metadata reads to 64. Check original expiry before opening a preview and again before serving it.
+- Reuse single-chunk video frames without copying them and wait for FFmpeg shutdown only when an extraction is running.
+- Stream uploads in both modes into staging and reserve storage for each chunk. Stop an original at the smaller of the file and transfer limits. Serialize publication, reads and deletions per transfer while allowing parallel uploads.
+- Return HTTP `413` in both modes as soon as the multipart `Content-Length` or incoming bytes exceed the server limit. Allow 64 KiB for framing and count original and preview bytes together. Release staged files and upload slots and discard remaining bytes so browsers can receive the error through a proxy.
+- Store both modes under Base64URL-encoded UUIDs with matching `.thumbs` and `.incoming` paths. Remove each secure file and its preview together.
+- Store and return nonempty Secure previews unchanged within the transfer and storage budgets. Treat an empty preview as omitted and clear any previous preview on replacement.
+
+### Fixed
+
+- Omit files that expire while checking previews. Recheck transfer access before returning a listing or starting a download. Return `404` for expired originals, previews and single-file deletions in both modes. Let downloads already in progress finish.
+- Reclaim expired originals and previews before rejecting an upload at the transfer’s file count or byte limit.
+- Reserve space for the Secure manifest in both storage limits at creation. Preserve that space across restarts and failed writes, and count the manifest only once regardless of upload order.
+- Keep existing Secure files and previews readable after lowering `MAX_FILE_BYTES`. Apply the new limit to uploads and replacements.
+- Allow Secure file replacement and deletion regardless of preview size. Recount storage before removing a file and preview that exceed the recorded transfer total. Hide encrypted originals shorter than 41 bytes from listings, downloads and preview requests.
+- Return `404` with `Thumbnail not found` for unavailable previews in either mode. Return `404` for upload routes without a UUID even when a request carries a body.
+- Return lowercase UUIDs in Standard preview URLs even when the listing request uses uppercase letters.
+- Use the same display name in Standard listings and download attachments. Strip Unix and Windows directory components while preserving the encoded storage token.
+- Return `404` if a staged upload disappears during preview generation, timestamp updates or publication. Preserve other storage errors.
+- Recheck expired files and orphaned preview folders under the transfer lock before removing them. Refresh usage before checking a waiting replacement against file and storage limits.
+- Keep newer previews available when cleanup removes earlier uploads from the same transfer.
+- Remove remaining previews in either mode on startup if the process stopped during transfer deletion.
+- Stop uploads in either mode when a connection closes before the request ends. Retry failed staging and transfer deletions during cleanup, then release the reserved space exactly once.
+- Omit links to missing, empty or hard-linked previews while keeping each valid preview size available.
+- Return HTTP 400 for standard filenames longer than 191 UTF-8 bytes. This keeps each Base64URL path component within 255 characters and avoids filesystem errors. Shorten oversized names before uploading.
+- Reject invalid TCP ports, retention periods that exceed the date range and line breaks at either end of the configured mail subject during startup.
+
+### Removed
+
+- Remove the redundant direct Vite development dependency. Vitest still supplies Vite through its dependency tree.
+
+### Security
+
+- Require the transfer’s bearer token for uploads and deletions in both modes and for secure manifest publication. Store only its digest and expiry in each group’s private `access.json`. Exclude credentials and request bodies from error messages.
+- Isolate secure storage from standard files and the web root. Limit creation rates, concurrent streams, object counts and storage use. Reject links and expired requests before serving or publishing data.
+- Skip symbolic links in listings and cleanup. Reject linked files during download, replacement and deletion in both modes, including links detected when opening a file. Replace hard-linked uploads with independent files before upgrading.
+- Create Standard preview directories with mode `0700` and preview files with mode `0600` to match Secure.
+- Set `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` on all transfer responses in both modes, including early rejections and errors.
+
+### Breaking Changes
+
+- Use `/api/v2` in place of `/api` for the public API. Switch the web build and Nginx configuration together. Direct requests to Nest keep their existing paths.
+- Before upgrading, move any linked upload roots to ordinary directories. Startup now rejects symbolic links and junctions in storage paths. Give the service account a private `SECURE_UPLOAD_DIR` outside `UPLOAD_DIR` and the web root.
+- Reject overlapping Standard storage and web directories at startup. Before upgrading, ensure `UPLOAD_DIR`, `SECURE_UPLOAD_DIR` and `WEB_ROOT` are separate and none contains another.
+- Validate upload content types before authentication in both sharing modes. Standard uploads now return `415` for unsupported media types or content encodings. Send an empty body for reads and deletions.
+- Return HTTP 404 for missing transfers and stop serving both modes when sender access expires. Only active transfers can return an empty file list. Standard transfers without valid access records are inaccessible.
+- Apply configurable defaults of 100 MB per file plus Secure encryption overhead, 1,000 originals and 1 GiB per transfer. Share 16 concurrent uploads, 10,000 transfer slots and 10 GiB across both storage roots, including previews, metadata and staged data. Rename `SECURE_STORAGE_BYTES` to `MAX_STORAGE_BYTES` before upgrading to preserve a custom budget.
+- Replace `DELETE /secure/:uuid` with `DELETE /secure/transfer/:uuid` and read `Transfer-Expires-At` on the manifest. The API no longer accepts the older route or returns `X-Expires-At`.
+- Replace `POST /upload`, `POST /secure/upload` and `POST /secure` creation calls with the new PUT routes. Keep the UUID you generated and send the returned token on every subsequent write. Existing standard groups have no sender credential.
+- Deploy the API and clients together after active transfers expire. Earlier secure storage and manifest formats are incompatible. Standard previews move from `.thumbnails` to `.thumbs`.
+- Accept authorized secure uploads independently of manifest publication. Allow clients to send the JSON manifest alongside the first file and retry either request separately. Validate the v2 parameters and Base64URL fields on write and read. Store only these details in `manifest.json`. Replace object-ID routes with encrypted filenames. Allow 102 MiB per request at the proxy for a full-size file, preview and multipart framing.
 
 ### Technical Changes
 
-- Update the API version to 1.2.0 in the npm package, lockfile, and OpenAPI contract.
-- Document the proposed [Secure Transfer API](./docs/secure-transfer-handoff.md), including ciphertext storage, sender permissions and expiry.
+- Share eight transfer routes in one controller and use one reader for listings, downloads and previews. Keep large previews specific to Standard and manifest operations specific to Secure.
+- Reuse transfer paths, storage permissions and upload limits. Validate each filename once, track staged originals and previews separately and account for generated previews once during publication.
+- Check the package version, public API prefix and all three controllers against OpenAPI. Compare authentication requirements and status codes for every shared route. Add `yaml` as a development dependency for these tests. Run common sender and rate limit tests against both modes.
+- Share upload path, multipart and empty-body checks across both modes. Derive the file count from the allowed fields and use one callback for staging and validation errors. Accept transfer request bodies only for uploads and Secure manifest publication.
+- Document configurable limits, upload rejections and the `Retry-After` header in OpenAPI. Include `500` responses for Secure operations, share file errors and download lengths across both modes and use `deleteSecureTransfer` for Secure transfer deletion.
+- Move production configuration, Rocky Linux FFmpeg setup, Nginx settings and Droplet deployment checks to [Snap Copy Ops](https://github.com/ricardosaracino/snap-copy-ops). Keep local setup and environment variable definitions with the API.
+- Update `AGENTS.md` to keep other projects read-only except for necessary updates to the Snap Copy Ops README. Leave those edits uncommitted and unpushed and flag them for manual review. Answer questions without taking action unless explicitly asked.
+- Document server-side validation, shared configuration, consistent HTTP statuses and matching tests for Standard and Secure in `AGENTS.md`.
+- Align Prettier and Oxlint on separate lines for empty block braces and consecutive lines for imports, NestJS `@Module` properties and module array entries. Apply the same brace style to Markdown examples.
+- Use Zod to format request validation errors. `POST /mail` returns all issues and field paths in a single multiline `message` with HTTP 400.
+- Add `npm run check` for formatting, lint, type checking, both test suites and the production build. Run Prettier across all supported project files, including configuration, OpenAPI and the bundled NestJS guides.
+- Enable stricter TypeScript checks for class initialization, overrides, index signatures and control flow. Lint shared test helpers alongside the application.
+- Share proxy and secure request setup between the server and all HTTP suites. Isolate test storage and mail delivery from local configuration.
+- Add an application architecture diagram and runnable Bash and PowerShell transfer examples to the README. Align the API reference, sender permissions, privacy policy, test instructions and fixture guide with the server. Standardize formatting in the bundled NestJS guides.
+- Update the API version to 2.0.0 in the npm package, lockfile and OpenAPI contract. List both the local server and the same-origin `/api/v2` proxy in OpenAPI.
+- Add `@nestjs/throttler` for creation requests and declare Express directly for bounded JSON parsing. Document the Secure Transfer operations, proxy configuration and retention policy.
+- Align [key names](./README.md#key-names) with the web app. Use `userSecret` for the transfer key people enter, `transferKey` for the random key the browser generates, and `writeToken` for the sender credential the API issues.
 
 ## [1.0.1] - Draft
 

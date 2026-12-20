@@ -1,13 +1,10 @@
-import type { INestApplication } from '@nestjs/common';
-import { Logger } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import { Test } from '@nestjs/testing';
-import { MailtrapClient } from 'mailtrap';
+import { type INestApplication, Logger } from '@nestjs/common';
+import type { MailtrapClient } from 'mailtrap';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import request from 'supertest';
-import { AppModule } from '../app.module.js';
+import { createTestApp } from '../../test/create-test-app.js';
 
 describe('MailController (e2e)', () => {
   let app: INestApplication;
@@ -21,14 +18,7 @@ describe('MailController (e2e)', () => {
 
   beforeAll(async () => {
     directory = await mkdtemp(join(tmpdir(), 'snap-copy-mail-test-'));
-    const module = await Test.createTestingModule({ imports: [AppModule] })
-      .overrideProvider(ConfigService)
-      .useValue(new ConfigService({ UPLOAD_DIR: directory }))
-      .overrideProvider(MailtrapClient)
-      .useValue({ send })
-      .compile();
-    app = module.createNestApplication({ logger: false });
-    await app.init();
+    app = await createTestApp({ UPLOAD_DIR: directory }, send);
   });
 
   beforeEach(() => {
@@ -140,6 +130,23 @@ describe('MailController (e2e)', () => {
       .post('/mail')
       .send({ ...input, from })
       .expect(400);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('returns all Zod validation issues and their field paths in one message', async () => {
+    await request(app.getHttpServer())
+      .post('/mail')
+      .send({ ...input, from: 'invalid', body: ' ' })
+      .expect(400, {
+        statusCode: 400,
+        error: 'Bad Request',
+        message: [
+          '✖ Invalid email address',
+          '  → at from',
+          '✖ Must contain non-whitespace text',
+          '  → at body',
+        ].join('\n'),
+      });
     expect(send).not.toHaveBeenCalled();
   });
 

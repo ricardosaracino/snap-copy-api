@@ -49,6 +49,7 @@ lerna-debug.log*
 .temp
 .tmp
 /uploads/
+/secure-uploads/
 
 # Runtime data
 pids

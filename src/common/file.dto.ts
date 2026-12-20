@@ -7,7 +7,7 @@ export interface FileListItemDto extends FileResponseDto {
   /** Original file size in bytes. */
   size: number;
 
-  /** Time the file becomes eligible for cleanup in ISO 8601 UTC. */
+  /** UTC deadline for starting downloads and previews, in ISO 8601 format. */
   expiresAt: string;
 
   thumbnailUrl: string | null;

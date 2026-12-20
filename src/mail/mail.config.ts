@@ -8,8 +8,8 @@ export const mailEnvironmentSchema = z.looseObject({
 
   MAIL_SUBJECT: z
     .string()
+    .regex(/^[^\r\n\0]+$/, 'Must be a single line without NUL characters')
     .trim()
     .min(1)
-    .regex(/^[^\r\n\0]+$/, 'Must be a single line without NUL characters')
     .default('Snap Copy support request'),
 });
