@@ -7,6 +7,7 @@
 ### Technical Changes
 
 - Update the API version to 1.2.0 in the npm package, lockfile, and OpenAPI contract.
+- Document the proposed [Secure Transfer API](./docs/secure-transfer-handoff.md), including ciphertext storage, sender permissions and expiry.
 
 ## [1.0.1] - Draft
 
