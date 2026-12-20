@@ -92,13 +92,14 @@ Improve application functionality and simplify the build process
 Maintain two changelog files in the project root.
 
 - `CHANGES.md` — Complete GitHub release history without store restrictions.
-- `CHANGES_STORE.md` — Concise, user-facing release history formatted for the applicable store.
+- `CHANGES_STORE.md` — User-facing release notes for the in-app modal.
 
 ### During development
 
-- Automatically update both files whenever relevant changes are made.
-- Create missing files with `# Changelog` and `## Unreleased`.
-- Record pending changes under `## Unreleased`.
+- Record pending changes under `## Unreleased` in `CHANGES.md`. If missing, create it with
+  `# Changelog` and `## Unreleased`.
+- Update `CHANGES_STORE.md` automatically for user-facing changes when the target version is known.
+  If the next version is unclear, keep pending changes in `CHANGES.md` until it is confirmed.
 - Consolidate related changes and avoid duplicate entries.
 - Update existing entries when refining the same feature.
 - Remove pending entries for reverted changes.
@@ -123,19 +124,20 @@ Maintain two changelog files in the project root.
   - `### Technical Changes`
 - Format entries for direct use in GitHub Releases.
 
-### Store release notes (CHANGES_STORE.md)
+### In-app release notes (CHANGES_STORE.md)
 
-- Maintain a concise summary of user-facing changes.
-- Use short, plain-language bullet points.
-- Describe changes from the user's perspective.
-- Prioritize significant features, improvements, and bug fixes.
-- Exclude internal implementation details, refactoring, tests, formatting, and maintenance unless they directly affect users.
-- Avoid technical jargon, promotional language, and unnecessary detail.
-- Apply the applicable store's character limits to each version independently.
-- Consolidate or shorten entries as necessary without removing details from `CHANGES.md`.
-- Keep release notes ready to copy and paste into the applicable store.
+- Start each release with `## Release VERSION`, for example `## Release 1.0.1`. Leave a blank line,
+  then write a flat list of short bullets starting with a hyphen and a space.
+- Use only version headings and bullets. Omit the file title, `Unreleased`, draft labels, dates,
+  category headings, and store metadata.
+- Treat 1.0.1 as the initial release. Describe what people can do in the app. For later versions,
+  include only features, improvements, and fixes users will notice since the previous release.
+- Write in plain language, with one idea per bullet. Leave out technical details, maintenance,
+  tests, and promotional language.
 
-### Store-specific requirements
+### Store submissions
+
+Apply these rules only when preparing a separate store submission. Keep the in-app notes intact.
 
 - **Google Play**
   - Maximum 500 Unicode characters per language.
@@ -153,15 +155,13 @@ Maintain two changelog files in the project root.
 ### When preparing a release
 
 1. Verify the target version against the project's release configuration.
-2. If the version is unclear, leave entries under `Unreleased` and report the discrepancy.
+2. If unclear, report the discrepancy and leave entries under `## Unreleased` in `CHANGES.md`.
 3. Compare changes against the last published version when available.
-4. Move applicable entries in both files under `## [VERSION] - Draft`.
-5. Reuse existing drafts and prevent duplicate version headings.
-6. Leave future changes under `## Unreleased`.
-7. Verify that both files accurately represent the same release.
-8. Validate store character limits, including spaces and line breaks.
-9. When publication is confirmed, replace `Draft` with the actual release date in `YYYY-MM-DD` format.
-10. Keep releases in reverse chronological order.
+4. In `CHANGES.md`, move only this release's entries from `## Unreleased` to `## [VERSION] - Draft`.
+5. Use `## Release VERSION` in `CHANGES_STORE.md` only for versions with user-facing changes.
+6. Reuse existing version headings, keep releases newest first, and verify that the notes agree.
+7. Check each store submission's character limit per version, including spaces and line breaks.
+8. Once published, replace `Draft` with the release date (`YYYY-MM-DD`) only in `CHANGES.md`.
 
 ### Release restrictions
 

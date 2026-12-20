@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [1.0.1] - Draft
+
 ### Added
 
 - Upload, list, download, replace, and delete temporary files by group identifier. Downloads preserve the original filename, and uploads expire after 60 minutes by default.

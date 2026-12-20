@@ -1,9 +1,8 @@
-# Changelog
+## Release 1.0.1
 
-## Unreleased
-
-- Share files temporarily and see when each upload expires.
-- Download files with their original names, replace them, or delete them early.
-- View larger previews of photos and GIFs.
-- Preview MP4, MOV, and WebM videos when video previews are enabled.
-- Send a message to support.
+- Share files by link or QR code without an account.
+- Check file sizes and see when each file expires in your local time zone.
+- Preview photos, GIFs, and supported videos before downloading.
+- Choose which files to download and keep their original names.
+- Remove shared files early or let them expire after about an hour.
+- Contact support from the app.
