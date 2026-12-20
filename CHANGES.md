@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [1.2.0] - Draft
+
+### Technical Changes
+
+- Update the API version to 1.2.0 in the npm package, lockfile, and OpenAPI contract.
+
 ## [1.0.1] - Draft
 
 ### Added

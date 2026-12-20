@@ -1,6 +1,6 @@
 {
   "name": "snap-copy-api",
-  "version": "1.0.1",
+  "version": "1.2.0",
   "description": "Temporary file sharing, image and video previews, and support email for Snap Copy.",
   "private": true,
   "license": "MIT",
