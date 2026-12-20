@@ -65,6 +65,9 @@ When a task depends on how the app behaves in production - an error users hit, a
 - Never create or amend a Git commit.
 - Leave all changes uncommitted for manual review.
 - Always provide a suggested commit message after completing changes.
+- For similar changes across Snap Copy projects, follow the user's example or a recent matching
+  commit in a related repository. Reuse the title, bullet wording, and order for shared changes.
+- Adapt only the version and project-specific details. Include only changes made during this task.
 - Start with a concise, descriptive title summarizing the overall changes.
 - Separate the title from the bullet points with a blank line.
 - Format supporting details as bullet points using `-`.
@@ -72,19 +75,16 @@ When a task depends on how the app behaves in production - an error users hit, a
 - Use one bullet point per logical change.
 - Group related changes together.
 - Avoid unnecessary implementation details.
-- Include only changes made during the current task.
 - Do not include conventional commit prefixes, emojis, trailing periods, or AI attribution.
 - Provide the entire commit message in a single code block for easy copying.
 
-### Example
+### Version bump example
 
 ```text
-Improve application functionality and simplify the build process
+Bump application version to 1.2.0
 
-- Add automated build and validation steps
-- Update configuration for development and production environments
-- Simplify existing functionality and remove duplicate logic
-- Update documentation and related instructions
+- Update package version and synchronize the lockfile
+- Record the version change in the changelog
 ```
 
 ## Changelog and release notes
