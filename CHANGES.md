@@ -33,3 +33,4 @@
 - Use `file-type` to identify media from uploaded bytes and pin transitive versions of `minimatch`, `inquirer`, and `undici` for the Nest CLI and Mau.
 - Add type and formatting checks, extend type-aware linting to scripts, and expand unit and end-to-end coverage for uploads, previews, expiry, cleanup, and mail.
 - Update the [OpenAPI contract](./openapi.yaml) and [deployment guide](./README.md#droplet-deployment), and add the [privacy policy](./PRIVACY.md) and [MIT license](./LICENSE).
+- Document the proposed [Secure Transfer API](./docs/secure-transfer-handoff.md), including ciphertext storage, sender permissions and expiry.
