@@ -10,6 +10,8 @@ export function configureHttp(app: NestExpressApplication): void {
 
   app.set('trust proxy', 'loopback');
 
+  app.use('/environment', transferResponseHeaders, requireEmptyBody);
+
   const { transfer, upload, download, thumbnail, manifest } = transferRoutes;
 
   app.use(

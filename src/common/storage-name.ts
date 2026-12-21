@@ -3,6 +3,7 @@ import type { ConfigService } from '@nestjs/config';
 import { isUtf8 } from 'node:buffer';
 import { isAbsolute, parse, relative, resolve, sep, win32 } from 'node:path';
 import { z } from 'zod';
+import { FilenameTooLongException } from './upload-errors.js';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
@@ -65,7 +66,7 @@ export function encodeStorageName(name: string): string {
   const bytes = Buffer.from(name);
 
   if (bytes.length > MAX_NAME_BYTES) {
-    throw new BadRequestException(`Filenames must fit in ${MAX_NAME_BYTES} UTF-8 bytes`);
+    throw new FilenameTooLongException(`Filenames must fit in ${MAX_NAME_BYTES} UTF-8 bytes`);
   }
 
   return bytes.toString('base64url');

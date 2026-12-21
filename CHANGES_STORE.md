@@ -1,3 +1,7 @@
+## Release 2.0.1
+
+- See which limit stopped an upload and when the service is too busy to accept it.
+
 ## Release 2.0.0
 
 - Only the sender can add or remove files in Standard Share and Secure Share.

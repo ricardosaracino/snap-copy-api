@@ -6,6 +6,7 @@ import { parse } from 'yaml';
 import { MailController } from '../mail/mail.controller.js';
 import { SecureController } from '../secure/secure.controller.js';
 import { StandardController } from '../standard/standard.controller.js';
+import { EnvironmentController } from './environment.controller.js';
 
 interface Operation {
   responses: Record<string, unknown>;
@@ -64,7 +65,12 @@ describe('API route contracts', () => {
           .filter(method => method !== 'parameters')
         .map(method => method + ' ' + path),
     );
-    expect([...standard, ...secure, ...controllerRoutes(MailController)].sort()).toEqual(routes.sort());
+    expect([
+      ...standard,
+      ...secure,
+      ...controllerRoutes(EnvironmentController),
+      ...controllerRoutes(MailController),
+    ].sort()).toEqual(routes.sort());
   });
 
   it.each(shared)('matches status codes and authentication for %s', route => {

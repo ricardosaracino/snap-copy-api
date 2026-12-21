@@ -1,9 +1,20 @@
-import { PayloadTooLargeException, ServiceUnavailableException } from '@nestjs/common';
+import type { PayloadTooLargeException } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
+import {
+  ActiveTransferLimitException,
+  ConcurrentUploadLimitException,
+  StorageFullException,
+} from '../common/upload-errors.js';
 import { uploadRetentionMs } from '../common/upload-retention.js';
 import { encryptedFileLimit } from '../secure/secure-files.js';
 
 const GIBIBYTE = 1024 ** 3;
+
+// Keep the reason with the limit when several budgets apply to the same stream.
+export interface UploadLimit {
+  readonly bytes: number;
+  readonly exception: new () => PayloadTooLargeException;
+}
 
 function positive(config: ConfigService, key: string, fallback: number): number {
 
@@ -38,7 +49,7 @@ export class StorageBudget {
   reserve(bytes: number, reservationDelta = 0) {
 
     if (bytes + reservationDelta > this.available) {
-      throw new PayloadTooLargeException('Storage limit reached');
+      throw new StorageFullException();
     }
 
     this.reserved += reservationDelta;
@@ -89,7 +100,7 @@ export class TransferLimits {
   acquireTransfer(restored = false) {
 
     if (!restored && this.groups >= this.transfers) {
-      throw new ServiceUnavailableException('Active transfer limit reached');
+      throw new ActiveTransferLimitException();
     }
 
     this.groups++;
@@ -103,7 +114,7 @@ export class TransferLimits {
   acquireUpload() {
 
     if (this.writers >= this.uploads) {
-      throw new ServiceUnavailableException('Concurrent upload limit reached');
+      throw new ConcurrentUploadLimitException();
     }
 
     this.writers++;

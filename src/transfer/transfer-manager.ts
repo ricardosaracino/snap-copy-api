@@ -1,9 +1,4 @@
-import {
-  BadRequestException,
-  Logger,
-  NotFoundException,
-  PayloadTooLargeException,
-} from '@nestjs/common';
+import { BadRequestException, Logger, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { lstat, readdir, rename, unlink, utimes, writeFile } from 'node:fs/promises';
@@ -27,9 +22,16 @@ import { previewNames } from '../common/preview-paths.js';
 import { decodeStorageName, requireGroupId } from '../common/storage-name.js';
 import { checkExpiry, readAccess, renewAccess, requireSender } from '../common/transfer-access.js';
 import { CLEANUP_BATCH_SIZE, cleanupUploads, removeUpload } from '../common/upload-cleanup.js';
+import {
+  FileCountExceededException,
+  FileTooLargeException,
+  StorageFullException,
+  TransferTooLargeException,
+} from '../common/upload-errors.js';
 import { checkFileExpiry, fileExpiryMs } from '../common/upload-retention.js';
 import type { ThumbnailService } from '../thumbnail/thumbnail.service.js';
 import { StagedUpload } from './staged-upload.js';
+import type { UploadLimit } from './transfer-limits.js';
 import { type FileRules, TransferReader } from './transfer-reader.js';
 import { type Transfer, TRANSFER_CONCURRENCY, TransferStorage } from './transfer-storage.js';
 
@@ -37,7 +39,11 @@ type UploadPart = 'original' | 'preview';
 
 export type StorePart = (filename: string, part: UploadPart, stream: Readable) => Promise<void>;
 
-type ReceiveUpload = (store: StorePart, limit: number, acceptsPreview: boolean) => Promise<void>;
+type ReceiveUpload = (
+  store: StorePart,
+  limit: UploadLimit,
+  acceptsPreview: boolean,
+) => Promise<void>;
 
 type TransferAction<T> = (transfer: Transfer, uuid: string) => Promise<T>;
 
@@ -50,9 +56,9 @@ export class TransferManager {
 
   readonly reader: TransferReader;
 
-  private readonly fileLimit: number;
+  private readonly fileLimit: UploadLimit;
 
-  private readonly partLimit: number;
+  private readonly partLimit: UploadLimit;
 
   private readonly acceptsPreview: boolean;
 
@@ -73,9 +79,19 @@ export class TransferManager {
 
     this.reader = new TransferReader(this, options);
     this.acceptsPreview = options.mode === 'secure';
-    this.fileLimit = Math.min(options.fileLimit, storage.limits.transferBytes);
+
+    const transferLimit: UploadLimit = {
+      bytes: storage.limits.transferBytes,
+      exception: TransferTooLargeException,
+    };
+
+    this.fileLimit =
+      options.fileLimit <= transferLimit.bytes
+        ? { bytes: options.fileLimit, exception: FileTooLargeException }
+        : transferLimit;
+
     // Secure previews have no separate size cap. Multer applies one limit across all parts.
-    this.partLimit = this.acceptsPreview ? storage.limits.transferBytes : this.fileLimit;
+    this.partLimit = this.acceptsPreview ? transferLimit : this.fileLimit;
   }
 
   create(rawUuid: string) {
@@ -235,7 +251,7 @@ export class TransferManager {
       try {
 
         // Staging consumes the shared budget before publication checks the transfer limits.
-        if (current.count && this.storage.budget.available < this.partLimit) {
+        if (current.count && this.storage.budget.available < this.partLimit.bytes) {
           await this.reclaimExpired(current);
         }
 
@@ -261,7 +277,7 @@ export class TransferManager {
     const reserve = (bytes: number) => {
 
       if (bytes > remaining) {
-        throw new PayloadTooLargeException('Transfer limit reached');
+        throw new TransferTooLargeException();
       }
 
       this.storage.budget.reserve(bytes);
@@ -273,6 +289,8 @@ export class TransferManager {
     let filename: string | undefined;
 
     try {
+
+      const available = Math.max(0, this.storage.budget.available);
 
       // Streams run in parallel. Only publication needs the transfer lock.
       await receive(
@@ -302,7 +320,9 @@ export class TransferManager {
 
           return stage.finished;
         },
-        Math.min(this.partLimit, Math.max(0, this.storage.budget.available)),
+        available < this.partLimit.bytes
+          ? { bytes: available, exception: StorageFullException }
+          : this.partLimit,
         this.acceptsPreview,
       );
 
@@ -417,7 +437,7 @@ export class TransferManager {
       await this.reclaimExpired(transfer);
 
       if (transfer.count >= this.storage.limits.files) {
-        throw new PayloadTooLargeException('File limit reached');
+        throw new FileCountExceededException();
       }
     }
 
@@ -534,7 +554,7 @@ export class TransferManager {
     }
 
     if (transfer.bytes + additional > limits.transferBytes) {
-      throw new PayloadTooLargeException('Transfer limit reached');
+      throw new TransferTooLargeException();
     }
   }
 

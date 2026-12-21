@@ -90,6 +90,27 @@ describe('Shared transfer rules', () => {
     return response.body.encFilename as string;
   }
 
+  it('publishes only the effective public settings with no credentials or transfer state', async () => {
+    await start({
+      MAX_FILE_BYTES: 9876543,
+      MAX_FILES_PER_TRANSFER: 23,
+      MAX_TRANSFER_BYTES: 12345678,
+      UPLOAD_RETENTION_MINUTES: 45,
+      MAX_STORAGE_BYTES: 987654321,
+    });
+    const response = await request(server).get('/environment')
+      .expect('Cache-Control', 'no-store')
+      .expect('X-Content-Type-Options', 'nosniff')
+      .expect(200, {
+        maxFileBytes: 9876543,
+        maxFilesPerTransfer: 23,
+        maxTransferBytes: 12345678,
+        uploadRetentionMinutes: 45,
+      });
+    expect(response.headers['transfer-expires-at']).toBeUndefined();
+    await request(server).get('/environment').send({ unexpected: true }).expect(400);
+  });
+
   it.each(['', secure])('limits creation without throttling reads or the other mode (%s)', async mode => {
     await start();
     const transfer = mode + '/transfer/' + uuid;
@@ -456,7 +477,7 @@ describe('Shared transfer rules', () => {
     const initial = transfers.limits.budget.used;
     let receivedLimit: number | undefined;
     await expect(manager.upload(uuid, auth, (store, maximum) => {
-      receivedLimit = maximum;
+      receivedLimit = maximum.bytes;
       return store(mode ? encrypted() : 'file', 'original', Readable.from([Buffer.alloc(limit + 1)]));
     })).rejects.toMatchObject({ status: 413 });
     expect(receivedLimit).toBe(limit);
@@ -541,7 +562,8 @@ describe('Shared transfer rules', () => {
     const auth = await create(mode);
     const old = await upload(mode, auth, bytes, mode ? encrypted() : 'first').expect(200);
     const next = mode ? encrypted() : 'second';
-    await upload(mode, auth, bytes, next).expect(413);
+    const rejection = await upload(mode, auth, bytes, next).expect(413);
+    expect(rejection.body.code).toBe('TRANSFER_TOO_LARGE');
     clock.mockReturnValue(Date.now() + 60_000);
     await upload(mode, auth, bytes, next).expect(200);
     expect(await readdir(layout(mode).directory)).not.toContain(old.body.encFilename);
@@ -558,7 +580,8 @@ describe('Shared transfer rules', () => {
     const data = Buffer.alloc(space);
     await upload(mode, auth, data, mode ? encrypted() : 'first').expect(200);
     const next = mode ? encrypted() : 'second';
-    await upload(mode, auth, data, next).expect(413);
+    const rejection = await upload(mode, auth, data, next).expect(413);
+    expect(rejection.body.code).toBe('STORAGE_FULL');
     clock.mockReturnValue(Date.now() + 60_000);
     await upload(mode, auth, data, next).expect(200);
     expect(transfers.limits.budget.available).toBe(0);
@@ -660,7 +683,8 @@ describe('Shared transfer rules', () => {
     await app.close();
     await start({ MAX_ACTIVE_TRANSFERS: 2 });
     for (const mode of ['', secure]) {
-      await request(server).put(mode + '/transfer/' + randomUUID()).expect(503);
+      const rejection = await request(server).put(mode + '/transfer/' + randomUUID()).expect(503);
+      expect(rejection.body.code).toBe('TRANSFER_LIMIT_REACHED');
     }
     await request(server).delete('/transfer/' + uuid).set('Authorization', auth).expect(204);
     await create(secure, randomUUID());
@@ -752,7 +776,7 @@ describe('Shared transfer rules', () => {
       const sent = once(client, 'finish');
       client.end(rest);
       const [body] = await Promise.all([buffer(response), sent]);
-      expect(JSON.parse(body.toString())).toMatchObject({ statusCode: 413 });
+      expect(JSON.parse(body.toString())).toMatchObject({ statusCode: 413, code: 'FILE_TOO_LARGE' });
     } finally {
       client.destroy();
     }
@@ -765,10 +789,14 @@ describe('Shared transfer rules', () => {
     const name = mode ? encrypted() : 'first';
     const next = mode ? encrypted() : 'second';
     const auth = await create(mode);
-    await upload(mode, auth, Buffer.alloc(limit + 1), name).expect(413);
+    const longName = await upload(mode, auth, Buffer.alloc(limit), 'x'.repeat(256)).expect(400);
+    expect(longName.body.code).toBe('FILENAME_TOO_LONG');
+    const oversized = await upload(mode, auth, Buffer.alloc(limit + 1), name).expect(413);
+    expect(oversized.body).toMatchObject({ statusCode: 413, code: 'FILE_TOO_LARGE' });
     const response = await upload(mode, auth, Buffer.alloc(limit), name).expect(200);
     await upload(mode, auth, Buffer.alloc(limit - 1), name).expect(200);
-    await upload(mode, auth, Buffer.alloc(limit), next).expect(413);
+    const tooMany = await upload(mode, auth, Buffer.alloc(limit), next).expect(413);
+    expect(tooMany.body.code).toBe('FILE_COUNT_EXCEEDED');
     await request(server).delete(mode + '/upload/' + uuid + '/' + response.body.encFilename)
       .set('Authorization', auth).expect(204);
     await upload(mode, auth, Buffer.alloc(limit), next).expect(200);
@@ -913,7 +941,8 @@ describe('Shared transfer rules', () => {
     stream.write(Buffer.alloc(20));
     await once(stream, 'resume');
     await vi.waitFor(() => expect(transfers.limits.budget.used).toBe(initial + 20));
-    await upload(secure, secureAuth, Buffer.alloc(41), encrypted()).expect(503);
+    const busy = await upload(secure, secureAuth, Buffer.alloc(41), encrypted()).expect(503);
+    expect(busy.body.code).toBe('UPLOAD_LIMIT_REACHED');
     expect(await readFile(layout(secure).record, 'utf8')).toBe(original);
     clock.mockReturnValue(Date.now() + 61_000);
     await app.get(CleanupService).cleanup();

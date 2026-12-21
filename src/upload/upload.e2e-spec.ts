@@ -165,6 +165,7 @@ describe('Standard uploads (e2e)', () => {
       .expect(400, {
         statusCode: 400,
         message: 'Filenames must fit in 191 UTF-8 bytes',
+        code: 'FILENAME_TOO_LONG',
         error: 'Bad Request',
       });
     await request(server).get('/thumbnail/' + groupId + '/' + encode(filename)).expect(400);

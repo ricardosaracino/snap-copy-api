@@ -2,7 +2,7 @@
 
 [Live Snap Copy demo](https://snapcopy.cc/) · [Architecture](#architecture) · [OpenAPI contract](./openapi.yaml) · [API reference](#api-reference) · [Secure Transfer](#secure-transfer) · [Storage and cleanup](#storage-and-cleanup) · [Development commands](#development-commands) · [Deployment](#droplet-deployment) · [Privacy Policy](#privacy-policy) · [License](#license)
 
-Snap Copy API 2.0.0 is a NestJS 12 service for temporary file sharing. It stores files on local disk, generates Standard previews with Sharp and optional FFmpeg, and sends support requests through Mailtrap. Each file expires 60 minutes after upload by default. Sender access has a separate deadline.
+Snap Copy API 2.0.1 is a NestJS 12 service for temporary file sharing. It stores files on local disk, generates Standard previews with Sharp and optional FFmpeg, and sends support requests through Mailtrap. Each file expires 60 minutes after upload by default. Sender access has a separate deadline.
 
 **Only the sender can add, replace or delete files in either mode.** Anyone with a standard link can read the files. [Secure Transfer](#secure-transfer) also requires a transfer key to decrypt names and contents locally. Review [cleanup behavior](#storage-and-cleanup) before storing files.
 
@@ -133,7 +133,27 @@ For a production installation, see the [Rocky Linux 9 FFmpeg setup](https://gith
 
 ## API reference
 
-Use [openapi.yaml](./openapi.yaml) to generate a client or look up request and error schemas. The default base URL is `http://localhost:3000`. The 2.0.0 web app uses the same-origin `/api/v2` base URL. Nginx and the development proxy strip that prefix, so `GET /api/v2/download/:uuid` reaches Nest as `GET /download/:uuid`. The API exposes `Transfer-Expires-At` and `Date` through `Access-Control-Expose-Headers` without granting access to additional origins.
+Use [openapi.yaml](./openapi.yaml) to generate a client or look up request and error schemas. The default base URL is `http://localhost:3000`. The web app uses the same-origin `/api/v2` base URL. Nginx and the development proxy strip that prefix, so `GET /api/v2/download/:uuid` reaches Nest as `GET /download/:uuid`. The API exposes `Transfer-Expires-At` and `Date` through `Access-Control-Expose-Headers` without granting access to additional origins.
+
+### Public environment
+
+`GET /environment` (public URL `/api/v2/environment`) requires no credentials or body. It returns
+HTTP 200 with `Cache-Control: no-store` and exactly four values from the active transfer settings.
+For example, the default configuration returns the following JSON.
+
+```json
+{
+  "maxFileBytes": 100000000,
+  "maxFilesPerTransfer": 1000,
+  "maxTransferBytes": 1073741824,
+  "uploadRetentionMinutes": 60
+}
+```
+
+Both sharing modes use the same original file size limit before encryption. Clients can skip
+an individual file that cannot fit and use the settings to explain errors. The API still
+checks every request. Never serialize the full process environment, storage paths, credentials,
+server capacity or usage in this response.
 
 ### Sender permissions
 
@@ -151,7 +171,21 @@ Both modes validate the request body type before authentication. Uploads require
 
 After authentication, both modes check the whole request's `Content-Length` and count incoming bytes. Standard allows the original file limit plus 64 KiB for multipart framing. Secure allows the transfer limit plus the same framing allowance because the request can include a preview. Available storage can lower the payload allowance. The API also checks each part, the combined bytes and the staged files before publication. The framing allowance never increases the file or storage limits.
 
-When the API detects an oversized upload, it stops processing the file, releases the upload slot and sends `413`. It discards additional bytes so the connection can deliver the error. A browser may finish sending the request before it reports the status to the app. Handle `413` without an automatic retry. Clients do not need a copy of the server limits or a separate size check.
+When the API detects an oversized upload, it stops processing the file, releases the upload slot and sends `413`. It discards additional bytes so the connection can deliver the error. A browser may finish sending the request before it reports the status to the app. Handle `413` without an automatic retry.
+
+Transfer creation and uploads can return an optional `code` in the JSON error body. Use it to
+explain the rejection or failure. Keep retry decisions based on HTTP status, including when a
+proxy or an older API returns no code.
+
+| HTTP | Code                     | Reason                                                    |
+|------|--------------------------|-----------------------------------------------------------|
+| 400  | `FILENAME_TOO_LONG`      | The stored filename would exceed the supported length.    |
+| 413  | `FILE_TOO_LARGE`         | The original exceeds the file allowance.                  |
+| 413  | `TRANSFER_TOO_LARGE`     | The transfer cannot fit the upload, previews or manifest. |
+| 413  | `FILE_COUNT_EXCEEDED`    | The transfer has no remaining file slots.                 |
+| 413  | `STORAGE_FULL`           | The shared storage budget cannot accommodate the write.   |
+| 503  | `UPLOAD_LIMIT_REACHED`   | All concurrent upload slots are busy.                     |
+| 503  | `TRANSFER_LIMIT_REACHED` | All active transfer slots are in use.                     |
 
 Both modes return `404` for a missing or expired transfer, even before the next cleanup. The API rechecks access after preparing a listing, original or preview. Downloads already streaming can finish. An expired token cannot renew access. All transfer responses in both modes include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, including errors.
 
@@ -452,7 +486,7 @@ On Linux or macOS, use `FFMPEG_PATH=/path/to/ffmpeg npm run test:e2e`, or leave 
 
 ## Droplet deployment
 
-Deploy the 2.0.0 API, Web build and `/api/v2` proxy configuration together. Allow existing transfers to expire before switching from an older format. Earlier sender credentials and encrypted manifests cannot be converted by this release. See the [2.0.0 migration notes](./CHANGES.md#breaking-changes) for storage paths, limits and client changes.
+Deploy the 2.0.1 API and Web build with the existing `/api/v2` proxy configuration. When upgrading from a version before 2.0.0, allow existing transfers to expire before switching. Earlier sender credentials and encrypted manifests cannot be converted by this release. See the [2.0.0 migration notes](./CHANGES.md#breaking-changes) for storage paths, limits and client changes.
 
 [Snap Copy Ops](https://github.com/ricardosaracino/snap-copy-ops) maintains the production configuration for the API and web app.
 

@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import { containsPath, MAX_ENCODED_LENGTH, storageRoot } from '../common/storage-name.js';
+import { FilenameTooLongException } from '../common/upload-errors.js';
 
 const STREAM_HEADER_BYTES = 24;
 
@@ -32,6 +33,10 @@ export function secureName(encFilename: string): string | undefined {
 }
 
 export function requireSecureName(encFilename: string) {
+
+  if (encFilename.length > MAX_ENCODED_LENGTH) {
+    throw new FilenameTooLongException('Invalid encrypted filename');
+  }
 
   if (!secureName(encFilename)) {
     throw new BadRequestException('Invalid encrypted filename');

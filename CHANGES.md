@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Expose the active file, file count, transfer size and retention settings at `GET /environment` for both sharing modes. Return only public values and disable caching.
+- Include error codes for long filenames, size, file count and storage rejections, busy uploads and active transfer limits. Preserve the HTTP statuses used by existing clients.
+
+### Technical Changes
+
+- Use concrete NestJS exceptions for upload and transfer limits in both sharing modes.
+- Update the API version to 2.0.1 in the npm package, lockfile and OpenAPI contract.
+
 ## [2.0.0] - Draft
 
 ### Added

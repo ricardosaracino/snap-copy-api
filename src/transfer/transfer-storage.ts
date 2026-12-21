@@ -1,9 +1,4 @@
-import {
-  ConflictException,
-  Logger,
-  NotFoundException,
-  PayloadTooLargeException,
-} from '@nestjs/common';
+import { ConflictException, Logger, NotFoundException } from '@nestjs/common';
 import { lstat, readdir, rename, rm, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -16,6 +11,7 @@ import {
 import { decodeStorageName, groupId } from '../common/storage-name.js';
 import { type AccessRecord, createTransfer, readAccess } from '../common/transfer-access.js';
 import { CLEANUP_BATCH_SIZE } from '../common/upload-cleanup.js';
+import { TransferTooLargeException } from '../common/upload-errors.js';
 import { retentionStartMs } from '../common/upload-retention.js';
 import type { StagedUpload } from './staged-upload.js';
 import type { TransferLimits } from './transfer-limits.js';
@@ -300,7 +296,7 @@ export class TransferStorage {
     }
 
     if (this.manifestBytes > this.limits.transferBytes) {
-      throw new PayloadTooLargeException('Transfer limit reached');
+      throw new TransferTooLargeException();
     }
 
     this.limits.acquireTransfer();

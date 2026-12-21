@@ -1,10 +1,11 @@
-import { BadRequestException, NotFoundException, PayloadTooLargeException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
 import { join } from 'node:path';
 import { type Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { PRIVATE_FILE_MODE, requireFile } from '../common/file-system.js';
+import type { UploadLimit } from './transfer-limits.js';
 
 export class StagedUpload {
 
@@ -19,7 +20,7 @@ export class StagedUpload {
   constructor(
     directory: string,
     source: Readable,
-    private readonly limit: number,
+    private readonly limit: UploadLimit,
     reserve: (bytes: number) => void,
   ) {
 
@@ -29,7 +30,7 @@ export class StagedUpload {
 
   async verify(minimumBytes = 0) {
 
-    const file = await requireFile(this.path, this.limit);
+    const file = await requireFile(this.path, this.limit.bytes);
 
     if (this.controller.signal.aborted || file.size !== this.size) {
       throw new NotFoundException();
@@ -44,8 +45,8 @@ export class StagedUpload {
 
     const count = (chunk: Buffer) => {
 
-      if (this.size + chunk.length > this.limit) {
-        throw new PayloadTooLargeException();
+      if (this.size + chunk.length > this.limit.bytes) {
+        throw new this.limit.exception();
       }
 
       reserve(chunk.length);

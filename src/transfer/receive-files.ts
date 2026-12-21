@@ -2,6 +2,7 @@ import { BadRequestException, HttpException, PayloadTooLargeException } from '@n
 import type { NextFunction, Request, Response } from 'express';
 import multer from 'multer';
 import { hasSingleTransferIdSegment, requireEmptyBody } from '../common/request-body.js';
+import type { UploadLimit } from './transfer-limits.js';
 import type { StorePart } from './transfer-manager.js';
 
 // Content-Length includes the boundaries and headers of up to two multipart parts.
@@ -70,11 +71,11 @@ export function receiveFiles(
   request: Request,
   response: Response,
   store: StorePart,
-  limit: number,
+  limit: UploadLimit,
   acceptsPreview: boolean,
 ) {
 
-  const requestLimit = limit + MULTIPART_ALLOWANCE;
+  const requestLimit = limit.bytes + MULTIPART_ALLOWANCE;
 
   return new Promise<void>((resolve, reject) => {
 
@@ -82,7 +83,7 @@ export function receiveFiles(
     let rejection: PayloadTooLargeException | undefined;
 
     // Multer normally waits for the entire body on error. Respond while the client can stop.
-    function rejectOversize(error = new PayloadTooLargeException()) {
+    function rejectOversize(error = new limit.exception()) {
 
       if (rejection) {
         return;
@@ -112,7 +113,7 @@ export function receiveFiles(
       return rejectOversize();
     }
 
-    const upload = multipartUpload(limit, acceptsPreview, async (_req, file, callback) => {
+    const upload = multipartUpload(limit.bytes, acceptsPreview, async (_req, file, callback) => {
 
       // The chunk that crossed the request limit can also contain the next part.
       if (rejection) {
@@ -150,7 +151,7 @@ export function receiveFiles(
       } else if (error instanceof HttpException) {
         reject(error);
       } else if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
-        reject(new PayloadTooLargeException());
+        reject(new limit.exception());
       } else {
         reject(new BadRequestException('Invalid upload'));
       }

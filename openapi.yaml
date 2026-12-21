@@ -2,7 +2,7 @@ openapi: 3.0.3
 
 info:
   title: Snap Copy API
-  version: 2.0.0
+  version: 2.0.1
   description: |
     Share standard files, store client-encrypted Secure Transfers, and send support requests.
 
@@ -66,6 +66,29 @@ tags:
     description: Send a support request to the configured support email address.
 
 paths:
+  /environment:
+    get:
+      tags: [ Files ]
+      operationId: getEnvironment
+      summary: Read public upload settings for both sharing modes
+      description: |
+        Send no body or credentials. Clients can check individual file sizes and explain
+        upload errors. The API enforces all limits, including Secure encryption overhead.
+      responses:
+        '200':
+          description: Effective public configuration without private settings or storage usage.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum: [ no-store ]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicEnvironment'
+        '400':
+          description: Request body must be empty.
+
   /transfer/{uuid}:
     head:
       tags: [ Files ]
@@ -898,6 +921,27 @@ components:
         $ref: '#/components/schemas/EncFilename'
 
   schemas:
+    PublicEnvironment:
+      type: object
+      additionalProperties: false
+      required: [ maxFileBytes, maxFilesPerTransfer, maxTransferBytes, uploadRetentionMinutes ]
+      properties:
+        maxFileBytes:
+          type: integer
+          minimum: 1
+          description: Maximum original file size in bytes before encryption.
+        maxFilesPerTransfer:
+          type: integer
+          minimum: 1
+        maxTransferBytes:
+          type: integer
+          minimum: 1
+          description: Total stored bytes including previews and any Secure manifest.
+        uploadRetentionMinutes:
+          type: integer
+          minimum: 1
+          description: Minutes each file remains available after upload.
+
     SecureManifest:
       type: object
       additionalProperties: false
@@ -1126,6 +1170,20 @@ components:
         error:
           type: string
           description: Optional HTTP error label.
+          code:
+            type: string
+            description: |
+              Optional reason for upload feedback. Use the HTTP status for retry decisions.
+              FILENAME_TOO_LONG accompanies 400. File, count, transfer size and storage
+              limits use 413. Concurrent upload and active transfer limits use 503.
+            enum:
+              - FILENAME_TOO_LONG
+              - FILE_TOO_LARGE
+              - FILE_COUNT_EXCEEDED
+              - TRANSFER_TOO_LARGE
+              - STORAGE_FULL
+              - UPLOAD_LIMIT_REACHED
+              - TRANSFER_LIMIT_REACHED
 
   responses:
     EncryptedBytes:
@@ -1239,6 +1297,10 @@ components:
             $ref: '#/components/schemas/ApiError'
     TransferUnavailable:
       description: The active transfer or simultaneous upload limit was reached.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
     InvalidTransferRequest:
       description: Invalid transfer ID, filename or request body.
       content:
