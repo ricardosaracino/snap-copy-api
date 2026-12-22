@@ -12,12 +12,10 @@ import {
   PRIVATE_FILE_MODE,
   removeDirectory,
 } from '../common/file-system.js';
-import { previewNames, type ThumbnailVariant } from '../common/preview-paths.js';
+import { previewNames, previewSizes, type ThumbnailVariant } from '../common/preview-paths.js';
 import { VideoFrameService } from './video-frame.service.js';
 
 const imageTypes = new Set(['image/jpeg', 'image/png', 'image/apng', 'image/gif', 'image/webp']);
-
-const PREVIEW_SIZE = { small: 256, large: 768 };
 
 const WEBP_QUALITY = 80;
 
@@ -55,13 +53,13 @@ export class ThumbnailService {
 
     try {
 
-      // Both transforms share the input stream and resize from the original.
-      const image = sharp({ pages: 1 }).autoOrient();
+      // Stream an original once. FFmpeg already returned a complete frame in memory.
+      const image = (typeof source === 'string' ? sharp({ pages: 1 }) : sharp(source)).autoOrient();
 
       const [small, large] = await Promise.all([
-        renderImage(image.clone(), PREVIEW_SIZE.small),
-        renderImage(image, PREVIEW_SIZE.large),
-        pipeline(typeof source === 'string' ? createReadStream(source) : [source], image),
+        renderImage(image.clone(), previewSizes.small),
+        renderImage(image, previewSizes.large),
+        typeof source === 'string' ? pipeline(createReadStream(source), image) : undefined,
       ]);
 
       return { small, large };

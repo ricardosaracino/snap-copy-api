@@ -19,6 +19,8 @@ export const previewNames = {
   large: 'thumbnail-large.webp',
 };
 
+export const previewSizes = { small: 256, large: 768 };
+
 export type ThumbnailVariant = keyof typeof previewNames;
 
 export type ThumbnailUrls = Record<ThumbnailVariant, string | null>;
@@ -44,10 +46,26 @@ export async function readPreview<T>(load: () => Promise<T | undefined>): Promis
   throw new NotFoundException('Thumbnail not found');
 }
 
+export function thumbnailUrls(
+  mode: TransferMode,
+  uuid: string,
+  slug: string,
+  smallBytes?: number,
+  largeBytes?: number,
+): ThumbnailUrls {
+
+  const prefix = transferPrefixes[mode] + transferRoutes.thumbnail;
+
+  return {
+    small: smallBytes ? `${prefix}/${uuid}/${slug}` : null,
+    large: largeBytes ? `${largeThumbnailRoute}/${uuid}/${slug}` : null,
+  };
+}
+
 export async function previewUrls(
   directory: string,
   uuid: string,
-  encFilenames: readonly string[],
+  slugs: readonly string[],
   mode: TransferMode,
 ): Promise<Map<string, ThumbnailUrls>> {
 
@@ -70,15 +88,13 @@ export async function previewUrls(
 
   const secure = mode === 'secure';
 
-  const prefix = transferPrefixes[mode] + transferRoutes.thumbnail;
-
-  const available = encFilenames.filter((encFilename) => folders.has(encFilename));
+  const available = slugs.filter((slug) => folders.has(slug));
 
   await forEachConcurrent(
     available,
-    async (encFilename) => {
+    async (slug) => {
 
-      const folder = join(directory, encFilename);
+      const folder = join(directory, slug);
 
       if (!(await isRealPath(folder))) {
         return;
@@ -89,10 +105,7 @@ export async function previewUrls(
         secure ? undefined : listedFile(join(folder, previewNames.large)),
       ]);
 
-      urls.set(encFilename, {
-        small: small?.size ? `${prefix}/${uuid}/${encFilename}` : null,
-        large: large?.size ? `${largeThumbnailRoute}/${uuid}/${encFilename}` : null,
-      });
+      urls.set(slug, thumbnailUrls(mode, uuid, slug, small?.size, large?.size));
     },
     secure ? FILE_CONCURRENCY : FILE_CONCURRENCY / 2,
   );

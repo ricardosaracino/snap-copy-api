@@ -1,71 +1,83 @@
 # Privacy Policy
 
-Last updated: 2026-12-21
+Last updated: 2026-12-22
 
-Snap Copy lets you share files between devices using a link or QR code. This policy explains how
-the service handles your information. No account is required.
+You can use Snap Copy to share files by link or QR code without creating an account.
+Keep both private. Anyone who receives a link or QR code can pass it on.
 
 ## Files and sharing <!-- #files -->
 
-With Standard Share, Snap Copy receives file contents, filenames, sizes, and a sharing
-identifier. We use this information to store and deliver your files and generate previews for
-supported images and videos. Anyone with the link, QR code or sharing identifier can see the
-file list and previews and download the files.
+Standard Share works without end-to-end encryption. Snap Copy can read your files and
+filenames. We store and deliver the originals and generate previews for supported images
+and videos. Anyone with the link, QR code or transfer identifier can list, preview and
+download the files. Even a link to one file or preview reveals the transfer identifier
+and includes a filename that anyone can decode.
 
-With Secure Share, your browser encrypts each filename, file and supported
-image preview before upload. Snap Copy receives the encrypted files, their encrypted names
-and the information the browser uses to unlock the transfer with your key. The service can
-see file counts, encrypted sizes, which files have previews and when requests arrive.
+With Secure Share, your device encrypts each file, its name and any preview before upload.
+We store the encrypted files, names and previews along with an encrypted key and the
+settings your device needs to unlock it. Anyone with the link can download this data.
+They need your transfer key to read the filenames, files and previews.
 
-In both modes, Snap Copy uses your network address to limit how often you can create
-transfers. If a file is too large, your browser may finish sending it before showing the
-error. The API discards the remaining data and removes the temporary upload.
+In both modes, the upload confirmation and shared file list include each file’s stored name,
+size, expiry time and available preview links. With Secure Share, the name stays encrypted.
+Snap Copy and anyone with the link can still see the file count, encrypted sizes, expiry times
+and which files have previews.
 
 ## Storage and deletion <!-- #retention -->
 
-Each file and its previews are available for up to one hour after the upload finishes.
-Adding files does not extend the availability of earlier files. Downloads that have already
-started can finish. Keep your own copy of anything you need.
+By default, each file and its previews expire one hour after the upload finishes. Adding files
+leaves earlier expiry times unchanged. A replacement file gets its own expiry time.
 
-Only a successful sender request can renew access, normally for one hour. Failed requests
-and recipient activity leave the deadline unchanged. If storage is full, the existing deadline
-may stay in place. Files in both modes keep their individual expiry times.
+The transfer link has a separate deadline. A successful request using the sender token can
+renew access, normally for one hour from that request. Failed requests, status checks and
+recipient activity leave the deadline unchanged. If storage is full, renewal may fail.
 
-The API stops serving expired files and transfers in both modes. A cleanup job runs every
-minute and retries failed deletions. The API checks for expired transfers and unfinished
-uploads when it starts. It keeps the sender access record and any Secure Share encryption
-details until it removes the transfer folder.
+While you have sender access, you can delete a file and its previews together. Removing the
+last file leaves the link active for files you add later. To disable the link, delete the
+entire transfer. Closing the upload page leaves uploaded files on the server.
 
-You can remove uploaded files from your current upload session. Closing the page or browser
-leaves uploaded files on the server until they expire or the sender removes them. The API asks
-browsers and proxies to avoid caching file lists, previews and downloads. Recipients can still
-save copies. Deleting a transfer cannot remove those copies.
+When a file or transfer expires, Snap Copy stops serving new downloads and previews. Downloads
+already in progress can finish. We ask browsers and proxies to avoid caching transfer data.
+Recipients can still save copies, which remain on their devices after expiry or deletion.
+
+We check for expired data every minute and retry failed deletions, so files can remain on disk
+after access ends. We remove the sender access record and Secure Share encryption details
+when we delete the transfer folder. Automatic cleanup removes an expired transfer folder once
+it has gone a full retention period without changes.
+
+We use temporary storage during uploads and discard temporary files when we reject an upload,
+including when it exceeds a size limit. We also check for abandoned uploads and expired
+transfers when the service starts.
 
 ## Security <!-- #security -->
 
-The server processes standard files without end-to-end encryption. Keep links and QR codes
-private in both modes.
+In Secure Share, your device unlocks the files without sending the transfer key you enter to
+Snap Copy. We can’t recover that key. Keep a copy somewhere safe and send it separately from
+the link or QR code.
 
-Anyone with a secure link can retrieve the encrypted filenames and data. Your browser uses your transfer
-key locally to unlock it. Send the transfer key separately from the link. Save it somewhere
-safe. Snap Copy can’t recover your transfer key.
-
-In both modes, the sender’s browser receives a separate token to add, replace or delete
-files. The server stores a one-way digest and the expiry time. Leaving or refreshing the
-upload page clears the sender token. Links and QR codes omit it.
+In both modes, the sender receives a separate token to add, replace or delete files and to
+delete the transfer. We store a one-way hash of the token and its expiry time. The link and
+QR code omit the token. In the web app, leaving or refreshing the upload page clears the token
+and ends your ability to manage that transfer.
 
 ## Support messages <!-- #support -->
 
-When you use the Support form, we receive your email address, subject, and message so we can
-handle your request and reply. Messages are sent through our email provider, Mailtrap. The
-file-cleanup schedule does not apply to support correspondence.
+When you use the Support form, we send your email address, subject and message through
+[Mailtrap](https://mailtrap.io/privacy/) to our support inbox so we can respond. Mailtrap
+stores the message and delivery records. File expiry does not delete support correspondence.
+Please leave transfer keys and sender tokens out of support requests.
 
 ## Infrastructure and browser data <!-- #providers -->
 
-Snap Copy uses Cloudflare for traffic delivery and security, DigitalOcean for hosting, and
-Mailtrap for support email delivery. These providers process information needed to supply their
-services. Infrastructure providers may process connection information, such as IP addresses and
-browser details, and use security cookies to deliver and protect the service.
+We use your IP address to limit how often you can create transfers. We use
+[Cloudflare](https://www.cloudflare.com/privacypolicy/) to deliver traffic and protect the
+service and [DigitalOcean](https://www.digitalocean.com/legal/privacy-policy) to host it.
+These providers may process IP addresses, browser details and request times. Cloudflare may
+set [security cookies](https://developers.cloudflare.com/fundamentals/reference/policies-compliances/cloudflare-cookies/).
+
+If automatic cleanup fails, Snap Copy logs a general description of the failure and a system
+error code when available. These cleanup messages omit file paths, filenames and transfer
+identifiers. File expiry does not clear diagnostic logs.
 
 ## Contact and updates <!-- #contact -->
 

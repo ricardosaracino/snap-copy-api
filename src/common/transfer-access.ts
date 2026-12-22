@@ -10,7 +10,7 @@ import {
   ignoreMissing,
   PRIVATE_DIRECTORY_MODE,
   PRIVATE_FILE_MODE,
-  readRegularFile,
+  readStoredJson,
 } from './file-system.js';
 import { OperationQueue } from './operation-queue.js';
 
@@ -27,7 +27,11 @@ const accessRecord = z.strictObject({
   digest: z.string().regex(/^[a-f0-9]{64}$/),
 });
 
-export type AccessRecord = z.infer<typeof accessRecord>;
+type AccessRecord = z.infer<typeof accessRecord>;
+
+export interface StoredAccess extends AccessRecord {
+  accessBytes: number;
+}
 
 function digest(value: string) {
 
@@ -84,34 +88,24 @@ export async function createTransfer(storage: TransferStorage, directory: string
 
   const expiresAt = new Date(record.expiresAt).toISOString();
 
-  return { record, accessBytes: data.length, response: { expiresAt, writeToken } };
+  return { record: { ...record, accessBytes: data.length }, response: { expiresAt, writeToken } };
 }
 
-export async function readAccess(path: string, expected?: AccessRecord): Promise<AccessRecord> {
+export async function readAccess(path: string, expected?: AccessRecord): Promise<StoredAccess> {
 
-  const data = await readRegularFile(path, ACCESS_RECORD_LIMIT);
+  const data = await readStoredJson(path, ACCESS_RECORD_LIMIT, accessRecord);
 
   if (!data) {
     throw new NotFoundException();
   }
 
-  let record: AccessRecord;
-
-  try {
-
-    record = accessRecord.parse(JSON.parse(data.toString('utf8')));
-
-  } catch {
-
-    // Keep parser errors and fragments of credentials out of the logs.
-    throw new NotFoundException();
-  }
+  const record = data.value;
 
   if (expected && (record.digest !== expected.digest || record.expiresAt !== expected.expiresAt)) {
     throw new NotFoundException();
   }
 
-  return record;
+  return { ...record, accessBytes: data.size };
 }
 
 // A sweep must see the result of any renewal already in progress.

@@ -3,6 +3,15 @@ import { METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
 import { MetadataScanner } from '@nestjs/core';
 import { readFileSync } from 'node:fs';
 import { parse } from 'yaml';
+import {
+  ActiveTransferLimitException,
+  ConcurrentUploadLimitException,
+  FileCountExceededException,
+  FilenameTooLongException,
+  FileTooLargeException,
+  StorageFullException,
+  TransferTooLargeException,
+} from '../common/upload-errors.js';
 import { MailController } from '../mail/mail.controller.js';
 import { SecureController } from '../secure/secure.controller.js';
 import { StandardController } from '../standard/standard.controller.js';
@@ -14,6 +23,11 @@ interface Operation {
 }
 
 const spec: {
+  components: {
+    schemas: {
+      ApiError: { required: string[]; properties: { code: { type: string; enum: string[] } } };
+    };
+  };
   info: { version: string };
   paths: Record<string, Record<string, Operation>>;
   security: Operation['security'];
@@ -41,7 +55,7 @@ function controllerRoutes(controller: Type) {
 
 const standard = controllerRoutes(StandardController);
 const secure = controllerRoutes(SecureController);
-const shared = standard.filter(route => route !== 'get /thumbnail/large/{uuid}/{encFilename}');
+const shared = standard.filter(route => route !== 'get /thumbnail/large/{uuid}/{slug}');
 
 describe('API route contracts', () => {
   it('matches the package version and public API prefix', () => {
@@ -62,7 +76,7 @@ describe('API route contracts', () => {
   it('documents every API route exactly once', () => {
     const routes = Object.entries(spec.paths).flatMap(([path, operations]) =>
       Object.keys(operations)
-          .filter(method => method !== 'parameters')
+        .filter(method => method !== 'parameters')
         .map(method => method + ' ' + path),
     );
     expect([
@@ -71,6 +85,39 @@ describe('API route contracts', () => {
       ...controllerRoutes(EnvironmentController),
       ...controllerRoutes(MailController),
     ].sort()).toEqual(routes.sort());
+  });
+
+  it.each(['', 'Secure'])('uses the same slug schema for %s file responses and paths', prefix => {
+    const slug = prefix + 'Slug';
+    const schema = { $ref: '#/components/schemas/' + slug };
+    expect(spec.components).toMatchObject({
+      parameters: {
+        [slug]: { name: 'slug', in: 'path', required: true, schema },
+      },
+      schemas: {
+        [prefix + 'FileResponse']: {
+          required: expect.arrayContaining(['slug']),
+          properties: { slug: schema },
+        },
+      },
+    });
+  });
+
+  it('documents every upload error code as an optional top-level field', () => {
+    const errors = [
+      new FilenameTooLongException('Invalid filename'),
+      new FileTooLargeException(),
+      new FileCountExceededException(),
+      new TransferTooLargeException(),
+      new StorageFullException(),
+      new ConcurrentUploadLimitException(),
+      new ActiveTransferLimitException(),
+    ];
+    const schema = spec.components.schemas.ApiError;
+    const codes = errors.map(error => (error.getResponse() as { code: string }).code);
+    expect(schema.required).not.toContain('code');
+    expect(schema.properties.code.type).toBe('string');
+    expect([...schema.properties.code.enum].sort()).toEqual(codes.sort());
   });
 
   it.each(shared)('matches status codes and authentication for %s', route => {

@@ -6,8 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import sharp from 'sharp';
 import request from 'supertest';
 import { createTestApp } from '../../test/create-test-app.js';
-import { groupId, sender } from '../../test/groups.js';
-import type { FileListItemDto } from '../common/file.dto.js';
+import { encode, groupId, listStandard, sender, uploadStandard } from '../../test/groups.js';
 import { VideoFrameService } from './video-frame.service.js';
 
 const executable = process.env['FFMPEG_PATH']?.trim() || 'ffmpeg';
@@ -26,10 +25,10 @@ describe('Video thumbnails (e2e)', () => {
   const uuid = groupId;
   // The extension and multipart type deliberately do not identify video content.
   const filename = 'clip.bin';
-  const encFilename = Buffer.from(filename).toString('base64url');
+  const slug = encode(filename);
   const urls = [
-    `/thumbnail/${uuid}/${encFilename}`,
-    `/thumbnail/large/${uuid}/${encFilename}`,
+    `/thumbnail/${uuid}/${slug}`,
+    `/thumbnail/large/${uuid}/${slug}`,
   ];
 
   beforeEach(async () => {
@@ -52,27 +51,17 @@ describe('Video thumbnails (e2e)', () => {
     return readFile(join(import.meta.dirname, 'fixtures', name));
   }
 
-  async function upload(contents: Buffer) {
-    await request(app!.getHttpServer())
-      .post(`/upload/${uuid}`)
-      .set('Authorization', await sender(app!, uuid))
-      .attach('file', contents, {
-        filename,
-        contentType: 'application/octet-stream',
-      })
-      .expect(200, { encFilename, filename });
+  function upload(contents: Buffer) {
+    return uploadStandard(app!, uuid, filename, contents, 'application/octet-stream');
   }
 
-  async function list(): Promise<FileListItemDto[]> {
-    const response = await request(app!.getHttpServer())
-      .get(`/download/${uuid}`)
-      .expect(200);
-    return (response.body as { files: FileListItemDto[] }).files;
+  function list() {
+    return listStandard(app!, uuid);
   }
 
   async function original(contents: Buffer) {
     const response = await request(app!.getHttpServer())
-      .get(`/download/${uuid}/${encFilename}`)
+      .get(`/download/${uuid}/${slug}`)
       .expect(200);
     expect(contents.equals(response.body)).toBe(true);
   }
@@ -110,7 +99,7 @@ describe('Video thumbnails (e2e)', () => {
         const extractor = vi.spyOn(app!.get(VideoFrameService), 'extract');
         expect(await list()).toEqual([
           {
-            encFilename,
+            slug,
             filename,
             size: contents.length,
             expiresAt: expect.any(String),
@@ -176,7 +165,7 @@ describe('Video thumbnails (e2e)', () => {
         await request(app!.getHttpServer()).get(url).expect(200);
       }
       await request(app!.getHttpServer())
-        .delete(`/upload/${uuid}/${encFilename}`)
+        .delete(`/upload/${uuid}/${slug}`)
         .set('Authorization', await sender(app!, uuid))
         .expect(204);
       expect(await list()).toEqual([]);
@@ -184,7 +173,7 @@ describe('Video thumbnails (e2e)', () => {
         await request(app!.getHttpServer()).get(url).expect(404);
       }
       await request(app!.getHttpServer())
-        .get(`/download/${uuid}/${encFilename}`)
+        .get(`/download/${uuid}/${slug}`)
         .expect(404);
     });
   });

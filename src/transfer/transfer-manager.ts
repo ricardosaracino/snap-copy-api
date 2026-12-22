@@ -4,6 +4,8 @@ import type { Stats } from 'node:fs';
 import { lstat, readdir, rename, unlink, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
 import { Readable } from 'node:stream';
+import { fileResponse } from '../common/file-list.js';
+import type { FileResponse } from '../common/file.dto.js';
 import {
   directoryExists,
   ensureDirectory,
@@ -18,8 +20,8 @@ import {
   requireFile,
 } from '../common/file-system.js';
 import { OperationQueue } from '../common/operation-queue.js';
-import { previewNames } from '../common/preview-paths.js';
-import { decodeStorageName, requireGroupId } from '../common/storage-name.js';
+import { previewNames, thumbnailUrls } from '../common/preview-paths.js';
+import { decodeStorageName, displayFilename, requireGroupId } from '../common/storage-name.js';
 import { checkExpiry, readAccess, renewAccess, requireSender } from '../common/transfer-access.js';
 import { CLEANUP_BATCH_SIZE, cleanupUploads, removeUpload } from '../common/upload-cleanup.js';
 import {
@@ -36,6 +38,8 @@ import { type FileRules, TransferReader } from './transfer-reader.js';
 import { type Transfer, TRANSFER_CONCURRENCY, TransferStorage } from './transfer-storage.js';
 
 type UploadPart = 'original' | 'preview';
+
+type UploadName = Pick<FileResponse, 'slug' | 'filename'>;
 
 export type StorePart = (filename: string, part: UploadPart, stream: Readable) => Promise<void>;
 
@@ -285,8 +289,7 @@ export class TransferManager {
       remaining -= bytes;
     };
 
-    let encFilename: string | undefined;
-    let filename: string | undefined;
+    let pendingName: UploadName | undefined;
 
     try {
 
@@ -299,14 +302,12 @@ export class TransferManager {
           if (
             (part === 'preview' && !this.acceptsPreview) ||
             parts[part] ||
-            (filename !== undefined && originalName !== filename)
+            (pendingName && originalName !== pendingName.filename)
           ) {
             throw new BadRequestException('Expected one file and its matching thumbnail');
           }
 
-          encFilename ??= this.options.encode(originalName);
-
-          filename = originalName;
+          pendingName ??= { filename: originalName, slug: this.options.encode(originalName) };
 
           this.requireCurrentTransfer(uuid, transfer);
 
@@ -314,7 +315,7 @@ export class TransferManager {
 
           const stage = new StagedUpload(transfer.staging, source, limit, reserve);
 
-          transfer.pending.set(stage, encFilename);
+          transfer.pending.set(stage, pendingName.slug);
 
           parts[part] = stage;
 
@@ -328,13 +329,13 @@ export class TransferManager {
 
       const { original, preview } = parts;
 
-      const token = encFilename;
+      const name = pendingName;
 
-      if (!original || !token || !filename) {
+      if (!original || !name) {
         throw new BadRequestException('Missing file');
       }
 
-      await this.operations.run(uuid, async () => {
+      return await this.operations.run(uuid, async () => {
 
         this.requireCurrentTransfer(uuid, transfer);
 
@@ -345,35 +346,26 @@ export class TransferManager {
         await preview?.verify();
 
         // Empty previews follow the normal staging discard path.
-        await this.save(
+        const saved = await this.save(
           transfer,
           uuid,
           sender,
-          token,
+          name,
           original,
           preview?.size ? preview : undefined,
           thumbnails,
         );
 
         await renewAccess(transfer, this.storage);
-      });
 
-      return { encFilename: token, filename };
+        return saved;
+      });
 
     } finally {
 
       try {
 
-        const stages = Object.values(parts);
-
-        for (const stage of stages) {
-          if (transfer.pending.has(stage)) {
-            stage.controller.abort();
-          }
-        }
-
-        await Promise.allSettled(stages.map((stage) => stage.finished));
-        await Promise.all(stages.map((stage) => this.storage.discardStage(transfer, stage)));
+        await this.storage.discardStages(transfer, Object.values(parts));
 
       } finally {
 
@@ -413,14 +405,14 @@ export class TransferManager {
       await this.storage.recount(transfer);
     }
 
-    return bytes;
+    return exists ? bytes : undefined;
   }
 
   private async save(
     transfer: Transfer,
     uuid: string,
     authorization: string,
-    encFilename: string,
+    { slug, filename }: UploadName,
     original: StagedUpload,
     preview?: StagedUpload,
     thumbnails?: ThumbnailService,
@@ -429,7 +421,7 @@ export class TransferManager {
     // Cleanup may have removed the previous file while this upload streamed into staging.
     await this.refreshUsageAfterCleanup(uuid, transfer);
 
-    const path = join(transfer.directory, encFilename);
+    const path = join(transfer.directory, slug);
 
     const existing = await regularFile(path);
 
@@ -441,7 +433,7 @@ export class TransferManager {
       }
     }
 
-    const folder = join(transfer.thumbs, encFilename);
+    const folder = join(transfer.thumbs, slug);
 
     const oldBytes = await this.previewBytes(transfer, folder, existing?.size);
 
@@ -449,21 +441,19 @@ export class TransferManager {
 
     const generated = rendered ? rendered.small.length + rendered.large.length : 0;
 
-    const replaced = (existing?.size ?? 0) + oldBytes;
+    const replaced = (existing?.size ?? 0) + (oldBytes ?? 0);
 
     const required = original.size + (preview?.size ?? 0) + generated - replaced;
 
-    await this.ensureCapacity(
-      transfer,
-      required + transfer.manifestReservation,
-      encFilename,
-      generated,
-    );
+    await this.ensureCapacity(transfer, required + transfer.manifestReservation, slug, generated);
 
     // Persist the publication time across renames and restarts, excluding time in staging.
     const completed = new Date(Date.now());
 
     await utimes(original.path, completed, completed).catch(fileSystemError);
+
+    // Use the filesystem's timestamp precision, just as a later listing will.
+    const metadata = await lstat(original.path).catch(fileSystemError);
 
     if (preview) {
       await utimes(preview.path, completed, completed).catch(fileSystemError);
@@ -504,6 +494,22 @@ export class TransferManager {
         await utimes(dirname(transfer.thumbs), completed, completed);
       }
 
+      return fileResponse(
+        {
+          slug,
+          filename: this.options.mode === 'standard' ? displayFilename(filename) : filename,
+          size: metadata.size,
+          expiresAt: fileExpiryMs(metadata, this.storage.retention),
+        },
+        thumbnailUrls(
+          this.options.mode,
+          uuid,
+          slug,
+          preview?.size ?? rendered?.small.length,
+          rendered?.large.length,
+        ),
+      );
+
     } catch (error) {
 
       try {
@@ -532,9 +538,10 @@ export class TransferManager {
     transfer.pending.delete(stage);
   }
 
-  private async removePreviews(transfer: Transfer, folder: string, bytes: number) {
+  private async removePreviews(transfer: Transfer, folder: string, bytes: number | undefined) {
 
-    if (await removeDirectory(folder)) {
+    // The transfer lock prevents a missing folder from appearing between inspection and removal.
+    if (bytes !== undefined && (await removeDirectory(folder))) {
       this.storage.budget.used -= bytes;
       transfer.bytes -= bytes;
     }
@@ -609,9 +616,9 @@ export class TransferManager {
     }
   }
 
-  private async removeOriginal(transfer: Transfer, encFilename: string, size: number) {
+  private async removeOriginal(transfer: Transfer, slug: string, size: number) {
 
-    const folder = join(transfer.thumbs, encFilename);
+    const folder = join(transfer.thumbs, slug);
 
     const bytes = await this.previewBytes(transfer, folder, size);
 
@@ -619,7 +626,7 @@ export class TransferManager {
 
     await this.removePreviews(transfer, folder, bytes);
 
-    await unlink(join(transfer.directory, encFilename)).catch(fileSystemError);
+    await unlink(join(transfer.directory, slug)).catch(fileSystemError);
 
     transfer.count--;
 
@@ -628,30 +635,30 @@ export class TransferManager {
     this.storage.budget.used -= size;
   }
 
-  delete(rawUuid: string, authorization?: string, encFilename?: string) {
+  delete(rawUuid: string, authorization?: string, slug?: string) {
 
     const uuid = requireGroupId(rawUuid);
 
-    if (encFilename !== undefined) {
-      this.options.validate(encFilename);
+    if (slug !== undefined) {
+      this.options.validate(slug);
     }
 
     return this.runActive(uuid, authorization ?? '', async (transfer) => {
 
-      if (encFilename === undefined) {
+      if (slug === undefined) {
         return this.storage.remove(uuid, transfer);
       }
 
-      const path = join(transfer.directory, encFilename);
+      const path = join(transfer.directory, slug);
 
       const existing = await requireFile(path);
 
       checkFileExpiry(existing, this.storage.retention);
 
-      await this.removeOriginal(transfer, encFilename, existing.size);
+      await this.removeOriginal(transfer, slug, existing.size);
 
       for (const [stage, pendingName] of transfer.pending) {
-        if (pendingName === encFilename) {
+        if (pendingName === slug) {
           stage.controller.abort();
         }
       }

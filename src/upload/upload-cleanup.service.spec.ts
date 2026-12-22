@@ -7,7 +7,9 @@ import { basename, dirname, join, parse } from 'node:path';
 import { Readable } from 'node:stream';
 import type { MockInstance } from 'vitest';
 import { groupId } from '../../test/groups.js';
+import { CleanupService } from '../cleanup.service.js';
 import { paths } from '../transfer/transfer-paths.js';
+import { TRANSFER_CONCURRENCY } from '../transfer/transfer-storage.js';
 import { TransferService } from '../transfer/transfer.service.js';
 
 function standard(config: ConfigService) {
@@ -106,12 +108,67 @@ describe('upload cleanup', () => {
     expect(await readdir(root)).toEqual([]);
   });
 
+  it.each(['standard', 'secure'] as const)('avoids redundant metadata reads in %s storage', async mode => {
+    const config = new ConfigService({
+      UPLOAD_DIR: join(root, 'standard'),
+      SECURE_UPLOAD_DIR: join(root, 'secure'),
+    });
+    const manager = new TransferService(config)[mode];
+    const { writeToken } = await manager.create(groupId);
+    const layout = paths(manager.storage.root, groupId);
+    const name = mode === 'standard' ? 'note.txt' : Buffer.alloc(48).toString('base64url');
+    const { slug } = await manager.upload(groupId, 'Bearer ' + writeToken, store =>
+      store(name, 'original', Readable.from([Buffer.alloc(50)])),
+    );
+    const folder = join(layout.thumbs, slug);
+    const checks = (path: string) => vi.mocked(lstat).mock.calls.filter(([target]) => target === path);
+    expect(checks(folder)).toHaveLength(1);
+
+    // Charge the record's actual byte length, even if the JSON contains extra whitespace.
+    const record = (await readFile(layout.record, 'utf8')) + '\n';
+    await writeFile(layout.record, record);
+    vi.mocked(lstat).mockClear();
+    const restored = new TransferService(config);
+    await restored.onModuleInit();
+    expect(checks(layout.record)).toHaveLength(1);
+    expect(checks(layout.manifest)).toHaveLength(0);
+    expect(checks(join(layout.directory, slug))).toHaveLength(1);
+    expect(restored.limits.budget.used).toBe(Buffer.byteLength(record) + 50);
+  });
+
+  it('limits parallel removal of abandoned uploads during startup', async () => {
+    const staging = await directory('.incoming');
+    for (let i = 0; i <= TRANSFER_CONCURRENCY; i++) {
+      await file(join('.incoming', String(i)));
+    }
+    await file(join('.incoming', 'abandoned', 'part'));
+
+    const storage = cleanup.storage;
+    const discard = storage.discard.bind(storage);
+    let active = 0;
+    let peak = 0;
+    vi.spyOn(storage, 'discard').mockImplementation(async (...args) => {
+      peak = Math.max(peak, ++active);
+      try {
+        await discard(...args);
+      } finally {
+        active--;
+      }
+    });
+
+    await storage.restoreAll();
+    expect(peak).toBe(TRANSFER_CONCURRENCY);
+    expect(active).toBe(0);
+    expect(await readdir(staging)).toEqual([]);
+    expect(storage.budget.used).toBe(0);
+  });
+
   it('rechecks an expired original after a replacement is published during the scan', async () => {
     const auth = 'Bearer ' + (await cleanup.create(groupId)).writeToken;
     const upload = (value: string) =>
       cleanup.upload(groupId, auth, store => store('item.txt', 'original', Readable.from([value])));
-    const { encFilename } = await upload('old');
-    const path = join(paths(root, groupId).directory, encFilename);
+    const { slug } = await upload('old');
+    const path = join(paths(root, groupId).directory, slug);
     await setAge(path, hour);
 
     let replaced = false;
@@ -154,9 +211,9 @@ describe('upload cleanup', () => {
   it('frees the file slot before a staged replacement publishes behind cleanup', async () => {
     const manager = standard(new ConfigService({ UPLOAD_DIR: root, MAX_FILES_PER_TRANSFER: 1 }));
     const auth = 'Bearer ' + (await manager.create(groupId)).writeToken;
-    const { encFilename } = await manager.upload(groupId, auth, store =>
+    const { slug } = await manager.upload(groupId, auth, store =>
       store('item.txt', 'original', Readable.from(['old'])));
-    const path = join(paths(root, groupId).directory, encFilename);
+    const path = join(paths(root, groupId).directory, slug);
     await setAge(path, hour);
 
     const events = new EventEmitter();
@@ -288,30 +345,6 @@ describe('upload cleanup', () => {
     },
   );
 
-  it.each([
-    '0',
-    '-1',
-    '1.5',
-    '',
-    ' ',
-    'invalid',
-    'NaN',
-    'Infinity',
-    '1e309',
-    '144000000000',
-    '9007199254740991',
-  ])('rejects invalid retention %j during construction', (minutes) => {
-    expect(
-      () =>
-        standard(
-          new ConfigService({
-            UPLOAD_DIR: root,
-            UPLOAD_RETENTION_MINUTES: minutes,
-          }),
-        ),
-    ).toThrow('UPLOAD_RETENTION_MINUTES must be a positive integer');
-  });
-
   it('ignores a missing upload root without creating it', async () => {
     const missing = join(root, 'missing');
     const configured = standard(
@@ -395,12 +428,13 @@ describe('upload cleanup', () => {
   );
 
   it.each(['lstat', 'rm'] as const)(
-    'logs a %s failure, continues with other entries, and retries on the next sweep',
+    'logs only the error code for %s, continues with other entries and retries on the next sweep',
     async (operation) => {
       await file('first.txt', hour);
       await file('second.txt', hour);
-      const failure = Object.assign(new Error('access denied'), {
+      const failure = Object.assign(new Error(`access denied to ${root}`), {
         code: 'EACCES',
+        path: root,
       });
       vi.mocked(lstat).mockImplementationOnce(filesystem.lstat);
       vi.mocked(operation === 'lstat' ? lstat : rm).mockRejectedValueOnce(
@@ -413,7 +447,7 @@ describe('upload cleanup', () => {
       expect(remaining).toHaveLength(1);
       expect(errorLog).toHaveBeenCalledExactlyOnceWith(
         'Unable to clean upload path',
-        { path: join(root, remaining[0]), error: failure },
+        { code: 'EACCES' },
       );
 
       await cleanup.cleanup();
@@ -431,10 +465,45 @@ describe('upload cleanup', () => {
     expect(await readdir(root)).toEqual(['expired.txt']);
     expect(errorLog).toHaveBeenCalledExactlyOnceWith(
       'Unable to clean upload path',
-      { path: root, error: failure },
+      { code: 'EIO' },
     );
 
     await cleanup.cleanup();
     expect(await readdir(root)).toEqual([]);
+  });
+
+  it('keeps unexpected error codes and messages out of cleanup logs', async () => {
+    const path = await file('private.txt', hour);
+    vi.mocked(rm).mockRejectedValueOnce(Object.assign(new Error(path), { code: path }));
+    await cleanup.cleanup();
+    expect(errorLog).toHaveBeenCalledExactlyOnceWith('Unable to clean upload path', { code: 'UNKNOWN' });
+  });
+
+  it.each(['standard', 'secure'] as const)('waits for both modes and sanitizes a failed %s recount', async mode => {
+    const transfers = new TransferService(new ConfigService({
+      UPLOAD_DIR: await directory('standard'),
+      SECURE_UPLOAD_DIR: await directory('secure'),
+    }));
+    const other = mode === 'standard' ? transfers.secure : transfers.standard;
+    const events = new EventEmitter();
+    const failed = once(events, 'failed');
+    const release = once(events, 'release');
+    vi.spyOn(other, 'cleanup').mockImplementationOnce(async () => {
+      await release;
+    });
+    vi.spyOn(transfers[mode].storage, 'recountUnowned').mockImplementationOnce(async () => {
+      events.emit('failed');
+      throw Object.assign(new Error(root), { code: 'EIO', path: root });
+    });
+
+    const finished = vi.fn();
+    const scheduled = new CleanupService(transfers).cleanup().then(finished);
+    await failed;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(finished).not.toHaveBeenCalled();
+    events.emit('release');
+    await scheduled;
+    expect(finished).toHaveBeenCalledTimes(1);
+    expect(errorLog).toHaveBeenCalledExactlyOnceWith('Unable to complete upload cleanup', { code: 'EIO' });
   });
 });

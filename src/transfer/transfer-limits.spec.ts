@@ -4,11 +4,11 @@ import { TransferLimits } from './transfer-limits.js';
 describe('Transfer limits', () => {
   const keys = [
     'MAX_FILE_BYTES', 'MAX_FILES_PER_TRANSFER', 'MAX_TRANSFER_BYTES', 'MAX_STORAGE_BYTES',
-    'MAX_CONCURRENT_UPLOADS', 'MAX_ACTIVE_TRANSFERS',
+    'MAX_CONCURRENT_UPLOADS', 'MAX_ACTIVE_TRANSFERS', 'UPLOAD_RETENTION_MINUTES',
   ];
 
   beforeEach(() => {
-    for (const key of [...keys, 'UPLOAD_RETENTION_MINUTES']) {
+    for (const key of keys) {
       vi.stubEnv(key, undefined);
     }
   });
@@ -25,6 +25,7 @@ describe('Transfer limits', () => {
     expect(limits()).toMatchObject({
       fileBytes: 100_000_000,
       encryptedBytes: 100_001_656,
+      retention: 60 * 60_000,
       files: 1_000,
       transferBytes: 1024 ** 3,
       transfers: 10_000,
@@ -41,8 +42,13 @@ describe('Transfer limits', () => {
   });
 
   it.each(keys)('rejects invalid values for %s', key => {
-    for (const value of ['', '0', '-1', '1.5', '1e3', '9007199254740992']) {
+    for (const value of ['', ' ', '0', '-1', '1.5', '1e3', '0x10', 'NaN', 'Infinity', '1e309', 'invalid', '9007199254740992']) {
       expect(() => limits({ [key]: value })).toThrow(key);
     }
+  });
+
+  it.each(['144000000000', '9007199254740991'])('rejects an unrepresentable expiry for %s minutes', minutes => {
+    expect(() => limits({ UPLOAD_RETENTION_MINUTES: minutes }))
+      .toThrow('UPLOAD_RETENTION_MINUTES must be a positive integer with a valid expiry date');
   });
 });

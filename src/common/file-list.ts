@@ -1,25 +1,34 @@
 import { join } from 'node:path';
 import { forEachConcurrent, listedFile, readDirectory } from './file-system.js';
-import type { FileListItemDto, FileResponseDto } from './file.dto.js';
+import type { FileResponse } from './file.dto.js';
 import type { ThumbnailUrls } from './preview-paths.js';
 import { fileExpiryMs } from './upload-retention.js';
 
-interface StoredFile extends FileResponseDto {
-  size: number;
+interface StoredFile extends Pick<FileResponse, 'slug' | 'filename' | 'size'> {
   expiresAt: number;
 }
 
 interface ListingOptions {
-  decode: (token: string) => string | undefined;
-  previews: (tokens: string[]) => Promise<Map<string, ThumbnailUrls>>;
-  minimumBytes?: number;
+  decode: (slug: string) => string | undefined;
+  previews: (slugs: string[]) => Promise<Map<string, ThumbnailUrls>>;
+  minimumBytes: number;
+}
+
+export function fileResponse(file: StoredFile, preview?: ThumbnailUrls): FileResponse {
+
+  return {
+    ...file,
+    expiresAt: new Date(file.expiresAt).toISOString(),
+    thumbnailUrl: preview?.small ?? null,
+    thumbnailLargeUrl: preview?.large ?? null,
+  };
 }
 
 export async function listTransferFiles(
   directory: string,
   retentionMs: number,
-  { decode, previews, minimumBytes = 0 }: ListingOptions,
-): Promise<FileListItemDto[]> {
+  { decode, previews, minimumBytes }: ListingOptions,
+): Promise<FileResponse[]> {
 
   const entries = await readDirectory(directory);
 
@@ -33,15 +42,15 @@ export async function listTransferFiles(
       return;
     }
 
-    const encFilename = entry.name;
+    const slug = entry.name;
 
-    const filename = decode(encFilename);
+    const filename = decode(slug);
 
     if (filename === undefined) {
       return;
     }
 
-    const metadata = await listedFile(join(directory, encFilename));
+    const metadata = await listedFile(join(directory, slug));
 
     if (!metadata || metadata.size < minimumBytes) {
       return;
@@ -50,7 +59,7 @@ export async function listTransferFiles(
     const expiresAt = fileExpiryMs(metadata, retentionMs);
 
     if (expiresAt > started) {
-      files.push({ encFilename, filename, size: metadata.size, expiresAt });
+      files.push({ slug, filename, size: metadata.size, expiresAt });
     }
   });
 
@@ -64,35 +73,24 @@ export async function listTransferFiles(
       return a.expiresAt - b.expiresAt;
     }
 
-    if (a.encFilename === b.encFilename) {
+    if (a.slug === b.slug) {
       return 0;
     }
 
-    return a.encFilename < b.encFilename ? -1 : 1;
+    return a.slug < b.slug ? -1 : 1;
   });
 
-  const urls = await previews(files.map((file) => file.encFilename));
+  const urls = await previews(files.map((file) => file.slug));
 
   // A file can expire while the preview directory is being checked.
   const now = Date.now();
 
-  const result: FileListItemDto[] = [];
+  const result: FileResponse[] = [];
 
-  for (const { encFilename, filename, size, expiresAt } of files) {
-    if (expiresAt <= now) {
-      continue;
+  for (const file of files) {
+    if (file.expiresAt > now) {
+      result.push(fileResponse(file, urls.get(file.slug)));
     }
-
-    const preview = urls.get(encFilename);
-
-    result.push({
-      encFilename,
-      filename,
-      size,
-      expiresAt: new Date(expiresAt).toISOString(),
-      thumbnailUrl: preview?.small ?? null,
-      thumbnailLargeUrl: preview?.large ?? null,
-    });
   }
 
   return result;

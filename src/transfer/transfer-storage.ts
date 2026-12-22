@@ -9,7 +9,8 @@ import {
   requireDirectory,
 } from '../common/file-system.js';
 import { decodeStorageName, groupId } from '../common/storage-name.js';
-import { type AccessRecord, createTransfer, readAccess } from '../common/transfer-access.js';
+import { walkStorage } from '../common/storage-tree.js';
+import { createTransfer, readAccess, type StoredAccess } from '../common/transfer-access.js';
 import { CLEANUP_BATCH_SIZE } from '../common/upload-cleanup.js';
 import { TransferTooLargeException } from '../common/upload-errors.js';
 import { retentionStartMs } from '../common/upload-retention.js';
@@ -19,8 +20,7 @@ import { paths, type TransferPaths } from './transfer-paths.js';
 
 export const TRANSFER_CONCURRENCY = 4;
 
-export interface Transfer extends TransferPaths, AccessRecord {
-  accessBytes: number;
+export interface Transfer extends TransferPaths, StoredAccess {
   manifestReservation: number;
   bytes: number;
   count: number;
@@ -28,43 +28,40 @@ export interface Transfer extends TransferPaths, AccessRecord {
   removedPath?: string;
 }
 
+async function cancelStages(stages: Iterable<StagedUpload>) {
+
+  const writes = Array.from(stages, (stage) => {
+
+    stage.controller.abort();
+
+    return stage.finished;
+  });
+
+  // An aborted pipeline can still be closing its file handle.
+  await Promise.allSettled(writes);
+}
+
 // Count file lengths, including unrecognized files, without traversing links.
 async function measureTree(
   root: string,
-  skip: (path: string) => boolean = () => false,
+  skip?: (path: string) => boolean,
   batchSize = CLEANUP_BATCH_SIZE / TRANSFER_CONCURRENCY,
 ) {
 
   let bytes = 0;
   let count = 0;
 
-  const pending = [root];
+  await walkStorage(root, {
+    batchSize,
+    skip,
+    visit(_path, info) {
 
-  while (pending.length) {
-    await Promise.all(
-      pending.splice(-batchSize).map(async (path) => {
-
-        if (skip(path)) {
-          return;
-        }
-
-        const info = await lstat(path).catch(ignoreMissing);
-
-        if (!info || info.isSymbolicLink()) {
-          return;
-        }
-
-        if (info.isDirectory()) {
-          for (const name of (await readdir(path).catch(ignoreMissing)) ?? []) {
-            pending.push(join(path, name));
-          }
-        } else if (info.isFile()) {
-          bytes += info.size;
-          count++;
-        }
-      }),
-    );
-  }
+      if (info.isFile()) {
+        bytes += info.size;
+        count++;
+      }
+    },
+  });
 
   return { bytes, count };
 }
@@ -86,7 +83,7 @@ export class TransferStorage {
   ) {
   }
 
-  get budget() {
+  get budget(): TransferLimits['budget'] {
 
     return this.limits.budget;
   }
@@ -101,11 +98,16 @@ export class TransferStorage {
     const incoming = join(this.root, '.incoming');
 
     if (await directoryExists(incoming)) {
-      for (const entry of await readdir(incoming, { withFileTypes: true })) {
-        if (entry.isFile() || entry.isDirectory()) {
-          await this.discard(join(incoming, entry.name), undefined, entry.isDirectory());
-        }
-      }
+      await forEachConcurrent(
+        await readdir(incoming, { withFileTypes: true }),
+        async (entry) => {
+
+          if (entry.isFile() || entry.isDirectory()) {
+            await this.discard(join(incoming, entry.name), undefined, entry.isDirectory());
+          }
+        },
+        TRANSFER_CONCURRENCY,
+      );
     }
 
     const entries = await readdir(this.root, { withFileTypes: true }).catch(ignoreMissing);
@@ -197,14 +199,12 @@ export class TransferStorage {
 
     const { bytes, count, manifestReservation } = await this.measure(layout);
 
-    const accessBytes = (await lstat(layout.record)).size;
-
     this.limits.acquireTransfer(true);
 
-    this.budget.used += bytes + accessBytes;
+    this.budget.used += bytes + record.accessBytes;
     this.budget.reserved += manifestReservation;
 
-    this.register(uuid, layout, record, accessBytes, manifestReservation, bytes, count);
+    this.register(uuid, layout, record, manifestReservation, bytes, count);
   }
 
   async recount(transfer: Transfer) {
@@ -223,12 +223,21 @@ export class TransferStorage {
 
   private async measure(layout: TransferPaths) {
 
-    const originals = await measureTree(
-      layout.directory,
-      (path) => path === layout.record || path === layout.manifest,
-    );
+    // The directory scan already tells us whether a manifest needs a separate size check.
+    let hasManifest = false;
 
-    const manifest = await lstat(layout.manifest).catch(ignoreMissing);
+    const originals = await measureTree(layout.directory, (path) => {
+
+      if (path === layout.manifest) {
+        hasManifest = true;
+
+        return true;
+      }
+
+      return path === layout.record;
+    });
+
+    const manifest = hasManifest ? await lstat(layout.manifest).catch(ignoreMissing) : undefined;
 
     const previews = (await directoryExists(layout.thumbs))
       ? (await measureTree(layout.thumbs)).bytes
@@ -265,8 +274,7 @@ export class TransferStorage {
   private register(
     uuid: string,
     layout: TransferPaths,
-    record: AccessRecord,
-    accessBytes: number,
+    record: StoredAccess,
     manifestReservation: number,
     bytes = 0,
     count = 0,
@@ -275,7 +283,6 @@ export class TransferStorage {
     this.transfers.set(uuid, {
       ...layout,
       ...record,
-      accessBytes,
       manifestReservation,
       bytes,
       count,
@@ -303,9 +310,9 @@ export class TransferStorage {
 
     try {
 
-      const { record, response, accessBytes } = await createTransfer(this, layout.directory);
+      const { record, response } = await createTransfer(this, layout.directory);
 
-      this.register(uuid, layout, record, accessBytes, this.manifestBytes);
+      this.register(uuid, layout, record, this.manifestBytes);
 
       return response;
 
@@ -317,11 +324,24 @@ export class TransferStorage {
     }
   }
 
-  async discardStage(transfer: Transfer, stage: StagedUpload) {
+  async discardStages(transfer: Transfer, stages: StagedUpload[]) {
 
-    if (transfer.pending.delete(stage)) {
-      await this.discard(stage.path, stage.size);
+    const pending = stages.filter((stage) => transfer.pending.has(stage));
+
+    if (!pending.length) {
+      return;
     }
+
+    await cancelStages(pending);
+
+    await Promise.all(
+      pending.map((stage) => {
+
+        transfer.pending.delete(stage);
+
+        return this.discard(stage.path, stage.size);
+      }),
+    );
   }
 
   // At startup, abandoned entries have no reservation yet. Charge only what survives removal.
@@ -372,11 +392,7 @@ export class TransferStorage {
 
   async remove(uuid: string, transfer: Transfer) {
 
-    for (const stage of transfer.pending.keys()) {
-      stage.controller.abort();
-    }
-
-    await Promise.allSettled(Array.from(transfer.pending.keys(), (stage) => stage.finished));
+    await cancelStages(transfer.pending.keys());
 
     if (transfer.removedPath) {
       await requireDirectory(this.root);

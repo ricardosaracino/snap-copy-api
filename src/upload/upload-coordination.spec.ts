@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import sharp from 'sharp';
-import { groupId } from '../../test/groups.js';
+import { encode, groupId } from '../../test/groups.js';
 import { ThumbnailService } from '../thumbnail/thumbnail.service.js';
 import { VideoFrameService } from '../thumbnail/video-frame.service.js';
 import { TransferService } from '../transfer/transfer.service.js';
@@ -17,7 +17,7 @@ describe('upload and preview coordination', () => {
   const uuid = groupId;
   let auth: string;
   const filename = 'photo.png';
-  const encFilename = Buffer.from(filename).toString('base64url');
+  const slug = encode(filename);
   let path: string;
 
   beforeEach(async () => {
@@ -26,7 +26,7 @@ describe('upload and preview coordination', () => {
     thumbnails = new ThumbnailService(new VideoFrameService(config));
     uploads = new TransferService(config).standard;
     auth = 'Bearer ' + (await uploads.create(uuid)).writeToken;
-    path = join(root, Buffer.from(uuid).toString('base64url'), encFilename);
+    path = join(root, encode(uuid), slug);
   });
 
   afterEach(async () => {
@@ -46,10 +46,22 @@ describe('upload and preview coordination', () => {
   }
 
   async function readPreview(variant: 'small' | 'large' = 'small') {
-    const data = await uploads.reader.thumbnail(uuid, encFilename, variant);
+    const data = await uploads.reader.thumbnail(uuid, slug, variant);
     assert(Buffer.isBuffer(data));
     return data;
   }
+
+  it.each([
+    ['C:\\folder/part\\notes.txt', 'notes.txt'],
+    ['..', 'download'],
+    ['résumé 📄.txt', 'résumé 📄.txt'],
+  ])('returns the listing name and original slug when uploading %j', async (original, display) => {
+    const saved = await uploads.upload(uuid, auth, store =>
+      store(original, 'original', Readable.from([Buffer.from('contents')])),
+    );
+    expect(saved).toMatchObject({ slug: encode(original), filename: display });
+    expect(await uploads.reader.listFiles(uuid)).toEqual([saved]);
+  });
 
   it('cleans a rejected upload without removing another staged file', async () => {
     const folder = join(root, '.incoming');
@@ -104,7 +116,7 @@ describe('upload and preview coordination', () => {
     });
     const uploading = upload(replacement);
     await started;
-    const deleting = uploads.delete(uuid, auth, encFilename);
+    const deleting = uploads.delete(uuid, auth, slug);
     rendering.emit('resume');
     await Promise.all([uploading, deleting]);
     await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
@@ -128,7 +140,7 @@ describe('upload and preview coordination', () => {
     expect(oldThumbnail.equals(await readPreview())).toBe(true);
     expect(oldLargeThumbnail.equals(await readPreview('large'))).toBe(true);
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
-    await uploads.delete(uuid, auth, encFilename);
+    await uploads.delete(uuid, auth, slug);
     await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

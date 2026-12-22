@@ -76,15 +76,15 @@ export abstract class TransferController {
     return { files: await this.manager.reader.listFiles(uuid, authorization) };
   }
 
-  @Get(transferRoutes.download + '/:uuid/:encFilename')
+  @Get(transferRoutes.download + '/:uuid/:slug')
   async download(
     @Param('uuid') uuid: string,
-    @Param('encFilename') encFilename: string,
+    @Param('slug') slug: string,
     @Res({ passthrough: true }) response: Response,
     @Headers('authorization') authorization?: string,
   ) {
 
-    const file = await this.manager.reader.download(uuid, encFilename, authorization);
+    const file = await this.manager.reader.download(uuid, slug, authorization);
 
     if (file.filename) {
       response.attachment(file.filename).type('application/octet-stream');
@@ -93,24 +93,24 @@ export abstract class TransferController {
     return binaryFile(file);
   }
 
-  @Get(transferRoutes.thumbnail + '/:uuid/:encFilename')
+  @Get(transferRoutes.thumbnail + '/:uuid/:slug')
   thumbnail(
     @Param('uuid') uuid: string,
-    @Param('encFilename') encFilename: string,
+    @Param('slug') slug: string,
     @Headers('authorization') authorization?: string,
   ) {
 
-    return this.preview(uuid, encFilename, authorization, 'small');
+    return this.preview(uuid, slug, authorization, 'small');
   }
 
   protected async preview(
     uuid: string,
-    encFilename: string,
+    slug: string,
     authorization: string | undefined,
     variant: ThumbnailVariant,
   ) {
 
-    const file = await this.manager.reader.thumbnail(uuid, encFilename, variant, authorization);
+    const file = await this.manager.reader.thumbnail(uuid, slug, variant, authorization);
 
     if (Buffer.isBuffer(file)) {
       return new StreamableFile(file, { type: 'image/webp', disposition: 'inline' });
@@ -126,14 +126,14 @@ export abstract class TransferController {
     return this.manager.delete(uuid, authorization);
   }
 
-  @Delete(transferRoutes.upload + '/:uuid/:encFilename')
+  @Delete(transferRoutes.upload + '/:uuid/:slug')
   @HttpCode(204)
   deleteFile(
     @Param('uuid') uuid: string,
-    @Param('encFilename') encFilename: string,
+    @Param('slug') slug: string,
     @Headers('authorization') authorization?: string,
   ): Promise<void> {
 
-    return this.manager.delete(uuid, authorization, encFilename);
+    return this.manager.delete(uuid, authorization, slug);
   }
 }

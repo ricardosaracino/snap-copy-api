@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import request from 'supertest';
 import { createTestApp } from '../../test/create-test-app.js';
+import { encode } from '../../test/groups.js';
 import { manifestFixture } from '../../test/manifest.js';
 import { CleanupService } from '../cleanup.service.js';
 import { paths } from '../transfer/transfer-paths.js';
@@ -24,7 +25,7 @@ describe('Secure Transfer HTTP contract', () => {
   let standard: string;
   let server: Server;
   let uuid: string;
-  let encFilename: string;
+  let slug: string;
   let thumbnail: string;
   let listing: string;
   let transfer: string;
@@ -43,12 +44,12 @@ describe('Secure Transfer HTTP contract', () => {
     standard = join(root, 'standard');
     secure = join(root, 'secure');
     uuid = randomUUID();
-    encFilename = randomBytes(56).toString('base64url');
+    slug = randomBytes(56).toString('base64url');
     listing = '/secure/download/' + uuid;
     transfer = '/secure/transfer/' + uuid;
     upload = '/secure/upload/' + uuid;
-    download = listing + '/' + encFilename;
-    thumbnail = '/secure/thumbnail/' + uuid + '/' + encFilename;
+    download = listing + '/' + slug;
+    thumbnail = '/secure/thumbnail/' + uuid + '/' + slug;
     manifest = '/secure/manifest/' + uuid;
     await start();
   });
@@ -75,8 +76,8 @@ describe('Secure Transfer HTTP contract', () => {
     return request(server).put(manifest).set('Authorization', auth).send(details);
   }
 
-  function post(auth: string, bytes = randomBytes(41), token = encFilename) {
-    return request(server).post(upload).set('Authorization', auth).attach('file', bytes, token);
+  function post(auth: string, bytes = randomBytes(41), fileSlug = slug) {
+    return request(server).post(upload).set('Authorization', auth).attach('file', bytes, fileSlug);
   }
 
   it('accepts encrypted files before the manifest and restores them after a restart', async () => {
@@ -91,11 +92,11 @@ describe('Secure Transfer HTTP contract', () => {
     const original = randomBytes(50);
     const preview = randomBytes(41);
     clock.mockReturnValue(startTime + 10_000);
-    await post(auth, original).attach('thumbnail', preview, encFilename).expect(200);
+    await post(auth, original).attach('thumbnail', preview, slug).expect(200);
     expect(JSON.parse(await readFile(layout.record, 'utf8'))).toEqual({
       digest: access.digest, expiresAt: startTime + 10_000 + hour,
     });
-    expect((await readdir(layout.directory)).sort()).toEqual(['access.json', encFilename].sort());
+    expect((await readdir(layout.directory)).sort()).toEqual(['access.json', slug].sort());
     await request(server).get(manifest).expect(404);
 
     await app.close();
@@ -152,7 +153,7 @@ describe('Secure Transfer HTTP contract', () => {
     const original = randomBytes(41);
     const preview = randomBytes(101);
     const layout = paths(secure, uuid);
-    const folder = Buffer.from(uuid).toString('base64url');
+    const folder = encode(uuid);
     expect(layout.directory).toBe(join(secure, folder));
     await request(server).get(manifest).expect(404);
     await publish(auth).expect(201);
@@ -165,23 +166,23 @@ describe('Secure Transfer HTTP contract', () => {
     expect(details.body).toEqual(manifestFixture);
     expect(Number.isFinite(Date.parse(details.headers['transfer-expires-at']))).toBe(true);
     await request(server).get(listing).expect(200, { files: [] });
-    await post(auth, original).attach('thumbnail', preview, encFilename)
-      .expect(200, { encFilename, filename: encFilename });
+    const saved = await post(auth, original).attach('thumbnail', preview, slug).expect(200);
     expect((await readdir(secure)).sort()).toEqual(['.incoming', '.thumbs', folder].sort());
-    expect((await readdir(layout.directory)).sort()).toEqual(['access.json', 'manifest.json', encFilename].sort());
-    expect(original.equals(await readFile(join(layout.directory, encFilename)))).toBe(true);
-    expect(preview.equals(await readFile(join(layout.thumbs, encFilename, 'thumbnail.webp')))).toBe(true);
+    expect((await readdir(layout.directory)).sort()).toEqual(['access.json', 'manifest.json', slug].sort());
+    expect(original.equals(await readFile(join(layout.directory, slug)))).toBe(true);
+    expect(preview.equals(await readFile(join(layout.thumbs, slug, 'thumbnail.webp')))).toBe(true);
     expect(await readdir(layout.staging)).toEqual([]);
     const record = await readFile(layout.record, 'utf8');
     expect(record).not.toContain(auth.slice(7));
     expect(Object.keys(JSON.parse(record)).sort()).toEqual(['digest', 'expiresAt']);
-    const { mtimeMs } = await stat(join(layout.directory, encFilename));
+    const { mtimeMs } = await stat(join(layout.directory, slug));
     const expiresAt = new Date(Math.ceil(mtimeMs) + hour).toISOString();
+    expect(saved.body).toEqual({
+      slug, filename: slug, size: 41, expiresAt,
+      thumbnailUrl: thumbnail, thumbnailLargeUrl: null,
+    });
     await request(server).get(listing).expect('Cache-Control', 'no-store').expect(200, {
-      files: [{
-        encFilename, filename: encFilename, size: 41, expiresAt,
-        thumbnailUrl: thumbnail, thumbnailLargeUrl: null,
-      }],
+      files: [saved.body],
     });
     for (const [url, bytes] of [[download, original], [thumbnail, preview]] as const) {
       const response = await request(server).get(url).expect(200).expect('Content-Type', binary);
@@ -191,7 +192,7 @@ describe('Secure Transfer HTTP contract', () => {
     await app.close();
     await start();
     expect(original.equals((await request(server).get(download).expect(200)).body)).toBe(true);
-    await request(server).delete(upload + '/' + encFilename).set('Authorization', auth).expect(204);
+    await request(server).delete(upload + '/' + slug).set('Authorization', auth).expect(204);
     await request(server).get(download).expect(404);
     await request(server).get(thumbnail).expect(404);
     await request(server).get(listing).expect(200, { files: [] });
@@ -206,15 +207,15 @@ describe('Secure Transfer HTTP contract', () => {
   it('replaces a file by encoded name, clears an obsolete preview and preserves the manifest', async () => {
     const auth = await create();
     await publish(auth).expect(201);
-    await post(auth).attach('thumbnail', randomBytes(45), encFilename).expect(200);
+    await post(auth).attach('thumbnail', randomBytes(45), slug).expect(200);
     const replacement = randomBytes(123);
     await post(auth, replacement).expect(200);
-    await post(auth, replacement).expect(200);
+    const saved = await post(auth, replacement).expect(200);
     expect(replacement.equals((await request(server).get(download).expect(200)).body)).toBe(true);
     await request(server).get(thumbnail).expect(404);
     const response = await request(server).get(listing).expect(200);
-    expect(response.body.files).toHaveLength(1);
-    expect(response.body.files[0]).toMatchObject({ encFilename, size: 123, thumbnailUrl: null });
+    expect(response.body.files).toEqual([saved.body]);
+    expect(response.body.files[0]).toMatchObject({ slug, size: 123, thumbnailUrl: null });
     expect((await request(server).get(manifest).expect(200)).body).toEqual(manifestFixture);
   });
 
@@ -227,11 +228,11 @@ describe('Secure Transfer HTTP contract', () => {
     for (const wrong of [other, standardAuth, 'Bearer broken']) {
       await publish(wrong).expect(401);
       await post(wrong).expect(401);
-      await request(server).delete(upload + '/' + encFilename).set('Authorization', wrong).expect(401);
+      await request(server).delete(upload + '/' + slug).set('Authorization', wrong).expect(401);
       await request(server).delete(transfer).set('Authorization', wrong).expect(401);
     }
-    await request(server).post(upload).attach('file', randomBytes(41), encFilename).expect(401);
-    await request(server).delete(upload + '/' + encFilename).expect(401);
+    await request(server).post(upload).attach('file', randomBytes(41), slug).expect(401);
+    await request(server).delete(upload + '/' + slug).expect(401);
     await request(server).delete(transfer).expect(401)
       .expect('Cache-Control', 'no-store').expect('X-Content-Type-Options', 'nosniff');
     await request(server).post('/upload/' + uuid).set('Authorization', auth)
@@ -242,7 +243,7 @@ describe('Secure Transfer HTTP contract', () => {
       .attach('file', Buffer.from('plain'), 'sample').expect(200);
     const results = await request(server).get(listing).expect(200);
     expect(results.body.files).toHaveLength(1);
-    expect(results.body.files[0].encFilename).toBe(encFilename);
+    expect(results.body.files[0].slug).toBe(slug);
   });
 
   it('rejects invalid groups, unsafe names, plaintext fields and malformed uploads', async () => {
@@ -264,7 +265,7 @@ describe('Secure Transfer HTTP contract', () => {
     const auth = await create();
     await publish(auth).expect(201);
     await request(server).post(upload).type('json').send({ filename: 'private value' }).expect(415);
-    for (const name of ['access.json', 'manifest.json', randomUUID(), 'x'.repeat(256), encFilename + '=']) {
+    for (const name of ['access.json', 'manifest.json', randomUUID(), 'x'.repeat(256), slug + '=']) {
       await post(auth, randomBytes(41), name).expect(400);
       await request(server).get(listing + '/' + name).expect(400);
       await request(server).delete(upload + '/' + name).set('Authorization', auth).expect(400);
@@ -308,13 +309,13 @@ describe('Secure Transfer HTTP contract', () => {
   it.each([1, 40, 1_048_618])('stores and returns all %i preview bytes unchanged', async size => {
     const auth = await create();
     const bytes = randomBytes(size);
-    await post(auth).attach('thumbnail', bytes, encFilename).expect(200);
+    await post(auth).attach('thumbnail', bytes, slug).expect(200);
     const result = await request(server).get(listing).expect(200);
     expect(result.body.files[0].thumbnailUrl).toBe(thumbnail);
     const response = await request(server).get(thumbnail).expect(200)
       .expect('Content-Type', binary).expect('Content-Length', String(size));
     expect(bytes.equals(response.body)).toBe(true);
-    await request(server).delete(upload + '/' + encFilename).set('Authorization', auth).expect(204);
+    await request(server).delete(upload + '/' + slug).set('Authorization', auth).expect(204);
     expect(await readdir(paths(secure, uuid).staging)).toEqual([]);
     await request(server).get(listing).expect(200, { files: [] });
   });
@@ -352,7 +353,7 @@ describe('Secure Transfer HTTP contract', () => {
     client.on('error', () => undefined);
     try {
       client.write('--boundary\r\nContent-Disposition: form-data; name="file"; filename="' +
-        encFilename + '"\r\nContent-Type: application/octet-stream\r\n\r\n');
+        slug + '"\r\nContent-Type: application/octet-stream\r\n\r\n');
       client.write(randomBytes(4096));
       await vi.waitFor(async () => expect(await readdir(layout.staging)).toHaveLength(1));
       await request(server).get(download).expect(404);

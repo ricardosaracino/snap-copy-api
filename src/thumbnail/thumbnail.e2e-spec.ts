@@ -5,8 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import sharp from 'sharp';
 import request from 'supertest';
 import { createTestApp } from '../../test/create-test-app.js';
-import { groupId, otherId, sender } from '../../test/groups.js';
-import type { FileListItemDto } from '../common/file.dto.js';
+import { encode, groupId, listStandard, otherId, sender, uploadStandard } from '../../test/groups.js';
 import { ThumbnailService } from './thumbnail.service.js';
 
 describe('Standard thumbnails (e2e)', () => {
@@ -15,7 +14,7 @@ describe('Standard thumbnails (e2e)', () => {
   const uuid = groupId;
   const encodedUuid = encodeURIComponent(uuid);
   const filename = 'photo 📷.png';
-  const encFilename = Buffer.from(filename).toString('base64url');
+  const slug = encode(filename);
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'snap-copy-thumbnail-e2e-'));
@@ -29,19 +28,12 @@ describe('Standard thumbnails (e2e)', () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  async function upload(contents: Buffer) {
-    await request(app.getHttpServer())
-      .post(`/upload/${encodedUuid}`)
-      .set('Authorization', await sender(app, uuid))
-      .attach('file', contents, filename)
-      .expect(200, { encFilename, filename });
+  function upload(contents: Buffer) {
+    return uploadStandard(app, uuid, filename, contents);
   }
 
-  async function list(): Promise<FileListItemDto[]> {
-    const response = await request(app.getHttpServer())
-      .get(`/download/${encodedUuid}`)
-      .expect(200);
-    return (response.body as { files: FileListItemDto[] }).files;
+  function list() {
+    return listStandard(app, uuid);
   }
 
   function png(background: string) {
@@ -54,12 +46,17 @@ describe('Standard thumbnails (e2e)', () => {
 
   it('serves both stable WebP URLs without caching while preserving original bytes', async () => {
     const contents = await png('red');
-    await upload(contents);
+    const saved = await request(app.getHttpServer())
+      .post('/upload/' + uuid)
+      .set('Authorization', await sender(app, uuid))
+      .attach('file', contents, filename)
+      .expect(200);
     const renderer = vi.spyOn(app.get(ThumbnailService), 'render');
     const files = await list();
+    expect(files).toEqual([saved.body]);
     expect(files).toEqual([
       {
-        encFilename,
+        slug,
         filename,
         size: contents.length,
         expiresAt: expect.any(String),
@@ -69,10 +66,10 @@ describe('Standard thumbnails (e2e)', () => {
     ]);
     expect(renderer).not.toHaveBeenCalled();
     expect(files[0].thumbnailUrl).toBe(
-      `/thumbnail/${encodedUuid}/${encFilename}`,
+      `/thumbnail/${encodedUuid}/${slug}`,
     );
     expect(files[0].thumbnailLargeUrl).toBe(
-      `/thumbnail/large/${encodedUuid}/${encFilename}`,
+      `/thumbnail/large/${encodedUuid}/${slug}`,
     );
     for (const [url, width, height] of [
       [files[0].thumbnailUrl!, 256, 128],
@@ -106,23 +103,23 @@ describe('Standard thumbnails (e2e)', () => {
     }
     expect(renderer).not.toHaveBeenCalled();
     const original = await request(app.getHttpServer())
-      .get(`/download/${encodedUuid}/${encFilename}`)
+      .get(`/download/${encodedUuid}/${slug}`)
       .expect(200);
     expect(contents.equals(original.body)).toBe(true);
     expect(original.headers['content-disposition']).toContain(
       `filename*=UTF-8''${encodeURIComponent(filename)}`,
     );
     expect(
-      await readdir(join(root, Buffer.from(uuid).toString('base64url'))),
-    ).toEqual(['access.json', encFilename].sort());
+      await readdir(join(root, encode(uuid))),
+    ).toEqual(['access.json', slug].sort());
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
     expect(
       await readdir(
         join(
           root,
           '.thumbs',
-          Buffer.from(uuid).toString('base64url'),
-          encFilename,
+          encode(uuid),
+          slug,
         ),
       ),
     ).toEqual(['thumbnail-large.webp', 'thumbnail.webp']);
@@ -153,17 +150,17 @@ describe('Standard thumbnails (e2e)', () => {
       await upload(await png('green'));
       const url = (await list())[0][field]!;
       await request(app.getHttpServer())
-        .delete(`/upload/${encodedUuid}/${encFilename}`)
+        .delete(`/upload/${encodedUuid}/${slug}`)
         .set('Authorization', await sender(app, uuid))
         .expect(204);
       expect(await list()).toEqual([]);
       await request(app.getHttpServer()).get(url).expect(404);
       await request(app.getHttpServer())
-        .get(`/download/${encodedUuid}/${encFilename}`)
+        .get(`/download/${encodedUuid}/${slug}`)
         .expect(404);
       expect(
         await readdir(
-          join(root, '.thumbs', Buffer.from(uuid).toString('base64url')),
+          join(root, '.thumbs', encode(uuid)),
         ),
       ).toEqual([]);
     },
@@ -174,7 +171,7 @@ describe('Standard thumbnails (e2e)', () => {
     await upload(contents);
     expect(await list()).toEqual([
       {
-        encFilename,
+        slug,
         filename,
         size: contents.length,
         expiresAt: expect.any(String),
@@ -185,14 +182,14 @@ describe('Standard thumbnails (e2e)', () => {
     const renderer = vi.spyOn(app.get(ThumbnailService), 'render');
     for (const prefix of ['/thumbnail', '/thumbnail/large']) {
       await request(app.getHttpServer())
-        .get(`${prefix}/${encodedUuid}/${encFilename}`)
+        .get(`${prefix}/${encodedUuid}/${slug}`)
         .expect(404, {
           statusCode: 404,
           message: 'Thumbnail not found',
           error: 'Not Found',
         });
       await request(app.getHttpServer())
-        .get(`${prefix}/${otherId}/${encFilename}`)
+        .get(`${prefix}/${otherId}/${slug}`)
         .expect(404);
     }
     expect(renderer).not.toHaveBeenCalled();
@@ -211,8 +208,8 @@ describe('Standard thumbnails (e2e)', () => {
         join(
           root,
           '.thumbs',
-          Buffer.from(uuid).toString('base64url'),
-          encFilename,
+          encode(uuid),
+          slug,
           previewFilename,
         ),
       );
@@ -236,14 +233,14 @@ describe('Standard thumbnails (e2e)', () => {
     '../outside',
     '..\\outside',
   ])(
-    'rejects malformed encFilename %j before accessing storage',
-    async (encFilename) => {
+    'rejects malformed slug %j before accessing storage',
+    async (slug) => {
       for (const prefix of ['/thumbnail', '/thumbnail/large']) {
         await request(app.getHttpServer())
-          .get(`${prefix}/${groupId}/${encodeURIComponent(encFilename)}`)
+          .get(`${prefix}/${groupId}/${encodeURIComponent(slug)}`)
           .expect(400, {
             statusCode: 400,
-            message: 'Invalid Base64URL encFilename',
+            message: 'Invalid Base64URL slug',
             error: 'Bad Request',
           });
       }

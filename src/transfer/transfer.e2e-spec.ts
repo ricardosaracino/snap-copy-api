@@ -10,6 +10,7 @@ import { buffer } from 'node:stream/consumers';
 import sharp from 'sharp';
 import request from 'supertest';
 import { createTestApp } from '../../test/create-test-app.js';
+import { encode } from '../../test/groups.js';
 import { manifestFixture } from '../../test/manifest.js';
 import { CleanupService } from '../cleanup.service.js';
 import { minimumEncryptedBytes } from '../secure/secure-files.js';
@@ -83,11 +84,11 @@ describe('Shared transfer rules', () => {
   }
 
   async function uploadWithPreview(mode: string, auth: string, filename = 'photo.png') {
-    const token = encrypted();
+    const slug = encrypted();
     const response = mode
-      ? await upload(mode, auth, randomBytes(41), token).attach('thumbnail', randomBytes(41), token).expect(200)
+      ? await upload(mode, auth, randomBytes(41), slug).attach('thumbnail', randomBytes(41), slug).expect(200)
       : await upload(mode, auth, await image(), filename).expect(200);
-    return response.body.encFilename as string;
+    return response.body.slug as string;
   }
 
   it('publishes only the effective public settings with no credentials or transfer state', async () => {
@@ -141,7 +142,7 @@ describe('Shared transfer rules', () => {
     const read = async () => JSON.parse(await readFile(record, 'utf8'));
     const original = await read();
     const filename = mode ? encrypted() : 'sample.txt';
-    const encFilename = mode ? filename : Buffer.from(filename).toString('base64url');
+    const slug = mode ? filename : encode(filename);
     const send = (token: string) => upload(mode, token, randomBytes(50), filename);
 
     clock.mockReturnValue(startTime + 10_000);
@@ -171,10 +172,10 @@ describe('Shared transfer rules', () => {
     clock.mockReturnValue(original.expiresAt);
     await remove(old).expect(404);
     expect(await read()).toEqual(renewed);
-    await request(server).get(listing + '/' + encFilename).set('Authorization', auth).expect(200);
+    await request(server).get(listing + '/' + slug).set('Authorization', auth).expect(200);
     expect((await read()).expiresAt).toBe(startTime + 2 * hour);
     clock.mockReturnValue(startTime + hour + 10_000);
-    await remove(encFilename).expect(204);
+    await remove(slug).expect(204);
     const deadline = Date.now() + hour;
     expect((await read()).expiresAt).toBe(deadline);
     clock.mockReturnValue(deadline);
@@ -203,7 +204,7 @@ describe('Shared transfer rules', () => {
       .expect(200).expect('Transfer-Expires-At', new Date(Date.now() + hour).toISOString());
     clock.mockReturnValue(startTime + 20_000);
     const renewed = new Date(Date.now() + hour).toISOString();
-    await request(server).delete(mode + '/upload/' + uuid + '/' + uploaded.body.encFilename)
+    await request(server).delete(mode + '/upload/' + uuid + '/' + uploaded.body.slug)
       .set('Authorization', auth).expect(204).expect('Transfer-Expires-At', renewed);
     clock.mockReturnValue(startTime + hour);
     await request(server).head(url).expect(204).expect('Transfer-Expires-At', renewed);
@@ -275,7 +276,7 @@ describe('Shared transfer rules', () => {
     await start();
     const auth = await create(mode);
     const uploaded = await upload(mode, auth, Buffer.alloc(mode ? 41 : 0), mode ? encrypted() : 'empty').expect(200);
-    const name = uploaded.body.encFilename;
+    const name = uploaded.body.slug;
     const preview = mode + '/thumbnail/' + uuid + '/' + name;
     const missing = { statusCode: 404, message: 'Thumbnail not found', error: 'Not Found' };
     await request(server).get(preview).expect(404, missing);
@@ -293,7 +294,7 @@ describe('Shared transfer rules', () => {
       upload(secure, auth, file, name).attach('thumbnail', thumbnail, name).expect(200);
     const noPreview = async (bytes: Buffer) => {
       const list = await request(server).get('/secure/download/' + uuid).expect(200);
-      expect(list.body.files).toEqual([expect.objectContaining({ encFilename: name, thumbnailUrl: null })]);
+      expect(list.body.files).toEqual([expect.objectContaining({ slug: name, thumbnailUrl: null })]);
       const file = await request(server).get('/secure/download/' + uuid + '/' + name).expect(200);
       expect(bytes.equals(file.body)).toBe(true);
       await request(server).get('/secure/thumbnail/' + uuid + '/' + name).expect(404);
@@ -339,7 +340,7 @@ describe('Shared transfer rules', () => {
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     await writeFile(preview, Buffer.alloc(0));
     const list = await request(server).get('/secure/download/' + uuid).expect(200);
-    expect(list.body.files).toEqual([expect.objectContaining({ encFilename: name, thumbnailUrl: null })]);
+    expect(list.body.files).toEqual([expect.objectContaining({ slug: name, thumbnailUrl: null })]);
     await request(server).get('/secure/download/' + uuid + '/' + name).expect(200);
     await request(server).get('/secure/thumbnail/' + uuid + '/' + name).set('Authorization', auth)
       .expect(404, { statusCode: 404, message: 'Thumbnail not found', error: 'Not Found' });
@@ -368,7 +369,7 @@ describe('Shared transfer rules', () => {
     const initial = await readFile(record, 'utf8');
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     const list = await request(server).get('/secure/download/' + uuid).expect(200);
-    expect(list.body.files).toEqual([expect.objectContaining({ encFilename: good, size: 41 })]);
+    expect(list.body.files).toEqual([expect.objectContaining({ slug: good, size: 41 })]);
     for (const route of ['/secure/download/', '/secure/thumbnail/']) {
       await request(server).get(route + uuid + '/' + damaged).set('Authorization', auth).expect(404);
       await request(server).get(route + uuid + '/' + good).expect(200);
@@ -413,15 +414,15 @@ describe('Shared transfer rules', () => {
     const status = mode + '/transfer/' + uuid;
     const post = mode + '/upload/' + uuid;
     const name = mode ? encrypted() : 'missing';
-    const token = mode ? name : Buffer.from(name).toString('base64url');
+    const slug = mode ? name : encode(name);
     clock.mockReturnValue(startTime + 60_000);
     await upload(mode, auth, Buffer.alloc(100), name).expect(413);
     await request(server).post(post).set('Authorization', auth).field('unexpected', 'value').expect(400);
     await request(server).post(post).set('Authorization', auth)
       .set('Content-Type', 'multipart/form-data; boundary=empty').send('--empty--\r\n').expect(400);
-    await request(server).delete(post + '/' + token).set('Authorization', auth).expect(404);
+    await request(server).delete(post + '/' + slug).set('Authorization', auth).expect(404);
     for (const route of ['/download/', '/thumbnail/']) {
-      await request(server).get(mode + route + uuid + '/' + token).set('Authorization', auth).expect(404);
+      await request(server).get(mode + route + uuid + '/' + slug).set('Authorization', auth).expect(404);
     }
     expect(await readFile(record, 'utf8')).toBe(initial);
     await request(server).head(status).expect(204).expect('Transfer-Expires-At', expected);
@@ -566,7 +567,7 @@ describe('Shared transfer rules', () => {
     expect(rejection.body.code).toBe('TRANSFER_TOO_LARGE');
     clock.mockReturnValue(Date.now() + 60_000);
     await upload(mode, auth, bytes, next).expect(200);
-    expect(await readdir(layout(mode).directory)).not.toContain(old.body.encFilename);
+    expect(await readdir(layout(mode).directory)).not.toContain(old.body.slug);
     expect(transfers.limits.budget.used).toBe(await diskBytes(root));
   });
 
@@ -604,7 +605,7 @@ describe('Shared transfer rules', () => {
     const listing = await request(server).get(list).expect(200).expect('Transfer-Expires-At', expected);
     expect(listing.body.files[0].expiresAt).toBe(expected);
     clock.mockReturnValue(deadline - 1);
-    const opened = await manager.reader.download(uuid, result.encFilename);
+    const opened = await manager.reader.download(uuid, result.slug);
     clock.mockReturnValue(deadline);
     await request(server).get(list).expect(404);
     expect(bytes.equals(await buffer(opened.stream))).toBe(true);
@@ -639,7 +640,7 @@ describe('Shared transfer rules', () => {
     const auth = await create(mode);
     const listing = mode + '/download/' + uuid;
     const filename = mode ? encrypted() : 'linked.txt';
-    const name = mode ? filename : Buffer.from(filename).toString('base64url');
+    const name = mode ? filename : encode(filename);
     const link = join(layout(mode).directory, name);
     const target = join(root, 'outside');
     const contents = randomBytes(55);
@@ -797,7 +798,7 @@ describe('Shared transfer rules', () => {
     await upload(mode, auth, Buffer.alloc(limit - 1), name).expect(200);
     const tooMany = await upload(mode, auth, Buffer.alloc(limit), next).expect(413);
     expect(tooMany.body.code).toBe('FILE_COUNT_EXCEEDED');
-    await request(server).delete(mode + '/upload/' + uuid + '/' + response.body.encFilename)
+    await request(server).delete(mode + '/upload/' + uuid + '/' + response.body.slug)
       .set('Authorization', auth).expect(204);
     await upload(mode, auth, Buffer.alloc(limit), next).expect(200);
     expect(transfers.limits.budget.used).toBe(await diskBytes(root));
@@ -814,15 +815,21 @@ describe('Shared transfer rules', () => {
       pending.attach('thumbnail', randomBytes(41), name);
     }
     const uploaded = await pending.expect(200);
+    const slug = mode ? name : encode(name);
+    expect(uploaded.body.slug).toBe(slug);
     await app.close();
     await start({ MAX_FILE_BYTES: photo.length - 1 });
     await upload(mode, auth, bytes, name).expect(413);
     const list = mode + '/download/' + uuid;
     const listing = await request(server).get(list).expect(200);
-    expect(listing.body.files[0].size).toBe(bytes.length);
-    const file = await request(server).get(list + '/' + uploaded.body.encFilename).expect(200);
+    expect(listing.body.files).toEqual([uploaded.body]);
+    expect(uploaded.body.size).toBe(bytes.length);
+    const file = await request(server).get(list + '/' + slug).expect(200);
     expect(bytes.equals(file.body)).toBe(true);
-    await request(server).get(mode + '/thumbnail/' + uuid + '/' + uploaded.body.encFilename).expect(200);
+    await request(server).get(mode + '/thumbnail/' + uuid + '/' + slug).expect(200);
+    await request(server).delete(mode + '/upload/' + uuid + '/' + slug)
+      .set('Authorization', auth).expect(204);
+    await request(server).get(list + '/' + slug).expect(404);
   });
 
   it('includes both generated previews in the Standard transfer size limit', async () => {
@@ -843,11 +850,11 @@ describe('Shared transfer rules', () => {
     if (first) {
       await publish().expect(201);
     }
-    const token = encrypted();
-    await upload(secure, secureAuth, Buffer.alloc(44), token)
-      .attach('thumbnail', Buffer.alloc(41), token).expect(413);
-    await upload(secure, secureAuth, Buffer.alloc(43), token)
-      .attach('thumbnail', Buffer.alloc(41), token).expect(200);
+    const slug = encrypted();
+    await upload(secure, secureAuth, Buffer.alloc(44), slug)
+      .attach('thumbnail', Buffer.alloc(41), slug).expect(413);
+    await upload(secure, secureAuth, Buffer.alloc(43), slug)
+      .attach('thumbnail', Buffer.alloc(41), slug).expect(200);
     await publish().expect(first ? 204 : 201);
     expect(transfers.limits.budget.reserved).toBe(0);
     expect(transfers.limits.budget.used).toBe(await diskBytes(root));

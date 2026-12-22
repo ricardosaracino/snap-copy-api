@@ -5,7 +5,6 @@ import {
   ConcurrentUploadLimitException,
   StorageFullException,
 } from '../common/upload-errors.js';
-import { uploadRetentionMs } from '../common/upload-retention.js';
 import { encryptedFileLimit } from '../secure/secure-files.js';
 
 const GIBIBYTE = 1024 ** 3;
@@ -30,7 +29,7 @@ function positive(config: ConfigService, key: string, fallback: number): number 
 }
 
 // Both storage roots share this counter. Reserve each chunk before writing it.
-export class StorageBudget {
+class StorageBudget {
 
   used = 0;
 
@@ -81,7 +80,14 @@ export class TransferLimits {
 
   constructor(config: ConfigService) {
 
-    this.retention = uploadRetentionMs(config);
+    this.retention = positive(config, 'UPLOAD_RETENTION_MINUTES', 60) * 60_000;
+
+    if (!Number.isFinite(new Date(Date.now() + this.retention).getTime())) {
+      throw new Error(
+        'UPLOAD_RETENTION_MINUTES must be a positive integer with a valid expiry date',
+      );
+    }
+
     this.fileBytes = positive(config, 'MAX_FILE_BYTES', 100_000_000);
     this.encryptedBytes = encryptedFileLimit(this.fileBytes);
 

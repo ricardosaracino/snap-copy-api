@@ -13,17 +13,22 @@ Standard adds a route for large previews. Dashed arrows show how Secure reads an
 
 ```mermaid
 flowchart TD
+  EnvironmentController --> TransferService
   CleanupService --> TransferService
   StandardController -->|extends| shared["TransferController (abstract)"]
   SecureController -->|extends| shared
   SecureController -.->|Manifests| SecureService
   MailController --> MailService
-  TransferService -->|Creates one per mode| TransferManager
+  TransferService --> TransferLimits
+  TransferService -->|Creates| TransferStorage
+  TransferService -->|Creates| TransferManager
   shared --> TransferManager
   SecureService -.-> TransferManager
+  TransferManager --> TransferStorage
   TransferManager --> TransferReader
   TransferManager --> StagedUpload
-  TransferManager --> TransferStorage
+  TransferManager -->|Saved file| item["fileResponse"]
+  TransferReader -->|Listed files| item
   TransferManager -->|Standard previews| ThumbnailService
   TransferStorage --> TransferLimits
   TransferLimits --> StorageBudget
@@ -32,7 +37,13 @@ flowchart TD
 
 [`TransferService`](./src/transfer/transfer.service.ts) creates a `TransferManager` and a `TransferStorage` for each mode.
 Both modes share one [`TransferLimits`](./src/transfer/transfer-limits.ts) instance that tracks active transfers,
-concurrent uploads and the storage budget. [`CleanupService`](./src/cleanup.service.ts) calls `cleanup()` on both managers every minute.
+concurrent uploads and the storage budget. [`EnvironmentController`](./src/transfer/environment.controller.ts)
+reads the [public settings](#public-environment) from that instance.
+[`CleanupService`](./src/cleanup.service.ts) calls `cleanup()` on both managers every minute.
+
+Both upload handlers return the saved file's metadata. The manager builds that response
+during publication without listing the transfer. The reader uses the same
+[`fileResponse`](./src/common/file-list.ts) helper for each file in a recipient's listing.
 
 ## Local development
 
@@ -54,7 +65,7 @@ npm run start:dev
 
 ### Try a Standard transfer
 
-In a second terminal at the repository root, create a disposable transfer, upload `LICENSE`, list and download the file, then delete the transfer. Run one of the following examples. Both use a fresh UUID and keep the sender token out of the output.
+In a second terminal at the repository root, create a disposable transfer, upload `LICENSE`, download the file as a recipient, then delete the transfer. Run one of the following examples. Both use a fresh UUID and keep the sender token out of the output.
 
 **Bash**
 
@@ -65,9 +76,10 @@ In a second terminal at the repository root, create a disposable transfer, uploa
   uuid=$(node -p 'crypto.randomUUID()')
   token=$(curl -fsS -X PUT "$api/transfer/$uuid" |
     node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).writeToken')
-  curl -fsS -H "Authorization: Bearer $token" -F "file=@LICENSE" "$api/upload/$uuid"
-  curl -fsS "$api/download/$uuid"
-  curl -fsS "$api/download/$uuid/TElDRU5TRQ" | cmp - LICENSE
+  file=$(curl -fsS -H "Authorization: Bearer $token" -F "file=@LICENSE" "$api/upload/$uuid")
+  printf '%s\n' "$file"
+  slug=$(node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).slug' <<< "$file")
+  curl -fsS "$api/download/$uuid/$slug" | cmp - LICENSE
   curl -fsS -X DELETE -H "Authorization: Bearer $token" "$api/transfer/$uuid"
 )
 ```
@@ -83,14 +95,14 @@ In a second terminal at the repository root, create a disposable transfer, uploa
   $auth = "Bearer $($grant.writeToken)"
   $file = curl.exe -fsS -H "Authorization: $auth" -F "file=@LICENSE" "$api/upload/$uuid" | ConvertFrom-Json
   if ($LASTEXITCODE -ne 0) { throw 'Upload failed' }
-  (Invoke-RestMethod -Uri "$api/download/$uuid").files
-  curl.exe -fsS "$api/download/$uuid/$($file.encFilename)"
+  $file
+  curl.exe -fsS "$api/download/$uuid/$($file.slug)"
   if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
   Invoke-RestMethod -Method Delete -Uri "$api/transfer/$uuid" -Headers @{ Authorization = $auth }
 }
 ```
 
-The listing should contain one file named `LICENSE` with `encFilename` set to `TElDRU5TRQ`. Bash compares the download with the original. PowerShell prints the license text. Deleting the transfer returns HTTP `204` with no body.
+The upload response should identify `LICENSE` with `slug` set to `TElDRU5TRQ`. Bash compares the download with the original. PowerShell prints the license text. Deleting the transfer returns HTTP `204` with no body.
 
 ## Configuration
 
@@ -115,7 +127,10 @@ The app loads settings through `@nestjs/config`. Values from the process environ
 | `MAIL_TO`                  | Required                    | One support email address to receive messages.                                                                    |
 | `MAIL_SUBJECT`             | `Snap Copy support request` | Subject used for every email. It can't be blank or contain line breaks or NUL characters.                         |
 
-All transfer limits must be positive integers. Set `MAX_STORAGE_BYTES` to change the shared storage budget from its default of 10 GiB.
+Use positive whole numbers written in decimal digits for all transfer limits, including
+`UPLOAD_RETENTION_MINUTES`. For example, set it to `60` for one hour. Startup rejects fractions,
+hexadecimal values and scientific notation. Set `MAX_STORAGE_BYTES` to change the shared storage
+budget from its default of 10 GiB.
 
 Startup validates the port, mail settings, transfer limits and retention period locally. The retention period must fit a valid expiry date. Mailtrap checks the token when you send a message. Keep `.env` out of version control.
 
@@ -137,8 +152,9 @@ Use [openapi.yaml](./openapi.yaml) to generate a client or look up request and e
 
 ### Public environment
 
-`GET /environment` (public URL `/api/v2/environment`) requires no credentials or body. It returns
-HTTP 200 with `Cache-Control: no-store` and exactly four values from the active transfer settings.
+The `getEnvironment` operation uses `GET /environment` (public URL `/api/v2/environment`).
+It requires no credentials and accepts no body. It returns HTTP 200 with `Cache-Control: no-store`
+and exactly four values from the active transfer settings.
 For example, the default configuration returns the following JSON.
 
 ```json
@@ -150,9 +166,9 @@ For example, the default configuration returns the following JSON.
 }
 ```
 
-Both sharing modes use the same original file size limit before encryption. Clients can skip
-an individual file that cannot fit and use the settings to explain errors. The API still
-checks every request. Never serialize the full process environment, storage paths, credentials,
+Both sharing modes use the same original file size limit before encryption. Clients can use
+the settings to explain errors. The API enforces the limits on every request and accounts
+for Secure encryption overhead. Never serialize the full process environment, storage paths, credentials,
 server capacity or usage in this response.
 
 ### Sender permissions
@@ -169,7 +185,7 @@ Failed requests, anonymous reads and transfer status checks leave the deadline u
 
 Both modes validate the request body type before authentication. Uploads require `multipart/form-data` without `Content-Encoding`. Other upload types and encoded request bodies return `415`. Once authenticated, a malformed multipart upload or missing file field returns `400`. Transfer creation, reads, status checks and deletions require an empty body.
 
-After authentication, both modes check the whole request's `Content-Length` and count incoming bytes. Standard allows the original file limit plus 64 KiB for multipart framing. Secure allows the transfer limit plus the same framing allowance because the request can include a preview. Available storage can lower the payload allowance. The API also checks each part, the combined bytes and the staged files before publication. The framing allowance never increases the file or storage limits.
+After authentication, both modes check the whole request's `Content-Length` and count incoming bytes. Standard uses the smaller of the file and transfer limits. Secure uses the transfer limit because the request can include a preview. Both modes cap the payload at the available storage and allow an additional 64 KiB for multipart framing. The API also checks each part, the combined bytes and the staged files before publication. The framing allowance never increases the file or storage limits.
 
 When the API detects an oversized upload, it stops processing the file, releases the upload slot and sends `413`. It discards additional bytes so the connection can deliver the error. A browser may finish sending the request before it reports the status to the app. Handle `413` without an automatic retry.
 
@@ -193,7 +209,7 @@ Upload requests need a transfer UUID. Both `POST /upload` and `POST /secure/uplo
 
 ### Transfer and file deadlines
 
-Successful creation, upload, file deletion, manifest, listing, download and preview responses include `Transfer-Expires-At`, the current transfer deadline in ISO 8601 UTC. Whole-transfer deletion leaves no deadline. Each file in a listing has its own fixed `expiresAt`. Listings omit files that expire while the API checks preview availability. Adding another file extends transfer access without extending earlier files.
+Successful creation, upload, file deletion, manifest, listing, download and preview responses include `Transfer-Expires-At`, the current transfer deadline in ISO 8601 UTC. Whole-transfer deletion leaves no deadline. Each upload response and the corresponding listing entry share the same fixed file deadline in `expiresAt`. Listings omit files that expire while the API checks preview availability. Adding another file extends transfer access without extending earlier files.
 
 At the last known transfer deadline, check `HEAD /transfer/:uuid` or `HEAD /secure/transfer/:uuid` without a token. A `204` reports the current deadline in `Transfer-Expires-At`. A `404` means the transfer is unavailable. These checks never renew access, even if a client includes a sender token. They do not list files or require a Secure manifest.
 
@@ -209,26 +225,26 @@ Both modes share 16 upload slots, 10,000 transfer slots and 10 GiB of storage by
 
 ### Standard transfers and support
 
-| Operation           | Request                                   | Success                                   |
-|---------------------|-------------------------------------------|-------------------------------------------|
-| `createTransfer`    | `PUT /transfer/:uuid`                     | `201` with `{ expiresAt, writeToken }`.   |
-| `checkTransfer`     | `HEAD /transfer/:uuid`                    | `204` with `Transfer-Expires-At`.         |
-| `uploadFile`        | `POST /upload/:uuid`                      | `200` with `{ encFilename, filename }`.   |
-| `listFiles`         | `GET /download/:uuid`                     | `200` with `{ files: [...] }`.            |
-| `downloadFile`      | `GET /download/:uuid/:encFilename`        | `200` with the original file bytes.       |
-| `getThumbnail`      | `GET /thumbnail/:uuid/:encFilename`       | `200` with a WebP image.                  |
-| `getLargeThumbnail` | `GET /thumbnail/large/:uuid/:encFilename` | `200` with a larger WebP image.           |
-| `deleteFile`        | `DELETE /upload/:uuid/:encFilename`       | `204` with no response body.              |
-| `deleteTransfer`    | `DELETE /transfer/:uuid`                  | `204` after deleting the entire transfer. |
-| `sendSupportEmail`  | `POST /mail`                              | `200` with `{ sent: true }`.              |
+| Operation           | Request                            | Success                                   |
+|---------------------|------------------------------------|-------------------------------------------|
+| `createTransfer`    | `PUT /transfer/:uuid`              | `201` with `{ expiresAt, writeToken }`.   |
+| `checkTransfer`     | `HEAD /transfer/:uuid`             | `204` with `Transfer-Expires-At`.         |
+| `uploadFile`        | `POST /upload/:uuid`               | `200` with the saved file's metadata.     |
+| `listFiles`         | `GET /download/:uuid`              | `200` with `{ files: [...] }`.            |
+| `downloadFile`      | `GET /download/:uuid/:slug`        | `200` with the original file bytes.       |
+| `getThumbnail`      | `GET /thumbnail/:uuid/:slug`       | `200` with a WebP image.                  |
+| `getLargeThumbnail` | `GET /thumbnail/large/:uuid/:slug` | `200` with a larger WebP image.           |
+| `deleteFile`        | `DELETE /upload/:uuid/:slug`       | `204` with no response body.              |
+| `deleteTransfer`    | `DELETE /transfer/:uuid`           | `204` after deleting the entire transfer. |
+| `sendSupportEmail`  | `POST /mail`                       | `200` with `{ sent: true }`.              |
 
 - Reuse the UUID from creation in each request path. The API encodes it on disk.
 - `filename` is the display name, including the extension. Standard listings and download attachments use the last filename component after either `/` or `\`. A name with no usable component, such as `.` or `..`, appears as `download`.
-- `encFilename` is the token returned by upload or list. Pass it unchanged when downloading, previewing, or deleting a file.
+- `slug` is the file identifier returned by uploads and listings. Pass it unchanged when downloading, previewing or deleting a file. In Standard it encodes the original filename as unpadded Base64URL. In Secure it is the encrypted filename supplied by the sender.
 
 A standard filename must fit in **191 UTF-8 bytes**, including the extension. This keeps each encoded path component within 255 characters. Multibyte characters use more than one byte. An oversized name returns `400` and the server discards the staged upload.
 
-Error responses are JSON with `statusCode`, a string `message`, and an `error` label when available. An invalid `encFilename` returns `400` with `Invalid Base64URL encFilename`. Missing original files and thumbnails return `404`. If a staged file disappears during media processing or publication, the upload also returns `404`.
+Error responses are JSON with `statusCode`, a string `message`, and an `error` label when available. An invalid `slug` returns `400` with `Invalid Base64URL slug`. Missing original files and thumbnails return `404`. If a staged file disappears during media processing or publication, the upload also returns `404`.
 
 ### Upload
 
@@ -244,16 +260,23 @@ curl "$api/upload/$uuid" -H "Authorization: Bearer $writeToken" -F "file=@./repo
 
 ```json
 {
-  "encFilename": "cmVwb3J0LnBkZg",
-  "filename": "report.pdf"
+  "slug": "cmVwb3J0LnBkZg",
+  "filename": "report.pdf",
+  "size": 16384,
+  "expiresAt": "2026-12-15T15:00:00.000Z",
+  "thumbnailUrl": null,
+  "thumbnailLargeUrl": null
 }
 ```
+
+The response is one `FileResponse`. A recipient's `ListFilesResponse` contains an array of those objects in `files`.
+The sender can display the file's expiration immediately without a separate listing request.
 
 Uploading a file with the same name and UUID replaces the original and both previews. The app keeps the file's contents unchanged and accepts empty files too. It returns `200` once the file is saved and thumbnail processing has finished. A multipart request without the `file` field returns `400`.
 
 ### List and download files
 
-List files for the same identifier.
+Recipients can list the available files for the same identifier.
 
 ```bash
 curl "$api/download/$uuid"
@@ -263,7 +286,7 @@ curl "$api/download/$uuid"
 {
   "files": [
     {
-      "encFilename": "cmVwb3J0LnBkZg",
+      "slug": "cmVwb3J0LnBkZg",
       "filename": "report.pdf",
       "size": 16384,
       "expiresAt": "2026-12-15T15:00:00.000Z",
@@ -274,7 +297,7 @@ curl "$api/download/$uuid"
 }
 ```
 
-Files are listed by upload completion time, oldest first, with `encFilename` breaking ties. Replacing a file gives the replacement its own completion time and deadline.
+Files are listed by upload completion time, oldest first, with `slug` breaking ties. Replacing a file gives the replacement its own completion time and deadline.
 
 `expiresAt` is the upload completion time plus `UPLOAD_RETENTION_MINUTES` (60 minutes by default), in ISO 8601 UTC. At that instant, the API omits the file from new listings and returns `404` for new downloads, previews and single-file deletions, even before [cleanup](#storage-and-cleanup). A failed deletion leaves sender access unchanged. Open downloads can finish.
 
@@ -282,13 +305,13 @@ The list includes only regular files with valid encoded names. An active transfe
 
 `size` is the original file's current size in bytes, or `0` for an empty file. The API omits missing and linked originals. Each preview URL is `null` if that variant is missing, empty, linked or a directory. The other variant can still be available.
 
-Use the file's token to download it.
+Pass the file’s `slug` unchanged to download it. The sharing link is enough for read access.
 
 ```bash
 curl -OJ "$api/download/$uuid/cmVwb3J0LnBkZg"
 ```
 
-The API streams the file as `application/octet-stream`. The response includes its size in `Content-Length` and the same display name as the listing in `Content-Disposition`, with support for Unicode filenames. You can download each file in a separate request. If the file is missing or the token points to a link or folder, the API returns `404`.
+The API streams the file as `application/octet-stream`. The response includes its size in `Content-Length` and the same display name as the listing in `Content-Disposition`, with support for Unicode filenames. You can download each file in a separate request. If the file is missing or the slug points to a link or folder, the API returns `404`.
 
 ### Thumbnails
 
@@ -307,13 +330,13 @@ Previews are served inline as `image/webp` with `Cache-Control: no-store`. The U
 
 ### Delete a file
 
-Send the original UUID and the file's `encFilename` without a request body.
+Send the original UUID and the file's `slug` without a request body.
 
 ```bash
 curl -X DELETE "$api/upload/$uuid/cmVwb3J0LnBkZg" -H "Authorization: Bearer $writeToken"
 ```
 
-On success, the API returns `204` and removes the file and both previews. The UUID folder and other files stay in place. To revoke the link and delete everything at once, send the same bearer token to `DELETE /transfer/:uuid`. Single-file deletion returns `404` if the file is missing, has already been deleted, or the token points to a folder.
+On success, the API returns `204` and removes the file and both previews. The UUID folder and other files stay in place. To revoke the link and delete everything at once, send the same bearer token to `DELETE /transfer/:uuid`. Single-file deletion returns `404` if the file is missing, has already been deleted, or the slug points to a folder.
 
 ### Support email
 
@@ -353,18 +376,18 @@ The key entered in the UI is `userSecret`. The browser uses it to derive a `wrap
 
 ### Secure API operations
 
-| Operation                | Request                                    | Success                                                      |
-|--------------------------|--------------------------------------------|--------------------------------------------------------------|
-| `createSecureTransfer`   | `PUT /secure/transfer/:uuid`               | `201` with `{ expiresAt, writeToken }`.                      |
-| `checkSecureTransfer`    | `HEAD /secure/transfer/:uuid`              | `204` with `Transfer-Expires-At`.                            |
-| `publishSecureManifest`  | `PUT /secure/manifest/:uuid`               | `201` for the JSON manifest or `204` for an identical retry. |
-| `uploadSecureFile`       | `POST /secure/upload/:uuid`                | `200` with the encrypted name in both filename fields.       |
-| `downloadSecureManifest` | `GET /secure/manifest/:uuid`               | `200` with the JSON manifest and `Transfer-Expires-At`.      |
-| `listSecureFiles`        | `GET /secure/download/:uuid`               | `200` with `{ files: [...] }` in the standard listing shape. |
-| `downloadSecureFile`     | `GET /secure/download/:uuid/:encFilename`  | `200` with encrypted bytes.                                  |
-| `getSecureThumbnail`     | `GET /secure/thumbnail/:uuid/:encFilename` | `200` with the encrypted preview.                            |
-| `deleteSecureFile`       | `DELETE /secure/upload/:uuid/:encFilename` | `204` after deleting the file and its preview.               |
-| `deleteSecureTransfer`   | `DELETE /secure/transfer/:uuid`            | `204` after revoking the token and removing the transfer.    |
+| Operation                | Request                             | Success                                                      |
+|--------------------------|-------------------------------------|--------------------------------------------------------------|
+| `createSecureTransfer`   | `PUT /secure/transfer/:uuid`        | `201` with `{ expiresAt, writeToken }`.                      |
+| `checkSecureTransfer`    | `HEAD /secure/transfer/:uuid`       | `204` with `Transfer-Expires-At`.                            |
+| `publishSecureManifest`  | `PUT /secure/manifest/:uuid`        | `201` for the JSON manifest or `204` for an identical retry. |
+| `uploadSecureFile`       | `POST /secure/upload/:uuid`         | `200` with the saved encrypted file's metadata.              |
+| `downloadSecureManifest` | `GET /secure/manifest/:uuid`        | `200` with the JSON manifest and `Transfer-Expires-At`.      |
+| `listSecureFiles`        | `GET /secure/download/:uuid`        | `200` with `{ files: [...] }` in the standard listing shape. |
+| `downloadSecureFile`     | `GET /secure/download/:uuid/:slug`  | `200` with encrypted bytes.                                  |
+| `getSecureThumbnail`     | `GET /secure/thumbnail/:uuid/:slug` | `200` with the encrypted preview.                            |
+| `deleteSecureFile`       | `DELETE /secure/upload/:uuid/:slug` | `204` after deleting the file and its preview.               |
+| `deleteSecureTransfer`   | `DELETE /secure/transfer/:uuid`     | `204` after revoking the token and removing the transfer.    |
 
 The browser prepares the key locally. On the first upload, `PUT /secure/transfer/:uuid` creates the transfer directory and its `access.json` and starts the expiry timer. With the returned token, the browser sends `PUT /secure/manifest/:uuid` and `POST /secure/upload/:uuid` in parallel. Either request can finish first.
 
@@ -391,8 +414,9 @@ Publish `manifest.json` once as `application/json`. Requests must be uncompresse
 Encode the 16-byte salt, 24-byte nonce and 48-byte wrapped transfer key as unpadded Base64URL. Generate a fresh salt, nonce and transfer key for each transfer. The API rejects extra fields, including file lists and sender credentials. Retrying with the same values in a different order returns `204`. Changing any value after publication returns `409` for an otherwise valid manifest.
 
 Send multipart `file` and optional `thumbnail` with the same encrypted filename. Reuse that name for retries and deletions. A secure filename can contain up to 151 UTF-8 bytes before encryption.
+The upload returns one listing entry with the encrypted name in both `slug` and `filename`, the stored ciphertext size, the file's `expiresAt` and the encrypted preview path if present. `thumbnailLargeUrl` is always `null`.
 
-Recipients first fetch the manifest and unlock the key locally. Then `GET /api/v2/secure/download/:uuid` through the web proxy lists the encrypted names and sizes. Each entry has the same token in `filename` and `encFilename`, an expiry and optional `thumbnailUrl`. The browser decrypts names and content locally. Adding or removing a file leaves the manifest unchanged.
+Recipients first fetch the manifest and unlock the key locally. Then `GET /api/v2/secure/download/:uuid` through the web proxy lists the encrypted names and sizes. Each entry has the same value in `filename` and `slug`, an expiry and optional `thumbnailUrl`. The browser decrypts names and content locally. Adding or removing a file leaves the manifest unchanged.
 
 With the default [transfer limits](#transfer-limits), each encrypted original must be between 41 and 100,001,656 bytes on upload. Stored originals shorter than 41 bytes are omitted from listings and unavailable for download or preview.
 
@@ -402,17 +426,17 @@ The API stores and returns every nonempty `thumbnail` byte for byte. There is no
 
 ### Standard transfers
 
-The app uses canonical, unpadded Base64URL to encode UTF-8 folder and file names. `encFilename` encodes the whole original filename, including its extension.
+The app uses canonical, unpadded Base64URL to encode UTF-8 folder and file names. `slug` encodes the whole original filename, including its extension.
 
-| Content          | Location under `UPLOAD_DIR`                                    |
-|------------------|----------------------------------------------------------------|
-| Sender access    | `<base64url(uuid)>/access.json`                                |
-| Original files   | `<base64url(uuid)>/<encFilename>`                              |
-| Staged uploads   | `.incoming/<random-filename>`                                  |
-| Desktop previews | `.thumbs/<base64url(uuid)>/<encFilename>/thumbnail.webp`       |
-| Large previews   | `.thumbs/<base64url(uuid)>/<encFilename>/thumbnail-large.webp` |
+| Content          | Location under `UPLOAD_DIR`                             |
+|------------------|---------------------------------------------------------|
+| Sender access    | `<base64url(uuid)>/access.json`                         |
+| Original files   | `<base64url(uuid)>/<slug>`                              |
+| Staged uploads   | `.incoming/<random-filename>`                           |
+| Desktop previews | `.thumbs/<base64url(uuid)>/<slug>/thumbnail.webp`       |
+| Large previews   | `.thumbs/<base64url(uuid)>/<slug>/thumbnail-large.webp` |
 
-[`StagedUpload`](./src/transfer/staged-upload.ts) writes each multipart file to a random path in `.incoming`. Only the final file uses `encFilename`. Each file keeps its own cleanup deadline when sender access is renewed.
+[`StagedUpload`](./src/transfer/staged-upload.ts) writes each multipart file to a random path in `.incoming`. Only the final file uses `slug`. Each file keeps its own cleanup deadline when sender access is renewed.
 
 Run **one API process for both storage roots**. The filesystem holds the transfer data and the process tracks shared limits in memory. The service account needs permission to create, read, write and delete files and folders there. Restrict write access to that account. Use ordinary directories with no symbolic links or junctions. File operations reject linked groups, originals and preview paths. Use independent files instead of hard links.
 
@@ -420,7 +444,10 @@ In both modes, different uploads can stream in parallel. For the same transfer, 
 
 ### Cleanup in both modes
 
-On startup the API removes abandoned staged uploads and transfer folders due for cleanup. It restores sender deadlines and counts files in both roots, including files outside recognized transfers. It counts up to four transfers at a time and updates the counts after cleanup.
+On startup the API removes up to four abandoned staging entries at a time, then restores up to
+four transfers at a time in each storage root. It removes expired transfer folders due for
+cleanup, restores sender deadlines and counts stored files, including files outside recognized
+transfers. It checks the size of a Secure manifest only when the folder contains one.
 
 The shared budget counts the bytes in originals, all previews, `access.json`, `manifest.json` and temporary files. Streaming reserves space before writing each chunk. Replacing a file needs space for the staged copy while the old file still exists. Failed deletions stay charged until removal succeeds. The next cleanup retries discarded uploads and revoked transfers. If a transfer folder has been renamed for deletion, access stays revoked during retries.
 
@@ -428,13 +455,20 @@ While the server is running, the cleanup job checks both `UPLOAD_DIR` and `SECUR
 
 Cleanup protects active uploads and keeps `access.json` and any `manifest.json` until it removes the transfer folder. That folder must reach the configured age and sender access must have expired. Cleanup still removes expired files and subfolders inside the group. When other folders expire, cleanup removes them and their contents. This includes `.incoming` and `.thumbs`. Publishing a preview refreshes the shared `.thumbs` folder's timestamp so older folders cannot cause early removal of new previews.
 
-Cleanup runs never overlap. Before each sweep, the job checks the real path of each root. If the directory or any parent is a symbolic link or Windows junction, it skips that root. The job processes up to eight entries at a time per directory tree. It skips missing paths and links, logs other filesystem errors and continues with the remaining entries.
+The scheduler waits for both modes to finish before starting another sweep, even if one fails.
+Each sweep checks the real path of both roots and skips any root whose path contains a symbolic
+link or Windows junction. It processes up to eight entries at a time per directory tree and skips
+missing paths and links.
+
+For other filesystem failures, cleanup logs a generic message with a system error code or
+`UNKNOWN`. It omits paths and raw error messages because either can reveal filenames and
+transfer identifiers. A failed entry does not prevent the sweep from checking other entries.
 
 Cleanup rechecks each expired transfer entry under the same lock used for replacement and deletion. If an upload is waiting to publish, the API refreshes file counts and storage usage for that transfer before applying its limits.
 
 ### Secure transfers
 
-The same layout applies under `SECURE_UPLOAD_DIR`. The group contains `access.json` and encrypted originals named by their tokens. Publishing the encryption details adds `manifest.json` to the same group. The optional encrypted preview is in `.thumbs/<base64url(uuid)>/<encFilename>/thumbnail.webp`. The server streams multipart bytes into `.incoming` and renames completed files without running Sharp or FFmpeg.
+The same layout applies under `SECURE_UPLOAD_DIR`. The group contains `access.json` and encrypted originals named by their slugs. Publishing the encryption details adds `manifest.json` to the same group. The optional encrypted preview is in `.thumbs/<base64url(uuid)>/<slug>/thumbnail.webp`. The server streams multipart bytes into `.incoming` and renames completed files without running Sharp or FFmpeg.
 
 Both modes create preview directories with mode `0700` and preview files with mode `0600` on systems that support Unix permissions. Use each file’s `expiresAt` from the listing for individual download and preview availability.
 
@@ -473,7 +507,7 @@ Vitest runs feature tests beside the code under `src/` and checks the formatting
 
 Prettier and Oxlint share a [spacing rule](./scripts/block-spacing.cjs) for application code. Empty classes, constructors and other code blocks put the closing brace on the next line. Empty objects stay as `{}`. Prettier applies the same brace style to code examples in Markdown.
 
-The [API contract tests](./src/transfer/transfer-routes.spec.ts) compare the package version, public API prefix and all three controllers with [OpenAPI](./openapi.yaml). They check each shared transfer route for matching status codes and authentication requirements. The only extra transfer routes are Standard’s large preview and Secure’s manifest read and write.
+The [API contract tests](./src/transfer/transfer-routes.spec.ts) compare the package version, public API prefix, controller routes and upload error codes with [OpenAPI](./openapi.yaml). They check each shared transfer route for matching status codes and authentication requirements. The only extra transfer routes are Standard’s large preview and Secure’s manifest read and write.
 
 The video e2e suite uses generated [video fixtures](./src/thumbnail/fixtures/README.md). Real decoding tests run when `FFMPEG_PATH` (or `ffmpeg` on PATH) passes a version check. Otherwise Vitest reports them as skipped. Missing-executable upload tests always run. For complete video validation on Windows, set the path in the test shell.
 
@@ -486,7 +520,9 @@ On Linux or macOS, use `FFMPEG_PATH=/path/to/ffmpeg npm run test:e2e`, or leave 
 
 ## Droplet deployment
 
-Deploy the 2.0.1 API and Web build with the existing `/api/v2` proxy configuration. When upgrading from a version before 2.0.0, allow existing transfers to expire before switching. Earlier sender credentials and encrypted manifests cannot be converted by this release. See the [2.0.0 migration notes](./CHANGES.md#breaking-changes) for storage paths, limits and client changes.
+Deploy the 2.0.1 API and Web build together with the existing `/api/v2` proxy configuration. Clients must read `slug` from upload responses and file listings in both modes. The field rename preserves file URLs and storage paths.
+
+When upgrading from a version before 2.0.0, allow existing transfers to expire before switching. Earlier sender credentials and encrypted manifests cannot be converted by this release. See the [2.0.0 migration notes](./CHANGES.md#breaking-changes-1) for storage paths, limits and client changes.
 
 [Snap Copy Ops](https://github.com/ricardosaracino/snap-copy-ops) maintains the production configuration for the API and web app.
 
@@ -496,7 +532,8 @@ Deploy the 2.0.1 API and Web build with the existing `/api/v2` proxy configurati
 
 ## Privacy Policy
 
-The [Snap Copy Privacy Policy](./PRIVACY.md) explains who can access shared files, how long Snap Copy stores them, and how it handles support messages.
+The [Snap Copy Privacy Policy](./PRIVACY.md) explains what a sharing link reveals, how expiry
+and deletion work, and what Snap Copy records when cleanup fails.
 
 ## License
 

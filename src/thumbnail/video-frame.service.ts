@@ -2,6 +2,7 @@ import { Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
+import { previewSizes } from '../common/preview-paths.js';
 
 const MAX_CONCURRENT = 2;
 
@@ -22,7 +23,7 @@ const VIDEO_FORMATS = new Map([
 ]);
 
 // Fit the displayed image, including non-square pixels, without enlargement.
-const SCALE = 'min(1,min(768/(iw*sar),768/ih))';
+const SCALE = `min(1,min(${previewSizes.large}/(iw*sar),${previewSizes.large}/ih))`;
 
 const FRAME_FILTER =
   `scale=w='max(1,trunc(iw*sar*${SCALE}))':` + `h='max(1,trunc(ih*${SCALE}))',setsar=1`;

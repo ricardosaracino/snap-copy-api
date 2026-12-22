@@ -1,10 +1,9 @@
-export interface FileResponseDto {
-  encFilename: string;
+export interface FileResponse {
+  /** Pass this value unchanged to download, thumbnail and deletion routes in either mode. */
+  slug: string;
   filename: string;
-}
 
-export interface FileListItemDto extends FileResponseDto {
-  /** Original file size in bytes. */
+  /** Stored original size in bytes, including encryption overhead for Secure Share. */
   size: number;
 
   /** UTC deadline for starting downloads and previews, in ISO 8601 format. */

@@ -7,8 +7,35 @@
 - Expose the active file, file count, transfer size and retention settings at `GET /environment` for both sharing modes. Return only public values and disable caching.
 - Include error codes for long filenames, size, file count and storage rejections, busy uploads and active transfer limits. Preserve the HTTP statuses used by existing clients.
 
+### Improved
+
+- Return the saved file's listing entry from Standard and Secure uploads, including its stored size, fixed expiration and available thumbnail paths. Senders can use the response without requesting a file listing.
+- Skip already counted transfer folders when scheduling storage scans. Reuse the access record size on startup, skip size checks for absent manifests and remove up to four abandoned staging entries at a time.
+- Reuse the uploaded filename and slug when building the response. Avoid checking missing preview folders twice during uploads and deletions.
+- Pass decoded video frames directly to Sharp and share the large preview size between Sharp and FFmpeg.
+- Clarify in the [privacy policy](./PRIVACY.md) what transfer links reveal, when files become unavailable, how deletion works and how support messages and diagnostic logs are handled.
+
+### Fixed
+
+- Validate `UPLOAD_RETENTION_MINUTES` like the other transfer limits. Use positive decimal digits such as `60` in place of hexadecimal or scientific notation.
+- Wait for cleanup in both modes to finish before starting the next sweep, even when one storage scan fails.
+- Document `code` as an optional top-level field in OpenAPI error responses so generated clients can read upload rejection reasons.
+
+### Breaking Changes
+
+- Rename the encoded filename field and path parameter to `slug` in Standard and Secure transfers. Update clients to read `slug` from uploads and listings and pass it unchanged when downloading, previewing or deleting a file. Existing URLs and stored files need no migration.
+
+### Security
+
+- Keep transfer identifiers, filenames and raw filesystem errors out of cleanup logs. Retain recognized system error codes for troubleshooting.
+
 ### Technical Changes
 
+- Share storage path validation, filename handling, directory traversal, stored JSON validation and upload cancellation across Standard and Secure transfers.
+- Reuse upload and listing helpers in HTTP tests. Check OpenAPI error codes against the NestJS exceptions and verify filesystem calls during uploads and restarts.
+- Update the README architecture diagram, multipart size guidance and download examples. Apply project formatting to source, configuration and documentation.
+- Limit agent work to the API by default. Require explicit permission for each task that involves other repositories or their documentation.
+- Require agents to keep the README architecture diagram and its explanation in sync with the code and verify that the updated diagram renders.
 - Use concrete NestJS exceptions for upload and transfer limits in both sharing modes.
 - Update the API version to 2.0.1 in the npm package, lockfile and OpenAPI contract.
 

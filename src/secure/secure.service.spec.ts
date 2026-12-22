@@ -127,7 +127,7 @@ describe('Secure Transfer storage', () => {
     for (const content of ['{', JSON.stringify({ ...manifestFixture, filename: 'private' })]) {
       await writeFile(layout.manifest, content);
       await expect(service.manifest(uuid)).rejects.toMatchObject({ status: 404 });
-      await expect(upload(Readable.from([Buffer.alloc(41)]))).resolves.toMatchObject({ encFilename: name });
+      await expect(upload(Readable.from([Buffer.alloc(41)]))).resolves.toMatchObject({ slug: name });
       await expect(service.publishManifest(uuid, authorization, manifestFixture)).rejects.toMatchObject({ status: 404 });
     }
   });
@@ -372,7 +372,7 @@ describe('Secure Transfer storage', () => {
 
     expect((await readdir(transfer.directory)).sort()).toEqual(['access.json', 'manifest.json', name].sort());
     expect(await service.manifest(uuid)).toEqual(manifestFixture);
-    expect((await manager.reader.listFiles(uuid)).map(file => file.encFilename)).toEqual([name]);
+    expect((await manager.reader.listFiles(uuid)).map(file => file.slug)).toEqual([name]);
     await expect(manager.reader.download(uuid, old)).rejects.toMatchObject({ status: 404 });
     await expect(readdir(folder)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(transfer.count).toBe(1);
@@ -416,7 +416,7 @@ describe('Secure Transfer storage', () => {
     await manager.cleanup();
     expect((await readdir(root)).sort()).toEqual([basename(transfer.directory), 'unregistered'].sort());
     expect(await readdir(dirname(abandoned))).toEqual([]);
-    expect(await manager.reader.listFiles(uuid)).toMatchObject([{ encFilename: name, thumbnailUrl: null }]);
+    expect(await manager.reader.listFiles(uuid)).toMatchObject([{ slug: name, thumbnailUrl: null }]);
     expect(transfer.count).toBe(1);
     expect(storage.budget.used).toBe(accessSize + manifestSize + 59);
     await saveWithPreview();
@@ -533,6 +533,16 @@ describe('Secure Transfer storage', () => {
     await writeFile(privatePath, 'unrelated');
     await expect(saveWithPreview()).rejects.toMatchObject({ status: 404 });
     expect(await readFile(privatePath, 'utf8')).toBe('unrelated');
+  });
+
+  it.each(['private data', '{"private":"data"}'])('keeps invalid stored metadata out of errors (%s)', async data => {
+    const layout = paths(root, uuid);
+    await writeFile(layout.manifest, data);
+    await expect(service.manifest(uuid)).rejects.toMatchObject({ status: 404, message: 'Not Found' });
+    await expect(service.publishManifest(uuid, authorization, manifestFixture)).rejects.toMatchObject({ status: 404 });
+    expect(await readFile(layout.manifest, 'utf8')).toBe(data);
+    await writeFile(layout.record, data);
+    await expect(manager.reader.listFiles(uuid)).rejects.toMatchObject({ status: 404, message: 'Not Found' });
   });
 
   it('rejects hard links, corrupt credentials and a substituted storage parent', async () => {

@@ -2,13 +2,20 @@
 
 ## Project scope
 
-- Treat other projects as read-only, including when running scripts or tools. The only exception
-  is `../snap-copy-ops/README.md`.
-- When a change affects production setup or operation, update the relevant sections of that README
-  as part of the same task. This includes environment variables, Nginx and CORS settings, build
-  and runtime requirements, deployment, verification and rollback. Leave accurate guidance unchanged.
-- Follow the documentation and validation instructions in `../snap-copy-ops/AGENTS.md`. Preserve
-  existing edits and use placeholders for secrets.
+- Work in `snap-copy-api` only by default. Change another repository or run its tools only
+  when the user explicitly includes that repository in the current task. This applies to
+  Web, Ops and every other project, including their documentation.
+- Permission covers only the requested work and ends with that task. Never carry it forward
+  to a later request. “Continue” keeps the current scope. “All instances” means all instances
+  within the authorized repositories. A shared API contract does not expand that scope.
+- When another project needs a matching change outside the current scope, finish the API work
+  and report the dependency. Leave that project for its own maintainer.
+- When a change affects the architecture shown in the [project README](README.md#architecture),
+  update the Mermaid diagram and accompanying text in the same task. Check node names, arrow
+  directions, labels and API paths against the implementation and verify that the updated diagram renders.
+- When the user explicitly includes Ops in the current task, follow `../snap-copy-ops/AGENTS.md`.
+  Update the relevant sections of `../snap-copy-ops/README.md` for changes to production settings,
+  deployment, verification or rollback. Preserve existing edits and use placeholders for secrets.
 - Never stage, commit or push changes in `snap-copy-ops`. If you update its README, tell the user
   in the final response what changed and that it needs manual review. If you cannot update it,
   report what still needs to change and why.
@@ -20,6 +27,9 @@
   with missing or inaccurate size headers. Do not send limits to the UI for client-side enforcement.
 - Keep Standard and Secure behavior consistent. Review both paths whenever a transfer rule changes
   and use the same server implementation for shared validation, limits, errors and cleanup.
+- Return the saved file's complete listing entry from both upload endpoints. Use the same
+  per-file deadline and preview paths as the listing. The sender must never need a download
+  request or a scan of the transfer directory to get that metadata.
 - Return the appropriate HTTP status for each outcome, including `413` for oversized uploads.
   Use the same status for the same failure in both modes. Document statuses in OpenAPI and
   test them at the HTTP boundary. Clients must be able to react without parsing error messages.
@@ -109,7 +119,8 @@ When a task depends on how the app behaves in production - an error users hit, a
 - Leave all changes uncommitted for manual review.
 - Always provide a suggested commit message after completing changes.
 - For similar changes across Snap Copy projects, follow the user's example or a recent matching
-  commit in a related repository. Reuse the title, bullet wording, and order for shared changes.
+  commit in a repository within the current scope. Reuse the title, bullet wording, and order
+  for shared changes.
 - Adapt only the version and project-specific details. Include only changes made during this task.
 - Start with a concise, descriptive title summarizing the overall changes.
 - Separate the title from the bullet points with a blank line.

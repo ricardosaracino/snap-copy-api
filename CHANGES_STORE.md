@@ -1,6 +1,8 @@
 ## Release 2.0.1
 
 - See which limit stopped an upload and when the service is too busy to accept it.
+- See when each file expires as soon as the upload finishes.
+- The updated privacy policy explains what people with a link can see and when files expire.
 
 ## Release 2.0.0
 

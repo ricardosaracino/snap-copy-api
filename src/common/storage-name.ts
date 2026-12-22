@@ -1,7 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
-import type { ConfigService } from '@nestjs/config';
 import { isUtf8 } from 'node:buffer';
-import { isAbsolute, parse, relative, resolve, sep, win32 } from 'node:path';
+import { win32 } from 'node:path';
 import { z } from 'zod';
 import { FilenameTooLongException } from './upload-errors.js';
 
@@ -25,38 +24,6 @@ export const MAX_ENCODED_LENGTH = 255;
 
 const MAX_NAME_BYTES = Math.floor((MAX_ENCODED_LENGTH * 3) / 4);
 
-export function uploadRoot(config: ConfigService): string {
-
-  return storageRoot(config, 'UPLOAD_DIR', './uploads');
-}
-
-export function containsPath(parent: string, child: string): boolean {
-
-  const path = relative(parent, child);
-
-  return !isAbsolute(path) && path.split(sep)[0] !== '..';
-}
-
-export function storageRoot(config: ConfigService, key: string, fallback: string): string {
-
-  const value = config.get<string>(key, fallback);
-
-  const root = resolve(value);
-
-  // Expiry recursively deletes entries. Never sweep the app or a whole volume.
-  if (!value.trim() || root === parse(root).root || containsPath(root, process.cwd())) {
-    throw new Error(`${key} must be a dedicated storage directory`);
-  }
-
-  const web = resolve(config.get<string>('WEB_ROOT', './public'));
-
-  if (containsPath(root, web) || containsPath(web, root)) {
-    throw new Error(`${key} must be separate from WEB_ROOT`);
-  }
-
-  return root;
-}
-
 export function encodeStorageName(name: string): string {
 
   if (!name) {
@@ -72,40 +39,46 @@ export function encodeStorageName(name: string): string {
   return bytes.toString('base64url');
 }
 
-export function decodeStorageName(encFilename: string): string | undefined {
+export function decodeStorageBytes(slug: string, minimumLength = 1): Buffer | undefined {
 
-  if (!encFilename || encFilename.length > MAX_ENCODED_LENGTH) {
+  if (slug.length < minimumLength || slug.length > MAX_ENCODED_LENGTH) {
     return undefined;
   }
 
-  const bytes = Buffer.from(encFilename, 'base64url');
+  const bytes = Buffer.from(slug, 'base64url');
 
   // Node's decoder accepts padding, noncanonical trailing bits and the standard Base64 alphabet.
-  return isUtf8(bytes) && bytes.toString('base64url') === encFilename
-    ? bytes.toString('utf8')
-    : undefined;
+  return bytes.toString('base64url') === slug ? bytes : undefined;
 }
 
-export function decodeDisplayFilename(encFilename: string): string | undefined {
+export function decodeStorageName(slug: string): string | undefined {
 
-  const decoded = decodeStorageName(encFilename);
+  const bytes = decodeStorageBytes(slug);
 
-  if (decoded === undefined) {
-    return undefined;
-  }
+  return bytes && isUtf8(bytes) ? bytes.toString('utf8') : undefined;
+}
 
-  // Recognize both path separators on every host. Storage always uses the original token.
-  const name = win32.basename(decoded);
+export function displayFilename(filename: string): string {
+
+  // Recognize both path separators on every host. Storage always uses the original slug.
+  const name = win32.basename(filename);
 
   return name && name !== '.' && name !== '..' ? name : 'download';
 }
 
-export function decodeFilename(encFilename: string): string {
+export function decodeDisplayFilename(slug: string): string | undefined {
 
-  const filename = decodeDisplayFilename(encFilename);
+  const decoded = decodeStorageName(slug);
+
+  return decoded === undefined ? undefined : displayFilename(decoded);
+}
+
+export function decodeFilename(slug: string): string {
+
+  const filename = decodeDisplayFilename(slug);
 
   if (filename === undefined) {
-    throw new BadRequestException('Invalid Base64URL encFilename');
+    throw new BadRequestException('Invalid Base64URL slug');
   }
 
   return filename;

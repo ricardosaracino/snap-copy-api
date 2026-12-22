@@ -8,15 +8,15 @@ import {
   readPreview,
   type ThumbnailVariant,
 } from '../common/preview-paths.js';
-import { checkFileExpiry, openOriginal } from '../common/upload-retention.js';
+import { checkFileExpiry } from '../common/upload-retention.js';
 import type { TransferManager } from './transfer-manager.js';
 import type { TransferMode } from './transfer-routes.js';
 
 export interface FileRules {
   mode: TransferMode;
   minimumBytes: number;
-  decode: (encFilename: string) => string | undefined;
-  validate: (encFilename: string) => string;
+  decode: (slug: string) => string | undefined;
+  validate: (slug: string) => string;
 }
 
 export class TransferReader {
@@ -35,22 +35,23 @@ export class TransferReader {
       listTransferFiles(transfer.directory, this.manager.storage.retention, {
         decode,
         minimumBytes,
-        previews: (tokens) => previewUrls(transfer.thumbs, normalizedUuid, tokens, mode),
+        previews: (slugs) => previewUrls(transfer.thumbs, normalizedUuid, slugs, mode),
       }),
     );
   }
 
-  async download(uuid: string, encFilename: string, authorization?: string) {
+  async download(uuid: string, slug: string, authorization?: string) {
 
-    const filename = this.rules.validate(encFilename);
+    const filename = this.rules.validate(slug);
 
     return this.manager.run(uuid, authorization, async (transfer) => {
 
-      const original = await openOriginal(
-        join(transfer.directory, encFilename),
-        this.manager.storage.retention,
+      const original = await streamRegularFile(
+        join(transfer.directory, slug),
         this.rules.minimumBytes,
       );
+
+      checkFileExpiry(original, this.manager.storage.retention, original.stream);
 
       return {
         filename: this.rules.mode === 'standard' ? filename : undefined,
@@ -62,12 +63,12 @@ export class TransferReader {
 
   async thumbnail(
     uuid: string,
-    encFilename: string,
+    slug: string,
     variant: ThumbnailVariant = 'small',
     authorization?: string,
   ) {
 
-    this.rules.validate(encFilename);
+    this.rules.validate(slug);
 
     const { minimumBytes, mode } = this.rules;
 
@@ -80,16 +81,12 @@ export class TransferReader {
           throw new NotFoundException();
         }
 
-        const original = await requireFile(
-          join(transfer.directory, encFilename),
-          Infinity,
-          minimumBytes,
-        );
+        const original = await requireFile(join(transfer.directory, slug), Infinity, minimumBytes);
 
         // Avoid opening expired previews and catch an expiry during the read.
         checkFileExpiry(original, retention);
 
-        const path = join(transfer.thumbs, encFilename, previewNames[variant]);
+        const path = join(transfer.thumbs, slug, previewNames[variant]);
 
         const preview =
           mode === 'secure' ? await streamRegularFile(path, 1) : await readRegularFile(path);

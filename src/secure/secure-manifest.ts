@@ -1,6 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
 import { z } from 'zod';
-import { readRegularFile } from '../common/file-system.js';
+import { readStoredJson } from '../common/file-system.js';
 
 export const manifestLimit = 1024;
 
@@ -34,20 +34,9 @@ export const storedManifestBytes = Buffer.byteLength(
 
 export async function readManifest(path: string) {
 
-  const bytes = await readRegularFile(path, manifestLimit);
+  const data = await readStoredJson(path, manifestLimit, secureManifest);
 
-  if (!bytes) {
-    return undefined;
-  }
-
-  try {
-
-    return secureManifest.parse(JSON.parse(bytes.toString('utf8')));
-
-  } catch {
-
-    throw new NotFoundException();
-  }
+  return data?.value;
 }
 
 export async function requireManifest(path: string) {

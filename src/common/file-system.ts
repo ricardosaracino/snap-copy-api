@@ -2,6 +2,7 @@ import { NotFoundException } from '@nestjs/common';
 import { constants, type Stats } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rm } from 'node:fs/promises';
 import { dirname, relative } from 'node:path';
+import type { ZodType } from 'zod';
 
 export const FILE_CONCURRENCY = 64;
 
@@ -255,6 +256,27 @@ export async function readRegularFile(path: string, limit = Infinity) {
   } finally {
 
     await opened.file.close();
+  }
+}
+
+// Missing metadata can be valid during upload. Corrupt records must never expose parser details.
+export async function readStoredJson<T>(path: string, limit: number, schema: ZodType<T>) {
+
+  const bytes = await readRegularFile(path, limit);
+
+  if (!bytes) {
+    return undefined;
+  }
+
+  try {
+
+    const value = schema.parse(JSON.parse(bytes.toString('utf8')));
+
+    return { value, size: bytes.length };
+
+  } catch {
+
+    throw new NotFoundException();
   }
 }
 

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { finished } from 'node:stream/promises';
-import { groupId, otherId } from '../../test/groups.js';
+import { encode, groupId, otherId } from '../../test/groups.js';
 import { paths } from './transfer-paths.js';
 import type { TransferReader } from './transfer-reader.js';
 import { TransferService } from './transfer.service.js';
@@ -21,10 +21,6 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 
 const filesystem =
   await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
-
-function encode(name: string): string {
-  return Buffer.from(name, 'utf8').toString('base64url');
-}
 
 describe('TransferReader', () => {
   let directory: string;
@@ -71,16 +67,16 @@ describe('TransferReader', () => {
   ])(
     'keeps the encoded name %j under its UUID directory',
     async (name, displayName) => {
-      const encFilename = encode(name);
+      const slug = encode(name);
       const storageDirectory = await createGroup();
       const contents = Buffer.from('inside storage');
       await fs.writeFile(join(directory, 'outside.txt'), 'outside storage');
       await fs.writeFile(join(root, 'outside.txt'), 'outside UUID directory');
-      await fs.writeFile(join(storageDirectory, encFilename), contents);
+      await fs.writeFile(join(storageDirectory, slug), contents);
 
       expect(await downloads.listFiles(groupId)).toEqual([
         {
-          encFilename,
+          slug,
           filename: displayName,
           size: contents.length,
           expiresAt: expect.any(String),
@@ -88,7 +84,7 @@ describe('TransferReader', () => {
           thumbnailLargeUrl: null,
         },
       ]);
-      const file = await downloads.download(groupId, encFilename);
+      const file = await downloads.download(groupId, slug);
       const downloaded = await buffer(file.stream);
       await finished(file.stream);
 
@@ -120,25 +116,25 @@ describe('TransferReader', () => {
     '..\\outside.txt',
   ])(
     'rejects malformed encoded name %j even when storage is missing',
-    async (encFilename) => {
+    async (slug) => {
       await expect(
-        downloads.download(otherId, encFilename),
+        downloads.download(otherId, slug),
       ).rejects.toThrow(
-        new BadRequestException('Invalid Base64URL encFilename'),
+        new BadRequestException('Invalid Base64URL slug'),
       );
       expect(await fs.readdir(directory)).toEqual([]);
     },
   );
 
   it('rejects an empty UUID instead of accessing the storage root', async () => {
-    const encFilename = encode('sample.txt');
+    const slug = encode('sample.txt');
     await fs.mkdir(root);
-    await fs.writeFile(join(root, encFilename), 'root contents');
+    await fs.writeFile(join(root, slug), 'root contents');
 
     await expect(downloads.listFiles('')).rejects.toThrow(
       new BadRequestException('Expected a UUID'),
     );
-    await expect(downloads.download('', encFilename)).rejects.toThrow(
+    await expect(downloads.download('', slug)).rejects.toThrow(
       new BadRequestException('Expected a UUID'),
     );
   });
@@ -146,17 +142,17 @@ describe('TransferReader', () => {
   it('lists only regular files with canonical UTF-8 Base64URL names', async () => {
     const uuid = groupId;
     const storageDirectory = await createGroup();
-    const encFilename = encode('sample.txt');
+    const slug = encode('sample.txt');
     await fs.mkdir(join(storageDirectory, encode('folder')), {
       recursive: true,
     });
-    for (const entryName of [encFilename, 'legacy.txt', 'A', '_w', 'Zh']) {
+    for (const entryName of [slug, 'legacy.txt', 'A', '_w', 'Zh']) {
       await fs.writeFile(join(storageDirectory, entryName), 'contents');
     }
 
     expect(await downloads.listFiles(uuid)).toEqual([
       {
-        encFilename,
+        slug,
         filename: 'sample.txt',
         size: 8,
         expiresAt: expect.any(String),
@@ -170,9 +166,9 @@ describe('TransferReader', () => {
     const manager = transfers[mode];
     await manager.create(groupId);
     const layout = paths(manager.storage.root, groupId);
-    const encFilename = mode === 'secure' ? Buffer.alloc(48).toString('base64url') : encode('photo.png');
-    const original = join(layout.directory, encFilename);
-    const folder = join(layout.thumbs, encFilename);
+    const slug = mode === 'secure' ? Buffer.alloc(48).toString('base64url') : encode('photo.png');
+    const original = join(layout.directory, slug);
+    const folder = join(layout.thumbs, slug);
     const preview = join(folder, 'thumbnail.webp');
     await fs.writeFile(original, Buffer.alloc(50));
     await fs.mkdir(folder, { recursive: true });
@@ -183,7 +179,7 @@ describe('TransferReader', () => {
     const published = new Date(now - manager.storage.retention + 1000);
     await fs.utimes(original, published, published);
     clock.mockReturnValue(now + 2000);
-    await expect(manager.reader.thumbnail(groupId, encFilename)).rejects.toThrow('Thumbnail not found');
+    await expect(manager.reader.thumbnail(groupId, slug)).rejects.toThrow('Thumbnail not found');
     expect(fs.lstat).not.toHaveBeenCalledWith(preview);
 
     clock.mockReturnValue(now);
@@ -193,21 +189,21 @@ describe('TransferReader', () => {
       }
       return filesystem.lstat(path);
     });
-    await expect(manager.reader.thumbnail(groupId, encFilename)).rejects.toThrow('Thumbnail not found');
+    await expect(manager.reader.thumbnail(groupId, slug)).rejects.toThrow('Thumbnail not found');
     expect(fs.lstat).toHaveBeenCalledWith(preview);
   });
 
   it('omits files that expire while reading preview metadata', async () => {
     const bucket = await createGroup();
     const previews = join(root, '.thumbs', encode(groupId));
-    const token = encode('photo.jpg');
-    await fs.writeFile(join(bucket, token), 'original');
+    const slug = encode('photo.jpg');
+    await fs.writeFile(join(bucket, slug), 'original');
     const published = new Date(Date.now() - 3_590_000);
-    await fs.utimes(join(bucket, token), published, published);
-    await fs.mkdir(join(previews, token), { recursive: true });
+    await fs.utimes(join(bucket, slug), published, published);
+    await fs.mkdir(join(previews, slug), { recursive: true });
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     vi.mocked(fs.lstat).mockImplementation(async path => {
-      if (path === join(previews, token, 'thumbnail.webp')) {
+      if (path === join(previews, slug, 'thumbnail.webp')) {
         clock.mockReturnValue(Date.now() + 20_000);
       }
       return filesystem.lstat(path);
@@ -232,11 +228,11 @@ describe('TransferReader', () => {
     const files = await downloads.listFiles(uuid);
 
     expect(files).toHaveLength(names.length);
-    for (const { encFilename, thumbnailUrl, thumbnailLargeUrl } of files) {
+    for (const { slug, thumbnailUrl, thumbnailLargeUrl } of files) {
       expect(thumbnailLargeUrl).toBeNull();
       expect(thumbnailUrl).toBe(
-        encFilename === names[0] || encFilename === names.at(-1)
-          ? `/thumbnail/${groupId}/${encFilename}`
+        slug === names[0] || slug === names.at(-1)
+          ? `/thumbnail/${groupId}/${slug}`
           : null,
       );
     }
@@ -285,7 +281,7 @@ describe('TransferReader', () => {
       expected.map((filename) => {
         const completedAt = published[filenames.indexOf(filename)];
         return {
-          encFilename: encode(filename),
+          slug: encode(filename),
           filename,
           size: 7,
           expiresAt: new Date(completedAt + 3_600_000).toISOString(),
@@ -320,9 +316,9 @@ describe('TransferReader', () => {
       const uuid = groupId;
       const bucket = await createGroup();
       const gone = join(bucket, encode('gone.txt'));
-      const retainedEncFilename = encode('keep.txt');
+      const retainedSlug = encode('keep.txt');
       await fs.writeFile(gone, 'gone');
-      await fs.writeFile(join(bucket, retainedEncFilename), 'keep');
+      await fs.writeFile(join(bucket, retainedSlug), 'keep');
 
       vi.mocked(fs.lstat).mockImplementation(async (path) => {
         if (path === gone) {
@@ -336,7 +332,7 @@ describe('TransferReader', () => {
 
       expect(await downloads.listFiles(uuid)).toEqual([
         {
-          encFilename: retainedEncFilename,
+          slug: retainedSlug,
           filename: 'keep.txt',
           size: 4,
           expiresAt: expect.any(String),

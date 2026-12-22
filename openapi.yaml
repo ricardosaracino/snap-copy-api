@@ -19,8 +19,10 @@ info:
     requests. On a size violation the API stops writing the file and sends 413. It discards
     any remaining bytes so the client can receive the response. A browser may finish sending
     the request before reporting the status. Do not automatically retry a rejected upload.
-    Allow 64 KiB for framing above the Standard original or Secure transfer limit, subject
-    to available storage. File, preview and combined payload checks exclude framing.
+    Standard limits the request payload to the smaller of the file and transfer limits.
+    Secure allows the transfer limit for the original and optional preview together.
+    Both cap the payload at the available storage and allow 64 KiB more for multipart
+    framing. File, preview and combined payload checks exclude framing.
     Missing or expired transfers return 404 even before cleanup.
     The API rechecks deadlines before returning a listing or handing off a download.
     Successful transfer operations except whole-transfer deletion return
@@ -38,7 +40,7 @@ info:
     files, including in-progress uploads, previews and access records. Limits are configurable.
     Lowering an upload limit leaves existing files and previews readable. Before rejecting
     an upload for a transfer's file count or size, the API reclaims its expired files.
-    Anonymous reads and invalid tokens never renew access. Pass encFilename unchanged.
+    Anonymous reads and invalid tokens never renew access. Pass slug unchanged.
     Preview URLs use lowercase UUIDs. Add the API base path to relative thumbnail URLs.
     Use a same-origin API or proxy.
 
@@ -72,8 +74,8 @@ paths:
       operationId: getEnvironment
       summary: Read public upload settings for both sharing modes
       description: |
-        Send no body or credentials. Clients can check individual file sizes and explain
-        upload errors. The API enforces all limits, including Secure encryption overhead.
+        Send no body or credentials. Use these settings to explain upload errors.
+        The API enforces all limits, including Secure encryption overhead.
       responses:
         '200':
           description: Effective public configuration without private settings or storage usage.
@@ -340,7 +342,7 @@ paths:
                     shared storage limits. An empty or omitted part clears any previous preview.
       responses:
         '200':
-          description: Both fields contain the same encrypted filename.
+          description: The saved file's listing entry. Both slug and filename contain the encrypted name.
           headers:
             Transfer-Expires-At:
               $ref: '#/components/headers/TransferExpiresAt'
@@ -407,7 +409,7 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /secure/download/{uuid}/{encFilename}:
+  /secure/download/{uuid}/{slug}:
     get:
       tags: [ Secure Transfer ]
       security:
@@ -417,7 +419,7 @@ paths:
       summary: Retrieve the encrypted original by encrypted filename
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/SecureFilename'
+        - $ref: '#/components/parameters/SecureSlug'
       responses:
         '200':
           $ref: '#/components/responses/EncryptedBytes'
@@ -430,7 +432,7 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /secure/thumbnail/{uuid}/{encFilename}:
+  /secure/thumbnail/{uuid}/{slug}:
     get:
       tags: [ Secure Transfer ]
       security:
@@ -440,7 +442,7 @@ paths:
       summary: Retrieve the encrypted preview by encrypted filename
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/SecureFilename'
+        - $ref: '#/components/parameters/SecureSlug'
       responses:
         '200':
           $ref: '#/components/responses/EncryptedBytes'
@@ -453,7 +455,7 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /secure/upload/{uuid}/{encFilename}:
+  /secure/upload/{uuid}/{slug}:
     delete:
       tags: [ Secure Transfer ]
       operationId: deleteSecureFile
@@ -462,7 +464,7 @@ paths:
         - TransferWriter: [ ]
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/SecureFilename'
+        - $ref: '#/components/parameters/SecureSlug'
       responses:
         '204':
           $ref: '#/components/responses/RemovedFile'
@@ -556,7 +558,7 @@ paths:
 
         Uploading the same original filename under the same UUID overwrites
         the existing file. filename is the original UTF-8 name, including its
-        extension, and encFilename is its unpadded Base64URL encoding.
+        extension, and slug is its unpadded Base64URL encoding.
         JPEG, PNG, WebP, and GIF content gets both 256 by 256 and 768 by 768
         maximum-size WebP previews before success is returned. MP4, MOV, and
         WebM content gets the same previews when optional FFmpeg decoding succeeds.
@@ -579,7 +581,7 @@ paths:
 
       responses:
         '200':
-          description: File saved successfully, including when replacing an existing file.
+          description: The saved file's listing entry, including when replacing an existing file.
           headers:
             Transfer-Expires-At:
               $ref: '#/components/headers/TransferExpiresAt'
@@ -590,10 +592,14 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/UploadFileResponse'
+                $ref: '#/components/schemas/FileResponse'
               example:
-                encFilename: cmVwb3J0LnBkZg
+                slug: cmVwb3J0LnBkZg
                 filename: report.pdf
+                size: 16384
+                expiresAt: '2026-12-15T15:00:00.000Z'
+                thumbnailUrl: null
+                thumbnailLargeUrl: null
 
         '400':
           $ref: '#/components/responses/UploadBadRequest'
@@ -616,7 +622,7 @@ paths:
         '503':
           $ref: '#/components/responses/TransferUnavailable'
 
-  /upload/{uuid}/{encFilename}:
+  /upload/{uuid}/{slug}:
     delete:
       tags:
         - Files
@@ -625,17 +631,17 @@ paths:
       operationId: deleteFile
       summary: Delete one uploaded file
       description: |
-        Use the original UUID and an encFilename token returned by uploadFile
+        Use the original UUID and the slug returned by uploadFile
         or listFiles. Removes the selected original and both thumbnails, retaining
         the UUID directory and all other files. Send an empty request body.
 
         Returns 204 with no response body only after the file is removed.
         An expired or missing file, including a repeated deletion, returns 404.
-        An encFilename identifying a directory also returns 404.
+        A slug identifying a directory also returns 404.
 
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/EncFilename'
+        - $ref: '#/components/parameters/Slug'
 
       responses:
         '204':
@@ -645,7 +651,7 @@ paths:
           $ref: '#/components/responses/InvalidWriter'
 
         '400':
-          $ref: '#/components/responses/InvalidEncFilename'
+          $ref: '#/components/responses/InvalidSlug'
 
         '404':
           $ref: '#/components/responses/FileNotFound'
@@ -664,7 +670,7 @@ paths:
       summary: List files, sizes, expiry times, and thumbnail URLs for an identifier
       description: |
         Returns unexpired files sorted by upload completion time, oldest first.
-        Equal completion times are ordered by encFilename. Reuploading a file
+        Equal completion times are ordered by slug. Reuploading a file
         uses the replacement's completion time for both ordering and expiry.
         expiresAt is the upload completion time plus the configured retention
         period (60 minutes by default).
@@ -673,7 +679,7 @@ paths:
         returns an empty files array with status 200. A missing, expired or linked transfer returns 404.
         Anonymous listings do not create directories or render previews.
         size is the current original file size, including zero for empty files.
-        filename matches the download attachment name. Use encFilename unchanged
+        filename matches the download attachment name. Use slug unchanged
         for requests even if two entries have the same display name.
         Files removed before their metadata is read are omitted from the list.
         thumbnailUrl selects the preview up to 256 by 256 pixels. thumbnailLargeUrl
@@ -703,7 +709,7 @@ paths:
                   summary: A stored report.pdf file
                   value:
                     files:
-                      - encFilename: cmVwb3J0LnBkZg
+                      - slug: cmVwb3J0LnBkZg
                         filename: report.pdf
                         size: 16384
                         expiresAt: '2026-12-15T15:00:00.000Z'
@@ -725,7 +731,7 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /download/{uuid}/{encFilename}:
+  /download/{uuid}/{slug}:
     get:
       tags:
         - Files
@@ -735,7 +741,7 @@ paths:
       operationId: downloadFile
       summary: Download one file as binary data
       description: |
-        Use an encFilename token returned by uploadFile or listFiles. The response
+        Use the slug returned by uploadFile or listFiles. The response
         streams the original bytes as application/octet-stream, including
         zero-byte files. Configure the UI client to consume a binary response
         such as a Blob and retain response headers when the attachment name
@@ -747,7 +753,7 @@ paths:
 
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/EncFilename'
+        - $ref: '#/components/parameters/Slug'
 
       responses:
         '200':
@@ -773,7 +779,7 @@ paths:
                 format: binary
 
         '400':
-          $ref: '#/components/responses/InvalidEncFilename'
+          $ref: '#/components/responses/InvalidSlug'
 
         '401':
           $ref: '#/components/responses/InvalidWriter'
@@ -783,7 +789,7 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /thumbnail/{uuid}/{encFilename}:
+  /thumbnail/{uuid}/{slug}:
     get:
       tags:
         - Files
@@ -807,14 +813,14 @@ paths:
 
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/EncFilename'
+        - $ref: '#/components/parameters/Slug'
 
       responses:
         '200':
           $ref: '#/components/responses/WebpThumbnail'
 
         '400':
-          $ref: '#/components/responses/InvalidEncFilename'
+          $ref: '#/components/responses/InvalidSlug'
 
         '401':
           $ref: '#/components/responses/InvalidWriter'
@@ -824,7 +830,7 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /thumbnail/large/{uuid}/{encFilename}:
+  /thumbnail/large/{uuid}/{slug}:
     get:
       tags:
         - Files
@@ -849,14 +855,14 @@ paths:
 
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/EncFilename'
+        - $ref: '#/components/parameters/Slug'
 
       responses:
         '200':
           $ref: '#/components/responses/WebpThumbnail'
 
         '400':
-          $ref: '#/components/responses/InvalidEncFilename'
+          $ref: '#/components/responses/InvalidSlug'
 
         '401':
           $ref: '#/components/responses/InvalidWriter'
@@ -904,21 +910,21 @@ components:
       schema:
         $ref: '#/components/schemas/Uuid'
 
-    SecureFilename:
-      name: encFilename
+    SecureSlug:
+      name: slug
       in: path
       required: true
-      description: Pass the encrypted filename from the listing unchanged.
+      description: Pass the slug from the Secure upload or listing unchanged.
       schema:
-        $ref: '#/components/schemas/SecureFilename'
+        $ref: '#/components/schemas/SecureSlug'
 
-    EncFilename:
-      name: encFilename
+    Slug:
+      name: slug
       in: path
       required: true
-      description: encFilename token returned by uploadFile or listFiles, used without further Base64URL encoding.
+      description: File slug returned by uploadFile or listFiles, used without further Base64URL encoding.
       schema:
-        $ref: '#/components/schemas/EncFilename'
+        $ref: '#/components/schemas/Slug'
 
   schemas:
     PublicEnvironment:
@@ -983,7 +989,7 @@ components:
       pattern: '^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$'
       example: 71910067-a7f1-41bd-a84a-3b9e1ad2a8a7
 
-    SecureFilename:
+    SecureSlug:
       type: string
       minLength: 55
       maxLength: 255
@@ -992,12 +998,29 @@ components:
 
     SecureFileResponse:
       type: object
-      required: [ encFilename, filename ]
+      required: [ slug, filename, size, expiresAt, thumbnailUrl, thumbnailLargeUrl ]
       properties:
-        encFilename:
-          $ref: '#/components/schemas/SecureFilename'
+        slug:
+          $ref: '#/components/schemas/SecureSlug'
         filename:
-          $ref: '#/components/schemas/SecureFilename'
+          $ref: '#/components/schemas/SecureSlug'
+        size:
+          type: integer
+          format: int64
+          minimum: 41
+          description: Encrypted original size in bytes.
+        expiresAt:
+          type: string
+          format: date-time
+          description: Upload completion time plus the configured retention period, in UTC.
+        thumbnailUrl:
+          type: string
+          nullable: true
+          description: API-relative path for the encrypted preview, or null.
+        thumbnailLargeUrl:
+          type: string
+          nullable: true
+          description: Always null for secure files.
 
     SecureListFilesResponse:
       type: object
@@ -1007,28 +1030,7 @@ components:
           type: array
           description: Unexpired files. The configurable upload count defaults to 1,000 per transfer.
           items:
-            allOf:
-              - $ref: '#/components/schemas/SecureFileResponse'
-              - type: object
-                required: [ size, expiresAt, thumbnailUrl, thumbnailLargeUrl ]
-                properties:
-                  size:
-                    type: integer
-                    format: int64
-                    minimum: 41
-                    description: Encrypted original size in bytes.
-                  expiresAt:
-                    type: string
-                    format: date-time
-                    description: Upload completion time plus the configured retention period, in UTC.
-                  thumbnailUrl:
-                    type: string
-                    nullable: true
-                    description: API-relative path for the encrypted preview, or null.
-                  thumbnailLargeUrl:
-                    type: string
-                    nullable: true
-                    description: Always null for secure files.
+            $ref: '#/components/schemas/SecureFileResponse'
 
     SendSupportEmailRequest:
       type: object
@@ -1065,7 +1067,7 @@ components:
           enum: [ true ]
           description: Mailtrap accepted the support email.
 
-    EncFilename:
+    Slug:
       type: string
       minLength: 1
       maxLength: 255
@@ -1073,7 +1075,7 @@ components:
       description: |
         Canonical unpadded Base64URL encoding of a complete UTF-8 filename,
         including its extension. The decoded name must be valid UTF-8 and
-        re-encode to the same token. Pass this value unchanged to the API.
+        re-encode to the same slug. Pass this value unchanged to the API.
       example: cmVwb3J0LnBkZg
 
     UploadFileRequest:
@@ -1088,31 +1090,18 @@ components:
             Raw file bytes with the original filename of up to 191 UTF-8 bytes in the multipart part.
             The configurable file limit defaults to 100,000,000 bytes.
 
-    UploadFileResponse:
+    FileResponse:
       type: object
       required:
-        - encFilename
-        - filename
-      properties:
-        encFilename:
-          $ref: '#/components/schemas/EncFilename'
-        filename:
-          type: string
-          description: Original UTF-8 filename, including its extension.
-          example: photo.png
-
-    FileListItem:
-      type: object
-      required:
-        - encFilename
+        - slug
         - filename
         - size
         - expiresAt
         - thumbnailUrl
         - thumbnailLargeUrl
       properties:
-        encFilename:
-          $ref: '#/components/schemas/EncFilename'
+        slug:
+          $ref: '#/components/schemas/Slug'
         filename:
           type: string
           description: |
@@ -1149,10 +1138,10 @@ components:
         files:
           type: array
           description: |
-            Unexpired files sorted by upload completion time, oldest first, with encFilename breaking ties.
+            Unexpired files sorted by upload completion time, oldest first, with slug breaking ties.
             An active transfer can have an empty list. The configurable upload count defaults to 1,000 per transfer.
           items:
-            $ref: '#/components/schemas/FileListItem'
+            $ref: '#/components/schemas/FileResponse'
 
     ApiError:
       type: object
@@ -1170,20 +1159,20 @@ components:
         error:
           type: string
           description: Optional HTTP error label.
-          code:
-            type: string
-            description: |
-              Optional reason for upload feedback. Use the HTTP status for retry decisions.
-              FILENAME_TOO_LONG accompanies 400. File, count, transfer size and storage
-              limits use 413. Concurrent upload and active transfer limits use 503.
-            enum:
-              - FILENAME_TOO_LONG
-              - FILE_TOO_LARGE
-              - FILE_COUNT_EXCEEDED
-              - TRANSFER_TOO_LARGE
-              - STORAGE_FULL
-              - UPLOAD_LIMIT_REACHED
-              - TRANSFER_LIMIT_REACHED
+        code:
+          type: string
+          description: |
+            Optional reason for upload feedback. Use the HTTP status for retry decisions.
+            FILENAME_TOO_LONG accompanies 400. File, count, transfer size and storage
+            limits use 413. Concurrent upload and active transfer limits use 503.
+          enum:
+            - FILENAME_TOO_LONG
+            - FILE_TOO_LARGE
+            - FILE_COUNT_EXCEEDED
+            - TRANSFER_TOO_LARGE
+            - STORAGE_FULL
+            - UPLOAD_LIMIT_REACHED
+            - TRANSFER_LIMIT_REACHED
 
   responses:
     EncryptedBytes:
@@ -1331,15 +1320,15 @@ components:
                 message: Missing file
                 error: Bad Request
 
-    InvalidEncFilename:
-      description: The group ID is invalid or encFilename is invalid or longer than 255 characters.
+    InvalidSlug:
+      description: The group ID is invalid or the file slug is invalid or longer than 255 characters.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/ApiError'
           example:
             statusCode: 400
-            message: Invalid Base64URL encFilename
+            message: Invalid Base64URL slug
             error: Bad Request
 
     FileNotFound:
