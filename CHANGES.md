@@ -36,6 +36,7 @@
 - Update the README architecture diagram, multipart size guidance and download examples. Apply project formatting to source, configuration and documentation.
 - Limit agent work to the API by default. Require explicit permission for each task that involves other repositories or their documentation.
 - Require agents to keep the README architecture diagram and its explanation in sync with the code and verify that the updated diagram renders.
+- Require agents to suggest one commit message per repository covering all pending changes, including work from earlier tasks.
 - Use concrete NestJS exceptions for upload and transfer limits in both sharing modes.
 - Update the API version to 2.0.1 in the npm package, lockfile and OpenAPI contract.
 

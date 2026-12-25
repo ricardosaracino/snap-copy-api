@@ -117,11 +117,14 @@ When a task depends on how the app behaves in production - an error users hit, a
 
 - Never create or amend a Git commit.
 - Leave all changes uncommitted for manual review.
-- Always provide a suggested commit message after completing changes.
+- After completing changes, review Git status, staged and unstaged diffs, and untracked files
+  in each repository in scope.
+- Provide one suggested commit message per changed repository covering all pending changes,
+  including work that predates the current task.
 - For similar changes across Snap Copy projects, follow the user's example or a recent matching
   commit in a repository within the current scope. Reuse the title, bullet wording, and order
   for shared changes.
-- Adapt only the version and project-specific details. Include only changes made during this task.
+- Adapt only the version and project-specific details for shared changes.
 - Start with a concise, descriptive title summarizing the overall changes.
 - Separate the title from the bullet points with a blank line.
 - Format supporting details as bullet points using `-`.
