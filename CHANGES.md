@@ -4,6 +4,7 @@
 
 ### Added
 
+- Document proposed API features and their acceptance tests in the [implementation handoffs](handoffs/README.md).
 - Expose the active file, file count, transfer size and retention settings at `GET /environment` for both sharing modes. Return only public values and disable caching.
 - Include error codes for long filenames, size, file count and storage rejections, busy uploads and active transfer limits. Preserve the HTTP statuses used by existing clients.
 

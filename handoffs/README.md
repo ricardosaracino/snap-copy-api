@@ -1,0 +1,23 @@
+# Snap Copy API handoffs
+
+[Shared proposal](https://github.com/ricardosaracino/snap-copy-proposal) · [Roadmap](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/ROADMAP.md) · [All projects](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/handoffs/README.md) · [Acceptance tests](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/TESTING.md)
+
+Planning branch based on [main at 7842520](https://github.com/ricardosaracino/snap-copy-api/tree/7842520cb17951885f703a4aec44b7d64fc9dd09). These briefs describe proposed work.
+
+NestJS owns grants, validation, limits and event publication. Keep every existing v2 client compatible. The initial Paste, Lens, metadata removal, Android Share and Chrome inputs use standard uploads and need no new server-side file type.
+
+| Handoff                                       | Outcome                                                                  | Test |
+| --------------------------------------------- | ------------------------------------------------------------------------ | ---- |
+| [Shared WebSockets](websockets.md)            | Push reliable invalidations to all clients through one NestJS gateway.   | WS   |
+| [Reverse Copy](reverse-copy.md)               | Reserve a waiting receiver without handing it the sender grant.          | RC   |
+| [Live gallery](live-gallery.md)               | Give every published file a stable revision for live reconciliation.     | LG   |
+| [Transfer receipts](transfer-receipts.md)     | Record opt-in delivery evidence without identifying a recipient.         | TR   |
+| [Burn after download](burn-after-download.md) | Make a consumed revision inaccessible before acknowledging deletion.     | BA   |
+| [Snap Copy Live](snap-copy-live.md)           | Manage approved temporary membership separately from transfer ownership. | PL   |
+| [Snap Request](snap-request.md)               | Accept append-only contributions while keeping the collection private.   | SR   |
+
+## Verification
+
+Keep OpenAPI examples, error codes, validation and the wire fixtures synchronized. Add unit and end-to-end coverage, then run `npm run check` against disposable storage.
+
+Follow the [project instructions](../AGENTS.md). Update privacy text and release notes when behaviour changes. Keep planned work out of store announcements.

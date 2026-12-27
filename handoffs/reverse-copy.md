@@ -1,0 +1,24 @@
+# Reverse Copy for API
+
+[Project handoffs](README.md) · [Shared feature brief](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/handoffs/reverse-copy.md) · [HTTP contract](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/HTTP.md)
+
+Reserve a waiting receiver without handing it the sender grant.
+
+Depends on authorized receive scopes and the shared event channel.
+
+Related handoffs — [Shared WebSockets](websockets.md)
+
+## Integration points
+
+Build a receive service beside `TransferService`. Reuse `TransferManager.create` and its storage limits after acceptance. Preserve the existing empty-body PUT contract.
+
+## Implementation
+
+1. Reserve a bounded invitation, consume the one-use claim atomically and require receiver approval. Bind grants to role, mode and deadline. Allocate the actual transfer at start.
+2. Persist the invitation-to-transfer link. Check write permission during admission and publication, including manifest writes. Close writes on finish or revoke, leave accepted reads available.
+
+## Acceptance
+
+Test abandoned reservations, mode mismatch, an interrupted start response and close racing a large upload. Confirm that no caller can retrieve a lost write token.
+
+**Cross-client check [RC](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/TESTING.md#scenarios)** — Receive two phone files on the PC, reject a second claimant and verify the phone alone can write. A closed invitation cannot publish another file.
