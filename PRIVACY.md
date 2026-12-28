@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Last updated: 2026-12-22
+Last updated: 2026-12-28
 
 You can use Snap Copy to share files by link or QR code without creating an account.
 Keep both private. Anyone who receives a link or QR code can pass it on.
@@ -23,12 +23,19 @@ size, expiry time and available preview links. With Secure Share, the name stays
 Snap Copy and anyone with the link can still see the file count, encrypted sizes, expiry times
 and which files have previews.
 
+With Reverse Copy, the upload link and QR code include a private write token. Anyone
+with the code or link can add, replace or delete files, delete the transfer or stop
+receiving while the code is active. Keep it private. Write access lasts up to ten minutes
+and ends sooner if you stop receiving. A live connection tells your device when to check
+for changes. Those updates omit filenames and file contents. Stopping uploads leaves
+published files available until they expire or someone deletes them.
+
 ## Storage and deletion <!-- #retention -->
 
 By default, each file and its previews expire one hour after the upload finishes. Adding files
 leaves earlier expiry times unchanged. A replacement file gets its own expiry time.
 
-The transfer link has a separate deadline. A successful request using the sender token can
+The transfer link has a separate deadline. A successful request using the write token can
 renew access, normally for one hour from that request. Failed requests, status checks and
 recipient activity leave the deadline unchanged. If storage is full, renewal may fail.
 
@@ -43,7 +50,8 @@ Recipients can still save copies, which remain on their devices after expiry or 
 We check for expired data every minute and retry failed deletions, so files can remain on disk
 after access ends. We remove the sender access record and Secure Share encryption details
 when we delete the transfer folder. Automatic cleanup removes an expired transfer folder once
-it has gone a full retention period without changes.
+it has gone a full retention period without changes. Empty Reverse Copy transfers can be
+removed sooner when uploads close.
 
 We use temporary storage during uploads and discard temporary files when we reject an upload,
 including when it exceeds a size limit. We also check for abandoned uploads and expired
@@ -55,17 +63,18 @@ In Secure Share, your device unlocks the files without sending the transfer key 
 Snap Copy. We can’t recover that key. Keep a copy somewhere safe and send it separately from
 the link or QR code.
 
-In both modes, the sender receives a separate token to add, replace or delete files and to
-delete the transfer. We store a one-way hash of the token and its expiry time. The link and
-QR code omit the token. In the web app, leaving or refreshing the upload page clears the token
-and ends your ability to manage that transfer.
+A write token lets you manage files and delete the transfer. We store a one-way hash
+of the token and the transfer deadline. Download links and their QR codes omit this token.
+Reverse Copy includes it in the private upload code so the phone can send files.
+Leaving or refreshing the upload page clears the token from the web app. Anyone who
+still has an active upload code can scan it again.
 
 ## Support messages <!-- #support -->
 
 When you use the Support form, we send your email address, subject and message through
 [Mailtrap](https://mailtrap.io/privacy/) to our support inbox so we can respond. Mailtrap
 stores the message and delivery records. File expiry does not delete support correspondence.
-Please leave transfer keys and sender tokens out of support requests.
+Please leave transfer keys, write tokens and upload codes out of support requests.
 
 ## Infrastructure and browser data <!-- #providers -->
 

@@ -12,10 +12,13 @@ import {
   StorageFullException,
   TransferTooLargeException,
 } from '../common/upload-errors.js';
+import { EventTicketsController } from '../events/event-tickets.controller.js';
 import { MailController } from '../mail/mail.controller.js';
 import { SecureController } from '../secure/secure.controller.js';
 import { StandardController } from '../standard/standard.controller.js';
 import { EnvironmentController } from './environment.controller.js';
+import { ReceiveController } from './receive.controller.js';
+import { transferMode } from './transfer-routes.js';
 
 interface Operation {
   responses: Record<string, unknown>;
@@ -58,10 +61,28 @@ const secure = controllerRoutes(SecureController);
 const shared = standard.filter(route => route !== 'get /thumbnail/large/{uuid}/{slug}');
 
 describe('API route contracts', () => {
-  it('matches the package version and public API prefix', () => {
+  it('matches the package, lockfile and public API prefix', () => {
     const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+    const lock = JSON.parse(readFileSync(new URL('../../package-lock.json', import.meta.url), 'utf8'));
+    expect(lock.version).toBe(version);
+    expect(lock.packages[''].version).toBe(version);
     expect(spec.info.version).toBe(version);
     expect(spec.servers.map(server => server.url)).toContain('/api/v' + version.split('.')[0]);
+  });
+
+  it('uses the same transfer modes and JSON errors for receive and ticket requests', () => {
+    expect(spec.components.schemas).toMatchObject({
+      ReceiveMode: { enum: transferMode.options },
+      TicketScope: { properties: { mode: { $ref: '#/components/schemas/ReceiveMode' } } },
+    });
+    for (const operation of [
+      spec.paths['/receive']['post'],
+      spec.paths['/event-tickets']['post'],
+      spec.paths['/secure/manifest/{uuid}']['put'],
+    ]) {
+      expect(Object.keys(operation.responses)).toEqual(expect.arrayContaining(['400', '413', '415']));
+      expect(operation.responses['415']).toEqual({ $ref: '#/components/responses/JsonRequired' });
+    }
   });
 
   it('exposes the same operations except for large previews and manifests', () => {
@@ -83,6 +104,8 @@ describe('API route contracts', () => {
       ...standard,
       ...secure,
       ...controllerRoutes(EnvironmentController),
+      ...controllerRoutes(ReceiveController),
+      ...controllerRoutes(EventTicketsController),
       ...controllerRoutes(MailController),
     ].sort()).toEqual(routes.sort());
   });

@@ -1,6 +1,6 @@
 {
   "name": "snap-copy-api",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Temporary file sharing, image and video previews, and support email for Snap Copy.",
   "private": true,
   "license": "MIT",
@@ -29,8 +29,10 @@
     "@nestjs/config": "^12.1.1",
     "@nestjs/core": "^12.0.1",
     "@nestjs/platform-express": "^12.0.1",
+    "@nestjs/platform-ws": "^12.6.3",
     "@nestjs/schedule": "^12.0.4",
     "@nestjs/throttler": "^6.8.0",
+    "@nestjs/websockets": "^12.6.3",
     "express": "^5.3.0",
     "file-type": "22.3.0",
     "mailtrap": "^6.2.1",
@@ -38,6 +40,7 @@
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
     "sharp": "^0.35.6",
+    "ws": "^8.23.4",
     "zod": "^4.6.7"
   },
   "overrides": {
@@ -58,6 +61,7 @@
     "@types/multer": "^2.3.0",
     "@types/node": "^24.0.0",
     "@types/supertest": "^7.0.0",
+    "@types/ws": "^8.18.2",
     "@vitest/coverage-v8": "^4.1.2",
     "oxlint": "^1.58.0",
     "oxlint-tsgolint": "^7.0.2001",

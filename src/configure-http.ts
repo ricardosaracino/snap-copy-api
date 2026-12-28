@@ -1,6 +1,11 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { requireEmptyBody } from './common/request-body.js';
-import { requireManifestBody } from './secure/secure-request.js';
+import {
+  requireEmptyBody,
+  requireManifestBody,
+  requireReceiveBody,
+} from './common/request-body.js';
+import { requireSecureTransport } from './common/secure-transport.js';
+import { EventsAdapter } from './events/events.adapter.js';
 import { requireUploadBody } from './transfer/receive-files.js';
 import { transferResponseHeaders } from './transfer/transfer-headers.js';
 import { transferPrefixes, transferRoutes } from './transfer/transfer-routes.js';
@@ -9,10 +14,14 @@ import { transferPrefixes, transferRoutes } from './transfer/transfer-routes.js'
 export function configureHttp(app: NestExpressApplication): void {
 
   app.set('trust proxy', 'loopback');
+  app.useWebSocketAdapter(new EventsAdapter(app));
 
-  app.use('/environment', transferResponseHeaders, requireEmptyBody);
+  const { environment, receive, tickets, transfer, upload, download, thumbnail, manifest } =
+    transferRoutes;
 
-  const { transfer, upload, download, thumbnail, manifest } = transferRoutes;
+  app.use(environment, transferResponseHeaders, requireEmptyBody);
+
+  app.use([receive, tickets], transferResponseHeaders, requireSecureTransport, requireReceiveBody);
 
   app.use(
     [transfer, upload, download, thumbnail, transferPrefixes.secure],

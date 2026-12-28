@@ -70,7 +70,7 @@ npm i @nestjs/authentication @nestjs/authorization
 ## Pick the setup
 
 | The app needs                                  | Use                                                                                                                                                                                                                         |
-|------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Bearer JWTs it issues itself, secret up to you | `accessToken` options + `JwtBearerProvider` + `TokenService.issue()`                                                                                                                                                        |
 | A secret or token format fixed by the task     | `@nestjs/jwt` + your own `AuthenticationProvider`                                                                                                                                                                           |
 | Browser sessions                               | `SessionCookieProvider` + `SignInService.signIn()`                                                                                                                                                                          |

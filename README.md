@@ -1,18 +1,24 @@
 # Snap Copy API
 
-[Live Snap Copy demo](https://snapcopy.cc/) · [Architecture](#architecture) · [OpenAPI contract](./openapi.yaml) · [API reference](#api-reference) · [Secure Transfer](#secure-transfer) · [Storage and cleanup](#storage-and-cleanup) · [Development commands](#development-commands) · [Deployment](#droplet-deployment) · [Privacy Policy](#privacy-policy) · [License](#license)
+[Live Snap Copy demo](https://snapcopy.cc/) · [Architecture](#architecture) · [Local development](#local-development) · [OpenAPI contract](./openapi.yaml) · [API reference](#api-reference) · [Reverse Copy](#reverse-copy) · [Secure Transfer](#secure-transfer) · [Storage and cleanup](#storage-and-cleanup) · [Development commands](#development-commands) · [Deployment](#droplet-deployment) · [Privacy Policy](#privacy-policy) · [License](#license)
 
-Snap Copy API 2.0.1 is a NestJS 12 service for temporary file sharing. It stores files on local disk, generates Standard previews with Sharp and optional FFmpeg, and sends support requests through Mailtrap. Each file expires 60 minutes after upload by default. Sender access has a separate deadline.
+Snap Copy API 2.1.0 is a NestJS 12 service for temporary file sharing. Send files by link or start [Reverse Copy](#reverse-copy) to receive uploads from another device. The API stores files on local disk, generates Standard previews with Sharp and optional FFmpeg, and sends support requests through Mailtrap. Each file expires 60 minutes after upload by default. Sender access has a separate deadline.
 
-**Only the sender can add, replace or delete files in either mode.** Anyone with a standard link can read the files. [Secure Transfer](#secure-transfer) also requires a transfer key to decrypt names and contents locally. Review [cleanup behavior](#storage-and-cleanup) before storing files.
+**Anyone with the write token can add, replace or delete files while writes are open.** Anyone with a standard link can read the files. [Secure Transfer](#secure-transfer) also requires a transfer key to decrypt names and contents locally. Review [cleanup behavior](#storage-and-cleanup) before storing files.
 
 ## Architecture
 
 `StandardController` and `SecureController` inherit their shared routes from [`TransferController`](./src/transfer/transfer.controller.ts).
-Standard adds a route for large previews. Dashed arrows show how Secure reads and writes manifests.
+Standard adds a route for large previews. Dashed arrows show Secure manifest operations.
+The diagram uses the paths Nest receives after the proxy removes `/api/v2`.
 
 ```mermaid
 flowchart TD
+  EventTicketsController -->|POST /event-tickets| EventsGateway
+  EventsAdapter -->|WebSocket /events| EventsGateway
+  EventsGateway <-->|Access and revisions| ReceiveService
+  ReceiveController -->|/receive and /receive/:uuid| ReceiveService
+  ReceiveService -->|Select mode| TransferService
   EnvironmentController --> TransferService
   CleanupService --> TransferService
   StandardController -->|extends| shared["TransferController (abstract)"]
@@ -21,7 +27,8 @@ flowchart TD
   MailController --> MailService
   TransferService --> TransferLimits
   TransferService -->|Creates| TransferStorage
-  TransferService -->|Creates| TransferManager
+  TransferService -->|Creates per mode| TransferManager
+  ReceiveService -->|Create, check and stop| TransferManager
   shared --> TransferManager
   SecureService -.-> TransferManager
   TransferManager --> TransferStorage
@@ -40,6 +47,17 @@ Both modes share one [`TransferLimits`](./src/transfer/transfer-limits.ts) insta
 concurrent uploads and the storage budget. [`EnvironmentController`](./src/transfer/environment.controller.ts)
 reads the [public settings](#public-environment) from that instance.
 [`CleanupService`](./src/cleanup.service.ts) calls `cleanup()` on both managers every minute.
+
+For [Reverse Copy](#reverse-copy), [`ReceiveController`](./src/transfer/receive.controller.ts)
+uses [`ReceiveService`](./src/transfer/receive.service.ts) to create a Standard or Secure
+transfer and return its UUID and write token. The selected manager serializes **Stop receiving**
+with publication. It checks access before accepting an upload, before processing staged files
+and again at publication.
+
+[`EventsGateway`](./src/events/events.gateway.ts) asks `ReceiveService` to authorize each
+single-use ticket. In the other direction, the service reports changes to the gateway.
+The gateway groups notifications by transfer and shares one expiry timer across its listeners.
+It sends revisions over a [shared WebSocket](#receive-events) outside the transfer lock.
 
 Both upload handlers return the saved file's metadata. The manager builds that response
 during publication without listing the transfer. The reader uses the same
@@ -65,7 +83,7 @@ npm run start:dev
 
 ### Try a Standard transfer
 
-In a second terminal at the repository root, create a disposable transfer, upload `LICENSE`, download the file as a recipient, then delete the transfer. Run one of the following examples. Both use a fresh UUID and keep the sender token out of the output.
+In a second terminal at the repository root, create a disposable transfer, upload `LICENSE`, download the file as a recipient, then delete the transfer. Run one of the following examples. Both use a fresh UUID and keep `writeToken` out of the output.
 
 **Bash**
 
@@ -104,13 +122,19 @@ In a second terminal at the repository root, create a disposable transfer, uploa
 
 The upload response should identify `LICENSE` with `slug` set to `TElDRU5TRQ`. Bash compares the download with the original. PowerShell prints the license text. Deleting the transfer returns HTTP `204` with no body.
 
+This local API trace includes a recipient listing to verify that it matches the upload response.
+The UUID and timestamps change on every run. The trace omits authorization headers.
+
+![Standard upload of LICENSE, its listing and download, followed by a successful transfer deletion](./docs/screenshots/standard-upload.png)
+
 ## Configuration
 
 The app loads settings through `@nestjs/config`. Values from the process environment override those in `.env`. Restart the app after changing settings.
 
 | Variable                   | Default                     | Purpose                                                                                                           |
-|----------------------------|-----------------------------|-------------------------------------------------------------------------------------------------------------------|
+| -------------------------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | `PORT`                     | `3000`                      | Decimal TCP port from 0 to 65535. Use 0 to let the operating system choose a port.                                |
+| `EVENT_ORIGINS`            | Depends on `NODE_ENV`       | Comma-separated browser origins allowed to connect. See [Receive events](#receive-events).                        |
 | `UPLOAD_DIR`               | `./uploads`                 | Dedicated storage folder, absolute or relative to the app's working directory.                                    |
 | `SECURE_UPLOAD_DIR`        | `./secure-uploads`          | Private directory for secure transfers, separate from standard uploads and the web root.                          |
 | `MAX_FILE_BYTES`           | `100000000`                 | Maximum original bytes per file. Secure allows additional encryption overhead.                                    |
@@ -171,19 +195,98 @@ the settings to explain errors. The API enforces the limits on every request and
 for Secure encryption overhead. Never serialize the full process environment, storage paths, credentials,
 server capacity or usage in this response.
 
+### Reverse Copy
+
+Both modes use the same receive routes. Replace `standard` with `secure` for Secure Copy.
+Send up to 1,024 bytes of uncompressed JSON for creation and event tickets.
+Leave the other receive request bodies empty.
+
+1. Call `POST /receive` with `{"mode":"standard"}`. The API creates a transfer immediately and
+   returns `201` with `uuid`, `writeToken`, `serverTime` and `expiresAt`. Normal transfer and storage
+   limits apply, including the space reserved for a Secure manifest.
+2. Display the private Web upload link as a QR code. Use `/send/:uuid#<writeToken>` or
+   `/secure/send/:uuid#<writeToken>`. The phone reads the token from the fragment, removes
+   the fragment from the address bar and keeps the token in memory.
+3. Use `Authorization: Bearer <writeToken>` for status, stop and event ticket requests.
+   The phone checks `GET /receive/:uuid?mode=standard` and uploads selected files through the
+   usual [upload routes](#upload-validation) with the same token. Skip transfer creation.
+   Secure Copy uses the returned UUID for local encryption and publishes its manifest as usual.
+4. The receiver checks the same GET endpoint on [live updates](#receive-events) or manual refresh.
+   It returns `serverTime`, `expiresAt` and `readable`. When `readable` is true, open or refresh the
+   download view. Secure Copy requires both a stored file and a published manifest.
+5. Call `DELETE /receive/:uuid?mode=standard` to stop writes. The response contains the final
+   `readable` flag. Files already published keep their usual read deadlines.
+
+Keep the QR code private. Anyone who scans it can upload, replace or delete files, delete
+the transfer or stop receiving while write access is open. Use a separate download link
+to share files. Keep the Secure Copy key separate from both links.
+
+The receive deadline is ten minutes after creation or the configured retention period,
+whichever is shorter. Renewing the transfer never extends this deadline. Stopping an empty
+transfer with no pending uploads releases its slot immediately. At startup the API uses
+`receiveId` in `access.json` to reclaim empty Reverse Copy transfers and restore the others
+as read-only. Status, stop and ticket requests return `404` after closure. An expired or missing
+transfer returns `404`. For a closed transfer that still exists, omit the bearer token on reads.
+Using the closed token for a file operation returns `401`.
+
+### Receive events
+
+Call `POST /event-tickets` with the bearer token and `{"kind":"receive","mode":"standard","id":"<uuid>"}`.
+The ticket expires within 30 seconds. Send it once inside a JSON text frame on
+`wss://snapcopy.cc/api/v2/events`. Keep credentials out of API URLs, logs and subprotocols.
+
+```json
+{ "v": 1, "type": "subscribe", "sub": "intake", "ticket": "<ticket>" }
+```
+
+After `subscribed`, check `GET /receive/:uuid?mode=standard` for files already uploaded.
+Check again when `receive.changed` announces a newer `rev` for this subscription and `epoch`.
+On `scope.ended`, stop listening. Send `unsubscribe` with the same `v` and `sub` and no ticket to
+leave early. Reconnecting requires a fresh ticket and another check for files.
+
+In this local trace, the receiver subscribes, checks the transfer after an upload, then
+stops receiving. The last response confirms that the file is still available. The WebSocket
+rows show the event type, subscription and revision. The ticket is omitted.
+
+![A WebSocket subscription at revision 0, a file change at revision 1 and the end of the receive session at revision 2](./docs/screenshots/receive-events.png)
+
+Use a unique `sub` of 1 to 64 ASCII letters, digits, underscores or hyphens per connection.
+The server accepts up to eight subscriptions, 32 frames per second and 4 KiB per text frame.
+It closes connections that have no subscriptions for five seconds. Keep one API instance
+while tickets and listeners live in memory.
+
+| Error code  | How to recover                                                                |
+| ----------- | ----------------------------------------------------------------------------- |
+| `BAD_FRAME` | Send a JSON text frame with version 1 and only the fields for that operation. |
+| `DENIED`    | Check that the transfer is still open and request a fresh ticket.             |
+| `DUPLICATE` | Use a different subscription name or unsubscribe first.                       |
+| `CAPACITY`  | Unsubscribe from an unused scope before subscribing again.                    |
+
+Forward WebSocket upgrades from `/api/v2/events` to `/events`. In production use TLS for
+Reverse Copy, event tickets and sockets, or terminate TLS at a loopback proxy
+that sets `X-Forwarded-Proto: https`. Configure
+`EVENT_ORIGINS` as a comma-separated list of exact browser origins. The default allows
+`https://snapcopy.cc` and also `http://localhost:4200` outside production. Native clients
+without an Origin still require a ticket. The upgrade URL must have no query string or
+WebSocket subprotocol. Ticket issuance and subscriptions never renew access.
+
 ### Sender permissions
 
 When the first file is ready to upload, create the transfer with `PUT /transfer/:uuid` or `PUT /secure/transfer/:uuid`. Use a fresh UUID in the path and send no body. The API normalizes the UUID to lowercase and returns `201` with `{ expiresAt, writeToken }`. An invalid UUID or a nonempty request body returns `400`. Reusing a UUID in the same mode returns `409` and never reveals its token.
 
-Keep the token in memory. Send `Authorization: Bearer <writeToken>` on file uploads, manifest publication and deletions. Missing or incorrect credentials return `401` for active transfers. Reads need only the link. Neither the link nor the QR code includes the sender token. Losing it ends write access. Both modes store only the token digest and expiry in `access.json`.
+Keep `writeToken` in memory. In both Standard and Secure transfers, send `Authorization: Bearer <writeToken>` on file uploads, manifest publication and deletions. There is no separate `Write-Token` header. For [Reverse Copy](#reverse-copy), use the same `writeToken` returned by `POST /receive`.
 
-Sender access starts with the configured retention period. Only a successful operation with a valid sender token can renew it. The new deadline is one hour from success, or the configured retention period if longer. This includes authenticated reads, successful file uploads and deletions, and accepted Secure manifest writes. Uploads must finish publication while the transfer is active.
+Missing or incorrect credentials return `401` for active transfers. Reads need only the download link. Download links and their QR codes exclude `writeToken`. Both modes store the token digest and expiry in `access.json`.
+
+The transfer deadline starts with the configured retention period. Only a successful operation with a valid `writeToken` can renew it. The new deadline is one hour from success, or the configured retention period if longer. This includes authenticated reads, successful file uploads and deletions, and accepted Secure manifest writes. Uploads must finish publication while the transfer is active.
 
 Failed requests, anonymous reads and transfer status checks leave the deadline unchanged. Deleting an entire transfer ends access. If the budget cannot fit a temporary copy of `access.json`, the existing deadline stays in place so senders can still delete files.
 
 ### Upload validation
 
-Both modes validate the request body type before authentication. Uploads require `multipart/form-data` without `Content-Encoding`. Other upload types and encoded request bodies return `415`. Once authenticated, a malformed multipart upload or missing file field returns `400`. Transfer creation, reads, status checks and deletions require an empty body.
+Both modes validate the request body type before authentication. Uploads require `multipart/form-data` without `Content-Encoding`. Other upload types and encoded request bodies return `415`. Once authenticated, a malformed multipart upload or missing file field returns `400`. Transfer creation by `PUT`, reads, status checks and deletions require an empty body.
+
+The API uses the same 1 KiB limit for Reverse Copy creation, event tickets and Secure manifest publication. Send uncompressed `application/json`. Malformed JSON returns `400`, more than 1,024 bytes returns `413` and unsupported media types or compression return `415`.
 
 After authentication, both modes check the whole request's `Content-Length` and count incoming bytes. Standard uses the smaller of the file and transfer limits. Secure uses the transfer limit because the request can include a preview. Both modes cap the payload at the available storage and allow an additional 64 KiB for multipart framing. The API also checks each part, the combined bytes and the staged files before publication. The framing allowance never increases the file or storage limits.
 
@@ -194,7 +297,7 @@ explain the rejection or failure. Keep retry decisions based on HTTP status, inc
 proxy or an older API returns no code.
 
 | HTTP | Code                     | Reason                                                    |
-|------|--------------------------|-----------------------------------------------------------|
+| ---- | ------------------------ | --------------------------------------------------------- |
 | 400  | `FILENAME_TOO_LONG`      | The stored filename would exceed the supported length.    |
 | 413  | `FILE_TOO_LARGE`         | The original exceeds the file allowance.                  |
 | 413  | `TRANSFER_TOO_LARGE`     | The transfer cannot fit the upload, previews or manifest. |
@@ -211,7 +314,7 @@ Upload requests need a transfer UUID. Both `POST /upload` and `POST /secure/uplo
 
 Successful creation, upload, file deletion, manifest, listing, download and preview responses include `Transfer-Expires-At`, the current transfer deadline in ISO 8601 UTC. Whole-transfer deletion leaves no deadline. Each upload response and the corresponding listing entry share the same fixed file deadline in `expiresAt`. Listings omit files that expire while the API checks preview availability. Adding another file extends transfer access without extending earlier files.
 
-At the last known transfer deadline, check `HEAD /transfer/:uuid` or `HEAD /secure/transfer/:uuid` without a token. A `204` reports the current deadline in `Transfer-Expires-At`. A `404` means the transfer is unavailable. These checks never renew access, even if a client includes a sender token. They do not list files or require a Secure manifest.
+At the last known transfer deadline, check `HEAD /transfer/:uuid` or `HEAD /secure/transfer/:uuid` without a token. A `204` reports the current deadline in `Transfer-Expires-At`. A `404` means the transfer is unavailable. These checks never renew access, even if a client includes `writeToken`. They do not list files or require a Secure manifest.
 
 Clients can compare the HTTP `Date` header with the local clock. Recheck after returning to a backgrounded page. A file or preview `404` alone does not mean that the transfer has ended. Keep Secure keys for the remaining files until the transfer ends.
 
@@ -226,7 +329,7 @@ Both modes share 16 upload slots, 10,000 transfer slots and 10 GiB of storage by
 ### Standard transfers and support
 
 | Operation           | Request                            | Success                                   |
-|---------------------|------------------------------------|-------------------------------------------|
+| ------------------- | ---------------------------------- | ----------------------------------------- |
 | `createTransfer`    | `PUT /transfer/:uuid`              | `201` with `{ expiresAt, writeToken }`.   |
 | `checkTransfer`     | `HEAD /transfer/:uuid`             | `204` with `Transfer-Expires-At`.         |
 | `uploadFile`        | `POST /upload/:uuid`               | `200` with the saved file's metadata.     |
@@ -318,7 +421,7 @@ The API streams the file as `application/octet-stream`. The response includes it
 For JPEG, PNG, WebP, and GIF uploads, Sharp generates both WebP previews at quality 80 from one shared input stream. With FFmpeg available, MP4, MOV, and WebM uploads get both previews from a single video frame.
 
 | Client  | File-list field     | Maximum dimensions | Example URL for `photo.png`                                          |
-|---------|---------------------|--------------------|----------------------------------------------------------------------|
+| ------- | ------------------- | ------------------ | -------------------------------------------------------------------- |
 | Desktop | `thumbnailUrl`      | 256 by 256 pixels  | `/thumbnail/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/cGhvdG8ucG5n`       |
 | Android | `thumbnailLargeUrl` | 768 by 768 pixels  | `/thumbnail/large/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/cGhvdG8ucG5n` |
 
@@ -377,7 +480,7 @@ The key entered in the UI is `userSecret`. The browser uses it to derive a `wrap
 ### Secure API operations
 
 | Operation                | Request                             | Success                                                      |
-|--------------------------|-------------------------------------|--------------------------------------------------------------|
+| ------------------------ | ----------------------------------- | ------------------------------------------------------------ |
 | `createSecureTransfer`   | `PUT /secure/transfer/:uuid`        | `201` with `{ expiresAt, writeToken }`.                      |
 | `checkSecureTransfer`    | `HEAD /secure/transfer/:uuid`       | `204` with `Transfer-Expires-At`.                            |
 | `publishSecureManifest`  | `PUT /secure/manifest/:uuid`        | `201` for the JSON manifest or `204` for an identical retry. |
@@ -429,7 +532,7 @@ The API stores and returns every nonempty `thumbnail` byte for byte. There is no
 The app uses canonical, unpadded Base64URL to encode UTF-8 folder and file names. `slug` encodes the whole original filename, including its extension.
 
 | Content          | Location under `UPLOAD_DIR`                             |
-|------------------|---------------------------------------------------------|
+| ---------------- | ------------------------------------------------------- |
 | Sender access    | `<base64url(uuid)>/access.json`                         |
 | Original files   | `<base64url(uuid)>/<slug>`                              |
 | Staged uploads   | `.incoming/<random-filename>`                           |
@@ -445,15 +548,16 @@ In both modes, different uploads can stream in parallel. For the same transfer, 
 ### Cleanup in both modes
 
 On startup the API removes up to four abandoned staging entries at a time, then restores up to
-four transfers at a time in each storage root. It removes expired transfer folders due for
-cleanup, restores sender deadlines and counts stored files, including files outside recognized
-transfers. It checks the size of a Secure manifest only when the folder contains one.
+four transfers at a time in each storage root. It reclaims expired folders due for cleanup and
+empty Reverse Copy transfers before accepting requests. It restores sender deadlines and counts
+stored files, including files outside recognized transfers. It checks the size of a Secure
+manifest only when the folder contains one.
 
 The shared budget counts the bytes in originals, all previews, `access.json`, `manifest.json` and temporary files. Streaming reserves space before writing each chunk. Replacing a file needs space for the staged copy while the old file still exists. Failed deletions stay charged until removal succeeds. The next cleanup retries discarded uploads and revoked transfers. If a transfer folder has been renamed for deletion, access stays revoked during retries.
 
 While the server is running, the cleanup job checks both `UPLOAD_DIR` and `SECURE_UPLOAD_DIR` once a minute. The API stamps each original's modification time at publication, after receiving the upload and rendering any previews. Listing, downloads, preview access and cleanup use that timestamp across restarts. Preserve modification times when moving stored files. Folder retention starts at the folder's last modification time. Both storage roots stay in place.
 
-Cleanup protects active uploads and keeps `access.json` and any `manifest.json` until it removes the transfer folder. That folder must reach the configured age and sender access must have expired. Cleanup still removes expired files and subfolders inside the group. When other folders expire, cleanup removes them and their contents. This includes `.incoming` and `.thumbs`. Publishing a preview refreshes the shared `.thumbs` folder's timestamp so older folders cannot cause early removal of new previews.
+Cleanup protects active uploads and keeps `access.json` and any `manifest.json` until it removes the transfer folder. Normally the folder must reach the configured age and transfer access must have expired. Cleanup also reclaims empty Reverse Copy folders as soon as writes end and no uploads remain in progress. Cleanup still removes expired files and subfolders inside the group. When other folders expire, cleanup removes them and their contents. This includes `.incoming` and `.thumbs`. Publishing a preview refreshes the shared `.thumbs` folder's timestamp so older folders cannot cause early removal of new previews.
 
 The scheduler waits for both modes to finish before starting another sweep, even if one fails.
 Each sweep checks the real path of both roots and skips any root whose path contains a symbolic
@@ -464,7 +568,7 @@ For other filesystem failures, cleanup logs a generic message with a system erro
 `UNKNOWN`. It omits paths and raw error messages because either can reveal filenames and
 transfer identifiers. A failed entry does not prevent the sweep from checking other entries.
 
-Cleanup rechecks each expired transfer entry under the same lock used for replacement and deletion. If an upload is waiting to publish, the API refreshes file counts and storage usage for that transfer before applying its limits.
+Cleanup rechecks each expired transfer entry under the same lock used for replacement and deletion. If a request arrives before the sweep finishes, the API refreshes affected file counts and storage usage before applying upload limits or reporting Reverse Copy availability.
 
 ### Secure transfers
 
@@ -482,7 +586,7 @@ npm audit
 ```
 
 | Command                | Purpose                                                                                               |
-|------------------------|-------------------------------------------------------------------------------------------------------|
+| ---------------------- | ----------------------------------------------------------------------------------------------------- |
 | `npm run check`        | Run all local checks and build the application.                                                       |
 | `npm start`            | Compile and start the application.                                                                    |
 | `npm run start:dev`    | Compile and restart on changes.                                                                       |
@@ -492,7 +596,7 @@ npm audit
 | `npm run typecheck`    | Check TypeScript, including unused locals and parameters, without emitting JavaScript.                |
 | `npm test`             | Run unit tests once.                                                                                  |
 | `npm run test:watch`   | Run unit tests in watch mode.                                                                         |
-| `npm run test:e2e`     | Run HTTP end-to-end tests.                                                                            |
+| `npm run test:e2e`     | Run HTTP and WebSocket end-to-end tests.                                                              |
 | `npm run test:cov`     | Run unit tests with coverage.                                                                         |
 | `npm run test:debug`   | Run unit tests with the Node debugger.                                                                |
 | `npm run lint`         | Run type-aware Oxlint on the application, tests, helpers, scripts and Vitest configurations.          |
@@ -520,7 +624,7 @@ On Linux or macOS, use `FFMPEG_PATH=/path/to/ffmpeg npm run test:e2e`, or leave 
 
 ## Droplet deployment
 
-Deploy the 2.0.1 API and Web build together with the existing `/api/v2` proxy configuration. Clients must read `slug` from upload responses and file listings in both modes. The field rename preserves file URLs and storage paths.
+Deploy API 2.1.0 with a compatible Web build. Keep the `/api/v2` prefix and enable [WebSocket upgrades](#receive-events) for `/api/v2/events`. Clients must read `slug` from upload responses and file listings in both modes. The field rename preserves file URLs and storage paths.
 
 When upgrading from a version before 2.0.0, allow existing transfers to expire before switching. Earlier sender credentials and encrypted manifests cannot be converted by this release. See the [2.0.0 migration notes](./CHANGES.md#breaking-changes-1) for storage paths, limits and client changes.
 

@@ -6,13 +6,8 @@
   },
   "overrides": [
     {
-      "files": [
-        "**/*.{ts,js,mjs,cjs}"
-      ],
-      "excludeFiles": [
-        "**/*.{spec,e2e-spec,test}.*",
-        "**/{test,tests,__tests__}/**"
-      ],
+      "files": ["**/*.{ts,js,mjs,cjs}"],
+      "excludeFiles": ["**/*.{spec,e2e-spec,test}.*", "**/{test,tests,__tests__}/**"],
       "jsPlugins": [
         {
           "name": "local",

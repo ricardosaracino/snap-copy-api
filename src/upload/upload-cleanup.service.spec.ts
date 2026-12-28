@@ -7,7 +7,10 @@ import { basename, dirname, join, parse } from 'node:path';
 import { Readable } from 'node:stream';
 import type { MockInstance } from 'vitest';
 import { groupId } from '../../test/groups.js';
+import { manifestFixture } from '../../test/manifest.js';
 import { CleanupService } from '../cleanup.service.js';
+import { SecureService } from '../secure/secure.service.js';
+import { ReceiveService } from '../transfer/receive.service.js';
 import { paths } from '../transfer/transfer-paths.js';
 import { TRANSFER_CONCURRENCY } from '../transfer/transfer-storage.js';
 import { TransferService } from '../transfer/transfer.service.js';
@@ -235,6 +238,33 @@ describe('upload cleanup', () => {
     expect(transfer.count).toBe(1);
     expect(transfer.bytes).toBe(Buffer.byteLength('replacement'));
     expect(manager.storage.budget.used).toBe(transfer.accessBytes + transfer.bytes);
+  });
+
+  it.each(['standard', 'secure'] as const)('reports the latest %s receive status during cleanup', async mode => {
+    const transfers = new TransferService(new ConfigService({
+      UPLOAD_DIR: join(root, 'standard'),
+      SECURE_UPLOAD_DIR: join(root, 'secure'),
+    }));
+    const receive = new ReceiveService(transfers);
+    const { uuid, writeToken } = await receive.create(mode);
+    const auth = 'Bearer ' + writeToken;
+    const manager = transfers[mode];
+    const name = mode === 'standard' ? 'note.txt' : Buffer.alloc(48).toString('base64url');
+    if (mode === 'secure') {
+      await new SecureService(transfers).publishManifest(uuid, auth, manifestFixture);
+    }
+    const { slug } = await manager.upload(uuid, auth, store =>
+      store(name, 'original', Readable.from([Buffer.alloc(50)])),
+    );
+    await expect(receive.status(mode, uuid, auth)).resolves.toMatchObject({ readable: true });
+    await setAge(join(paths(manager.storage.root, uuid).directory, slug), hour);
+    let status: ReturnType<ReceiveService['status']> | undefined;
+    vi.mocked(rm).mockImplementationOnce(async (entry, options) => {
+      status = receive.status(mode, uuid, auth);
+      await filesystem.rm(entry, options);
+    });
+    await manager.cleanup();
+    await expect(status).resolves.toMatchObject({ readable: false });
   });
 
   it('bounds concurrent work across siblings and nested directories in a single sweep', async () => {

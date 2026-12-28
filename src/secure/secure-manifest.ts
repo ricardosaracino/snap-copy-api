@@ -1,8 +1,7 @@
 import { NotFoundException } from '@nestjs/common';
 import { z } from 'zod';
 import { readStoredJson } from '../common/file-system.js';
-
-export const manifestLimit = 1024;
+import { TRANSFER_JSON_BYTES } from '../transfer/transfer-limits.js';
 
 const format = {
   version: 2,
@@ -34,7 +33,7 @@ export const storedManifestBytes = Buffer.byteLength(
 
 export async function readManifest(path: string) {
 
-  const data = await readStoredJson(path, manifestLimit, secureManifest);
+  const data = await readStoredJson(path, TRANSFER_JSON_BYTES, secureManifest);
 
   return data?.value;
 }

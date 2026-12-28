@@ -4,6 +4,8 @@
 
 ### Added
 
+- Add Reverse Copy for Standard and Secure transfers. Create a transfer with `POST /receive`, use its write token for QR uploads and stop writes without removing published files. Limit write access to ten minutes or the configured retention period, whichever is shorter.
+- Issue single-use tickets for live transfer updates over a shared WebSocket. Forward WebSocket upgrades to `/events` and configure allowed origins before enabling the feature.
 - Document proposed API features and their acceptance tests in the [implementation handoffs](handoffs/README.md).
 - Expose the active file, file count, transfer size and retention settings at `GET /environment` for both sharing modes. Return only public values and disable caching.
 - Include error codes for long filenames, size, file count and storage rejections, busy uploads and active transfer limits. Preserve the HTTP statuses used by existing clients.
@@ -14,6 +16,7 @@
 - Skip already counted transfer folders when scheduling storage scans. Reuse the access record size on startup, skip size checks for absent manifests and remove up to four abandoned staging entries at a time.
 - Reuse the uploaded filename and slug when building the response. Avoid checking missing preview folders twice during uploads and deletions.
 - Pass decoded video frames directly to Sharp and share the large preview size between Sharp and FFmpeg.
+- Skip preview rendering for uploads stopped during streaming. Share a fixed expiry timer across listeners on the same Reverse Copy transfer.
 - Clarify in the [privacy policy](./PRIVACY.md) what transfer links reveal, when files become unavailable, how deletion works and how support messages and diagnostic logs are handled.
 
 ### Fixed
@@ -21,6 +24,7 @@
 - Validate `UPLOAD_RETENTION_MINUTES` like the other transfer limits. Use positive decimal digits such as `60` in place of hexadecimal or scientific notation.
 - Wait for cleanup in both modes to finish before starting the next sweep, even when one storage scan fails.
 - Document `code` as an optional top-level field in OpenAPI error responses so generated clients can read upload rejection reasons.
+- Refresh Reverse Copy availability when cleanup removes the last original. Reclaim empty, read-only transfers at startup so they stop consuming storage and transfer slots.
 
 ### Breaking Changes
 
@@ -34,12 +38,14 @@
 
 - Share storage path validation, filename handling, directory traversal, stored JSON validation and upload cancellation across Standard and Secure transfers.
 - Reuse upload and listing helpers in HTTP tests. Check OpenAPI error codes against the NestJS exceptions and verify filesystem calls during uploads and restarts.
-- Update the README architecture diagram, multipart size guidance and download examples. Apply project formatting to source, configuration and documentation.
+- Update the README architecture diagram, multipart size guidance and download examples. Add screenshots of a Standard upload and live Reverse Copy events. Clarify the difference between the current API and the proposed receiver approval flow.
+- Share bounded JSON parsing across receive requests, event tickets and Secure manifests. Reuse transfer modes, routes and token validation across HTTP and WebSocket handlers.
+- Apply project formatting to source, configuration and documentation.
 - Limit agent work to the API by default. Require explicit permission for each task that involves other repositories or their documentation.
 - Require agents to keep the README architecture diagram and its explanation in sync with the code and verify that the updated diagram renders.
 - Require agents to suggest one commit message per repository covering all pending changes, including work from earlier tasks.
 - Use concrete NestJS exceptions for upload and transfer limits in both sharing modes.
-- Update the API version to 2.0.1 in the npm package, lockfile and OpenAPI contract.
+- Update the API version to 2.1.0 in the npm package, lockfile and OpenAPI contract.
 
 ## [2.0.0] - Draft
 

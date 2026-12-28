@@ -1,5 +1,8 @@
-## Release 2.0.1
+## Release 2.1.0
 
+- Scan a private QR code on your computer with your phone and choose files to send.
+- See files arrive as the sender uploads them and stop receiving when you are done.
+- Keep downloading files that arrived before you stopped receiving.
 - See which limit stopped an upload and when the service is too busy to accept it.
 - See when each file expires as soon as the upload finishes.
 - The updated privacy policy explains what people with a link can see and when files expire.

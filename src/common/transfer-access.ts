@@ -13,6 +13,7 @@ import {
   readStoredJson,
 } from './file-system.js';
 import { OperationQueue } from './operation-queue.js';
+import { groupId } from './storage-name.js';
 
 const accessWrites = new OperationQueue();
 
@@ -20,11 +21,18 @@ const SENDER_LIFETIME_MS = 60 * 60_000;
 
 const ACCESS_RECORD_LIMIT = 512;
 
-const WRITE_TOKEN_BYTES = 32;
+const TOKEN_BYTES = 32;
+
+const tokenFormat = `[A-Za-z0-9_-]{${Math.ceil((TOKEN_BYTES * 4) / 3)}}`;
+
+const bearer = new RegExp(`^Bearer (${tokenFormat})$`, 'i');
+
+export const grantToken = z.string().regex(new RegExp(`^${tokenFormat}$`));
 
 const accessRecord = z.strictObject({
   expiresAt: z.int().positive(),
   digest: z.string().regex(/^[a-f0-9]{64}$/),
+  receiveId: groupId.optional(),
 });
 
 type AccessRecord = z.infer<typeof accessRecord>;
@@ -33,12 +41,23 @@ export interface StoredAccess extends AccessRecord {
   accessBytes: number;
 }
 
-function digest(value: string) {
+export function grantDigest(value: string) {
 
   return createHash('sha256').update(value).digest();
 }
 
-export async function createTransfer(storage: TransferStorage, directory: string) {
+export function createGrant() {
+
+  const token = randomBytes(TOKEN_BYTES).toString('base64url');
+
+  return { token, digest: grantDigest(token).toString('hex') };
+}
+
+export async function createTransfer(
+  storage: TransferStorage,
+  directory: string,
+  receiveId?: string,
+) {
 
   const { root, retention, budget, manifestBytes } = storage;
 
@@ -50,11 +69,12 @@ export async function createTransfer(storage: TransferStorage, directory: string
 
   const temporary = join(root, '.creating-' + randomUUID());
 
-  const writeToken = randomBytes(WRITE_TOKEN_BYTES).toString('base64url');
+  const grant = createGrant();
 
   const record = {
     expiresAt: Date.now() + retention,
-    digest: digest(writeToken).toString('hex'),
+    digest: grant.digest,
+    receiveId,
   };
 
   const data = Buffer.from(JSON.stringify(record));
@@ -88,7 +108,10 @@ export async function createTransfer(storage: TransferStorage, directory: string
 
   const expiresAt = new Date(record.expiresAt).toISOString();
 
-  return { record: { ...record, accessBytes: data.length }, response: { expiresAt, writeToken } };
+  return {
+    record: { ...record, accessBytes: data.length },
+    response: { expiresAt, writeToken: grant.token },
+  };
 }
 
 export async function readAccess(path: string, expected?: AccessRecord): Promise<StoredAccess> {
@@ -101,7 +124,12 @@ export async function readAccess(path: string, expected?: AccessRecord): Promise
 
   const record = data.value;
 
-  if (expected && (record.digest !== expected.digest || record.expiresAt !== expected.expiresAt)) {
+  if (
+    expected &&
+    (record.digest !== expected.digest ||
+      record.expiresAt !== expected.expiresAt ||
+      record.receiveId !== expected.receiveId)
+  ) {
     throw new NotFoundException();
   }
 
@@ -135,11 +163,11 @@ export function checkExpiry(record: AccessRecord) {
   }
 }
 
-export function requireSender(record: AccessRecord, authorization: string) {
+export function requireSender(record: AccessRecord, authorization?: string) {
 
-  const token = /^Bearer ([a-z\d_-]{43})$/i.exec(authorization)?.[1];
+  const token = bearer.exec(authorization ?? '')?.[1];
 
-  if (!token || !timingSafeEqual(digest(token), Buffer.from(record.digest, 'hex'))) {
+  if (!token || !timingSafeEqual(grantDigest(token), Buffer.from(record.digest, 'hex'))) {
     throw new UnauthorizedException();
   }
 }
@@ -166,17 +194,16 @@ async function persistRenewal(transfer: Transfer, storage: TransferStorage) {
 
   await ensureDirectory(transfer.staging);
 
-  const temporary = join(transfer.staging, randomUUID());
-
-  const updated = { expiresAt, digest: record.digest };
+  const updated = { expiresAt, digest: record.digest, receiveId: record.receiveId };
 
   const data = Buffer.from(JSON.stringify(updated));
 
-  // Keep the current deadline if there is no room for the atomic replacement.
   // Even a completely full store must allow authenticated reads and deletion.
   if (data.length > storage.budget.available) {
     return;
   }
+
+  const temporary = join(transfer.staging, randomUUID());
 
   storage.budget.reserve(data.length);
 

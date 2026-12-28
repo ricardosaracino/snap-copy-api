@@ -7,27 +7,17 @@
   "overrides": [
     {
       "files": "**/*.{ts,md}",
-      "excludeFiles": [
-        "**/*.{spec,e2e-spec,test}.*",
-        "**/{test,tests,__tests__}/**"
-      ],
+      "excludeFiles": ["**/*.{spec,e2e-spec,test}.*", "**/{test,tests,__tests__}/**"],
       "options": {
-        "plugins": [
-          "./scripts/block-spacing.cjs"
-        ]
+        "plugins": ["./scripts/block-spacing.cjs"]
       }
     },
     {
       "files": "**/*.{js,mjs,cjs}",
-      "excludeFiles": [
-        "**/*.{spec,e2e-spec,test}.*",
-        "**/{test,tests,__tests__}/**"
-      ],
+      "excludeFiles": ["**/*.{spec,e2e-spec,test}.*", "**/{test,tests,__tests__}/**"],
       "options": {
         "parser": "espree",
-        "plugins": [
-          "./scripts/block-spacing.cjs"
-        ]
+        "plugins": ["./scripts/block-spacing.cjs"]
       }
     }
   ]

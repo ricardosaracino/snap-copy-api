@@ -10,7 +10,7 @@ Nest integrates the common ORMs; pick one per app and keep queries in services o
 controllers.
 
 |                                                      | Package                                   | Docs                                    |
-|------------------------------------------------------|-------------------------------------------|-----------------------------------------|
+| ---------------------------------------------------- | ----------------------------------------- | --------------------------------------- |
 | Drizzle (SQL-like, schema in TypeScript, no classes) | `@nestjs/drizzle` + `drizzle-orm@rc` (v1) | https://docs.nestjs.com/data/drizzle.md |
 | TypeORM (entity classes, repositories)               | `@nestjs/typeorm` + `typeorm`             | https://docs.nestjs.com/data/typeorm.md |
 | Prisma, MongoDB (Mongoose), Sequelize, MikroORM      |                                           | `/data/prisma`, `/data/mongodb`, ...    |

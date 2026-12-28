@@ -9,6 +9,8 @@ import { encryptedFileLimit } from '../secure/secure-files.js';
 
 const GIBIBYTE = 1024 ** 3;
 
+export const TRANSFER_JSON_BYTES = 1024;
+
 // Keep the reason with the limit when several budgets apply to the same stream.
 export interface UploadLimit {
   readonly bytes: number;

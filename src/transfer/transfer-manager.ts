@@ -1,4 +1,9 @@
-import { BadRequestException, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Logger,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { lstat, readdir, rename, unlink, utimes, writeFile } from 'node:fs/promises';
@@ -35,7 +40,12 @@ import type { ThumbnailService } from '../thumbnail/thumbnail.service.js';
 import { StagedUpload } from './staged-upload.js';
 import type { UploadLimit } from './transfer-limits.js';
 import { type FileRules, TransferReader } from './transfer-reader.js';
-import { type Transfer, TRANSFER_CONCURRENCY, TransferStorage } from './transfer-storage.js';
+import {
+  type ReceiveAccess,
+  type Transfer,
+  TRANSFER_CONCURRENCY,
+  TransferStorage,
+} from './transfer-storage.js';
 
 type UploadPart = 'original' | 'preview';
 
@@ -98,11 +108,11 @@ export class TransferManager {
     this.partLimit = this.acceptsPreview ? transferLimit : this.fileLimit;
   }
 
-  create(rawUuid: string) {
+  create(rawUuid: string, receive?: ReceiveAccess) {
 
     const uuid = requireGroupId(rawUuid);
 
-    return this.operations.run(uuid, () => this.storage.create(uuid));
+    return this.operations.run(uuid, () => this.storage.create(uuid, receive));
   }
 
   async check(rawUuid: string): Promise<void> {
@@ -139,24 +149,68 @@ export class TransferManager {
 
     if (authorization !== undefined) {
       requireSender(record, authorization);
+      this.checkReceiveAccess(transfer);
       await this.refreshUsageAfterCleanup(uuid, transfer);
     }
 
     return transfer;
   }
 
-  // The caller holds the transfer lock. A writer can run before the sweep's final recount.
+  private checkReceiveAccess(transfer: Transfer) {
+
+    // On restart the receive marker survives, but the right to write does not.
+    if (transfer.receiveId && !transfer.receive?.writable()) {
+      throw new UnauthorizedException();
+    }
+  }
+
+  // A writer or receive status check can run before the sweep's final recount.
   private async refreshUsageAfterCleanup(uuid: string, transfer: Transfer) {
 
     if (this.pendingCleanup.has(uuid)) {
+      const { count, bytes } = transfer;
+
       await this.storage.recount(transfer);
       this.pendingCleanup.delete(uuid);
+
+      if (transfer.count !== count || transfer.bytes !== bytes) {
+        transfer.receive?.changed();
+      }
     }
   }
 
   run<T>(rawUuid: string, authorization: string | undefined, action: TransferAction<T>) {
 
     return this.runActive(requireGroupId(rawUuid), authorization, action);
+  }
+
+  // Authenticate receive operations under the same lock as publication, without renewing access.
+  runReceive<T>(
+    rawUuid: string,
+    authorization: string | undefined,
+    action: (transfer: Transfer, access: ReceiveAccess) => T | Promise<T>,
+  ) {
+
+    return this.run(rawUuid, undefined, async (transfer, uuid) => {
+
+      const { receive } = transfer;
+
+      if (!receive?.writable()) {
+        throw new NotFoundException();
+      }
+
+      requireSender(transfer, authorization);
+
+      if (this.pendingCleanup.has(uuid)) {
+        await this.refreshUsageAfterCleanup(uuid, transfer);
+
+        if (!receive.writable()) {
+          throw new NotFoundException();
+        }
+      }
+
+      return action(transfer, receive);
+    });
   }
 
   private runActive<T>(uuid: string, authorization: string | undefined, action: TransferAction<T>) {
@@ -217,6 +271,7 @@ export class TransferManager {
 
       await writeFile(temporary, bytes, { flag: 'wx', mode: PRIVATE_FILE_MODE });
       checkExpiry(transfer);
+      this.checkReceiveAccess(transfer);
       await rename(temporary, transfer.manifest);
 
     } catch (error) {
@@ -233,6 +288,8 @@ export class TransferManager {
 
     transfer.manifestReservation = 0;
     transfer.bytes += bytes.length;
+
+    transfer.receive?.changed();
   }
 
   async upload(
@@ -341,6 +398,8 @@ export class TransferManager {
 
         checkExpiry(transfer);
 
+        this.checkReceiveAccess(transfer);
+
         await original.verify(this.options.minimumBytes);
 
         await preview?.verify();
@@ -355,6 +414,8 @@ export class TransferManager {
           preview?.size ? preview : undefined,
           thumbnails,
         );
+
+        transfer.receive?.changed();
 
         await renewAccess(transfer, this.storage);
 
@@ -388,9 +449,9 @@ export class TransferManager {
 
     const [small, large] = exists
       ? await Promise.all([
-        regularFile(join(folder, previewNames.small)),
-        regularFile(join(folder, previewNames.large)),
-      ])
+          regularFile(join(folder, previewNames.small)),
+          regularFile(join(folder, previewNames.large)),
+        ])
       : [];
 
     const bytes = (small?.size ?? 0) + (large?.size ?? 0);
@@ -529,6 +590,8 @@ export class TransferManager {
 
     checkExpiry(transfer);
 
+    this.checkReceiveAccess(transfer);
+
     await rename(stage.path, path).catch(fileSystemError);
 
     transfer.bytes += stage.size - replaced;
@@ -633,6 +696,8 @@ export class TransferManager {
     transfer.bytes -= size;
 
     this.storage.budget.used -= size;
+
+    transfer.receive?.changed();
   }
 
   delete(rawUuid: string, authorization?: string, slug?: string) {
@@ -665,6 +730,16 @@ export class TransferManager {
     });
   }
 
+  private abandoned(transfer: Transfer) {
+
+    return (
+      transfer.receiveId &&
+      !transfer.count &&
+      !transfer.pending.size &&
+      !transfer.receive?.writable()
+    );
+  }
+
   async cleanup() {
 
     if (!(await isRealPath(this.storage.root))) {
@@ -677,7 +752,7 @@ export class TransferManager {
     const inFlight = new Set(this.pendingManifests);
 
     for (const [uuid, transfer] of this.storage.transfers) {
-      if (transfer.removedPath) {
+      if (transfer.removedPath || this.abandoned(transfer)) {
         this.pendingCleanup.add(uuid);
       }
 
@@ -709,7 +784,7 @@ export class TransferManager {
 
             const transfer = this.storage.transfers.get(uuid);
 
-            if (transfer && !transfer.removedPath) {
+            if (transfer && !transfer.removedPath && !this.abandoned(transfer)) {
               return this.refreshUsageAfterCleanup(uuid, transfer);
             }
 

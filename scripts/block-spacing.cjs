@@ -252,7 +252,7 @@ const printer = {
 
     // Prettier preserves blank lines. Mask extra newlines between entries in the parent's
     // spacing input only, keeping source offsets and the text printed for each child intact.
-    let {originalText} = options;
+    let { originalText } = options;
 
     for (const [index, newlines] of gaps) {
       if (newlines !== 1) {
@@ -294,7 +294,7 @@ const printer = {
     }
 
     const parentOptions =
-      originalText === options.originalText ? options : {...options, originalText};
+      originalText === options.originalText ? options : { ...options, originalText };
 
     return printers.estree.print(path, parentOptions, printChild, args);
   },

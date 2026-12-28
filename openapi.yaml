@@ -2,11 +2,13 @@ openapi: 3.0.3
 
 info:
   title: Snap Copy API
-  version: 2.0.1
+  version: 2.1.0
   description: |
-    Share standard files, store client-encrypted Secure Transfers, and send support requests.
+    Share Standard or client-encrypted Secure files, receive uploads from another device
+    with Reverse Copy and send support requests.
 
-    Create a transfer using a fresh UUID. Both modes return a sender-only writeToken.
+    Create a transfer using a fresh UUID or let POST /receive allocate one for Reverse Copy.
+    Both modes issue a writeToken once at creation.
     Send it as a bearer credential for uploads, manifest writes and deletions.
     Reads work with the link alone. Only successful sender reads and writes renew access
     for one hour from success or the configured retention period if longer. Failures leave
@@ -14,7 +16,7 @@ info:
     If there is no room to renew access, the previous deadline remains in effect.
     Both modes check the upload media type before authentication. They return 415 for
     unsupported content types and encoded uploads. Only uploads and Secure manifest writes
-    accept a request body on transfer routes.
+    accept a request body on the standard and secure file routes.
     Both modes check multipart Content-Length and count incoming bytes, including chunked
     requests. On a size violation the API stops writing the file and sends 413. It discards
     any remaining bytes so the client can receive the response. A browser may finish sending
@@ -25,7 +27,7 @@ info:
     framing. File, preview and combined payload checks exclude framing.
     Missing or expired transfers return 404 even before cleanup.
     The API rechecks deadlines before returning a listing or handing off a download.
-    Successful transfer operations except whole-transfer deletion return
+    Successful file transfer operations except whole-transfer deletion return
     Transfer-Expires-At in UTC. HEAD reports the current deadline without renewing it.
     The API exposes Transfer-Expires-At and Date to browser clients on permitted origins.
     Each file expires independently after upload completion. At its deadline, listings
@@ -55,11 +57,25 @@ servers:
   - url: /api/v2
     description: Same-origin API through the Web development proxy or production Nginx.
 
-security: [ ]
+security: []
 
 tags:
+  - name: Reverse Copy
+    description: |
+      POST /receive creates a transfer. Put writeToken in the fragment of the private
+      Web upload link and keep it in memory. Anyone with this link can upload, replace
+      or delete files, delete the transfer or stop receiving while write access is open.
+      Send writeToken as a bearer credential. Never put it in an API URL or a download
+      link. Use the returned UUID for existing upload and Secure manifest routes.
+      Write access ends after ten minutes or the configured retention period, whichever
+      is shorter. Stopping or restarting the API closes writes. Published files retain
+      their normal read deadlines. Omit the closed token when reading published files.
+      Send empty bodies unless a request schema is present. Receive status, stop and
+      ticket requests never extend either deadline. These routes require HTTPS outside
+      local development.
+
   - name: Secure Transfer
-    description: Store opaque ciphertext with sender-only writes over HTTPS.
+    description: Store opaque ciphertext with authenticated writes over HTTPS.
 
   - name: Files
     description: Create and manage Standard transfers and their files and previews.
@@ -68,9 +84,167 @@ tags:
     description: Send a support request to the configured support email address.
 
 paths:
+  /event-tickets:
+    post:
+      tags: [Reverse Copy]
+      operationId: createEventTicket
+      summary: Authorize a single-use WebSocket subscription with the transfer write token
+      description: |
+        Connect to /events on the API origin. Send the ticket once inside a JSON text
+        frame with v 1, type subscribe and a unique sub. After subscribed, refresh
+        receive status over HTTP. Repeat on receive.changed and stop on scope.ended.
+        A reconnect requires a new ticket. Keep credentials out of the upgrade URL.
+      security:
+        - TransferWriter: []
+      requestBody:
+        required: true
+        description: Send at most 1 KiB of uncompressed JSON.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TicketScope'
+      responses:
+        '201':
+          $ref: '#/components/responses/EventTicket'
+        '400':
+          $ref: '#/components/responses/InvalidReceiveRequest'
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '404':
+          $ref: '#/components/responses/ReceiveUnavailable'
+        '413':
+          $ref: '#/components/responses/ReceiveTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
+        '429':
+          $ref: '#/components/responses/CreationRateLimited'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          description: The server has reached its outstanding ticket limit.
+
+  /receive:
+    post:
+      tags: [Reverse Copy]
+      operationId: createReceiveTransfer
+      summary: Create a transfer and issue its write token for a private upload link
+      requestBody:
+        required: true
+        description: Send at most 1 KiB of uncompressed JSON.
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mode]
+              properties:
+                mode:
+                  $ref: '#/components/schemas/ReceiveMode'
+      responses:
+        '201':
+          description: New transfer. Keep the UUID and write token in memory. The API cannot recover the token.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ReceiveTiming'
+                  - type: object
+                    required: [uuid, writeToken]
+                    properties:
+                      uuid:
+                        $ref: '#/components/schemas/Uuid'
+                      writeToken:
+                        $ref: '#/components/schemas/Token'
+        '400':
+          $ref: '#/components/responses/InvalidReceiveRequest'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '409':
+          $ref: '#/components/responses/TransferExists'
+        '413':
+          $ref: '#/components/responses/TransferLimit'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
+        '429':
+          $ref: '#/components/responses/CreationRateLimited'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
+  /receive/{uuid}:
+    parameters:
+      - $ref: '#/components/parameters/Uuid'
+      - $ref: '#/components/parameters/ReceiveMode'
+    get:
+      tags: [Reverse Copy]
+      operationId: checkReceiveTransfer
+      summary: Check write access and file availability without renewing either deadline
+      security:
+        - TransferWriter: []
+      responses:
+        '200':
+          description: The transfer is accepting uploads.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ReceiveTiming'
+                  - $ref: '#/components/schemas/ReceiveAvailability'
+        '400':
+          $ref: '#/components/responses/InvalidReceiveRequest'
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '404':
+          $ref: '#/components/responses/ReceiveUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    delete:
+      tags: [Reverse Copy]
+      operationId: stopReceiving
+      summary: Stop writes and report whether published files are available
+      security:
+        - TransferWriter: []
+      responses:
+        '200':
+          description: Write access has ended. Published files keep their usual read deadlines.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReceiveAvailability'
+        '400':
+          $ref: '#/components/responses/InvalidReceiveRequest'
+        '401':
+          $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '404':
+          $ref: '#/components/responses/ReceiveUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /environment:
     get:
-      tags: [ Files ]
+      tags: [Files]
       operationId: getEnvironment
       summary: Read public upload settings for both sharing modes
       description: |
@@ -83,7 +257,7 @@ paths:
             Cache-Control:
               schema:
                 type: string
-                enum: [ no-store ]
+                enum: [no-store]
           content:
             application/json:
               schema:
@@ -93,7 +267,7 @@ paths:
 
   /transfer/{uuid}:
     head:
-      tags: [ Files ]
+      tags: [Files]
       operationId: checkTransfer
       summary: Check standard transfer access without renewing it
       description: The check ignores sender credentials and does not list files.
@@ -110,11 +284,11 @@ paths:
           $ref: '#/components/responses/StatusCheckFailed'
 
     put:
-      tags: [ Files ]
+      tags: [Files]
       operationId: createTransfer
       summary: Create a standard transfer
       description: |
-        Use a fresh UUID in the path and send no body. Save the sender token from the response.
+        Use a fresh UUID in the path and send no body. Save the write token from the response.
         Creation allows 30 requests per minute per client address.
       parameters:
         - $ref: '#/components/parameters/Uuid'
@@ -135,11 +309,11 @@ paths:
           $ref: '#/components/responses/TransferUnavailable'
 
     delete:
-      tags: [ Files ]
+      tags: [Files]
       operationId: deleteTransfer
-      summary: Revoke the sender token and delete all transfer data
+      summary: Revoke the write token and delete all transfer data
       security:
-        - TransferWriter: [ ]
+        - TransferWriter: []
       parameters:
         - $ref: '#/components/parameters/Uuid'
       responses:
@@ -156,7 +330,7 @@ paths:
 
   /secure/transfer/{uuid}:
     head:
-      tags: [ Secure Transfer ]
+      tags: [Secure Transfer]
       operationId: checkSecureTransfer
       summary: Check secure transfer access without renewing it
       description: The check ignores sender credentials and does not list files.
@@ -173,12 +347,12 @@ paths:
           $ref: '#/components/responses/StatusCheckFailed'
 
     put:
-      tags: [ Secure Transfer ]
+      tags: [Secure Transfer]
       operationId: createSecureTransfer
       summary: Create a secure transfer
       description: |
         Call when the first encrypted file is ready. Use a fresh UUID and send no body.
-        Creation starts the transfer lifetime. Use the returned sender token for both
+        Creation starts the transfer lifetime. Use the returned write token for both
         the file upload and the independent manifest request. Creation reserves the stored
         manifest size against both the transfer and shared storage limits. It returns 413
         if there is insufficient space.
@@ -202,11 +376,11 @@ paths:
           $ref: '#/components/responses/TransferUnavailable'
 
     delete:
-      tags: [ Secure Transfer ]
+      tags: [Secure Transfer]
       operationId: deleteSecureTransfer
-      summary: Revoke the sender token and delete all transfer data
+      summary: Revoke the write token and delete all transfer data
       security:
-        - TransferWriter: [ ]
+        - TransferWriter: []
       parameters:
         - $ref: '#/components/parameters/Uuid'
       responses:
@@ -225,14 +399,14 @@ paths:
     parameters:
       - $ref: '#/components/parameters/Uuid'
     put:
-      tags: [ Secure Transfer ]
+      tags: [Secure Transfer]
       operationId: publishSecureManifest
       summary: Store JSON encryption details for the transfer
       description: |
         Send once alongside the first upload. Files may arrive first. Recipients need these
         details to decrypt the files. Retry a failed request with the same JSON.
       security:
-        - TransferWriter: [ ]
+        - TransferWriter: []
       requestBody:
         required: true
         description: Send at most 1 KiB of uncompressed JSON. Retries may reorder fields.
@@ -270,14 +444,14 @@ paths:
         '413':
           $ref: '#/components/responses/TransferLimit'
         '415':
-          description: Expected uncompressed application/json.
+          $ref: '#/components/responses/JsonRequired'
         '500':
           $ref: '#/components/responses/InternalServerError'
     get:
-      tags: [ Secure Transfer ]
+      tags: [Secure Transfer]
       security:
-        - { }
-        - TransferWriter: [ ]
+        - {}
+        - TransferWriter: []
       operationId: downloadSecureManifest
       summary: Fetch encryption details to unlock the transfer before listing files
       responses:
@@ -305,16 +479,16 @@ paths:
 
   /secure/upload/{uuid}:
     post:
-      tags: [ Secure Transfer ]
+      tags: [Secure Transfer]
       operationId: uploadSecureFile
       summary: Store an encrypted file and its optional encrypted preview
       description: |
-        Uploads require a valid sender token and can proceed without a manifest.
+        Uploads require a valid write token and can proceed without a manifest.
         Use the encrypted filename for both multipart filenames. Keep all bytes
         and the filename identical on retries. An existing name is replaced.
         Default limits allow 1,000 originals and 1 GiB including previews and the manifest.
       security:
-        - TransferWriter: [ ]
+        - TransferWriter: []
       parameters:
         - $ref: '#/components/parameters/Uuid'
       requestBody:
@@ -323,7 +497,7 @@ paths:
           multipart/form-data:
             schema:
               type: object
-              required: [ file ]
+              required: [file]
               additionalProperties: false
               properties:
                 file:
@@ -371,10 +545,10 @@ paths:
 
   /secure/download/{uuid}:
     get:
-      tags: [ Secure Transfer ]
+      tags: [Secure Transfer]
       security:
-        - { }
-        - TransferWriter: [ ]
+        - {}
+        - TransferWriter: []
       operationId: listSecureFiles
       summary: List encrypted filenames, byte counts, expiry times and preview paths
       description: |
@@ -411,10 +585,10 @@ paths:
 
   /secure/download/{uuid}/{slug}:
     get:
-      tags: [ Secure Transfer ]
+      tags: [Secure Transfer]
       security:
-        - { }
-        - TransferWriter: [ ]
+        - {}
+        - TransferWriter: []
       operationId: downloadSecureFile
       summary: Retrieve the encrypted original by encrypted filename
       parameters:
@@ -434,10 +608,10 @@ paths:
 
   /secure/thumbnail/{uuid}/{slug}:
     get:
-      tags: [ Secure Transfer ]
+      tags: [Secure Transfer]
       security:
-        - { }
-        - TransferWriter: [ ]
+        - {}
+        - TransferWriter: []
       operationId: getSecureThumbnail
       summary: Retrieve the encrypted preview by encrypted filename
       parameters:
@@ -457,11 +631,11 @@ paths:
 
   /secure/upload/{uuid}/{slug}:
     delete:
-      tags: [ Secure Transfer ]
+      tags: [Secure Transfer]
       operationId: deleteSecureFile
       summary: Remove the encrypted original and preview together
       security:
-        - TransferWriter: [ ]
+        - TransferWriter: []
       parameters:
         - $ref: '#/components/parameters/Uuid'
         - $ref: '#/components/parameters/SecureSlug'
@@ -548,7 +722,7 @@ paths:
       tags:
         - Files
       security:
-        - TransferWriter: [ ]
+        - TransferWriter: []
       operationId: uploadFile
       summary: Upload or replace one file
       description: |
@@ -627,7 +801,7 @@ paths:
       tags:
         - Files
       security:
-        - TransferWriter: [ ]
+        - TransferWriter: []
       operationId: deleteFile
       summary: Delete one uploaded file
       description: |
@@ -664,8 +838,8 @@ paths:
       tags:
         - Files
       security:
-        - { }
-        - TransferWriter: [ ]
+        - {}
+        - TransferWriter: []
       operationId: listFiles
       summary: List files, sizes, expiry times, and thumbnail URLs for an identifier
       description: |
@@ -718,7 +892,7 @@ paths:
                 noFiles:
                   summary: Active transfer with no files
                   value:
-                    files: [ ]
+                    files: []
 
         '400':
           $ref: '#/components/responses/InvalidTransferRequest'
@@ -736,8 +910,8 @@ paths:
       tags:
         - Files
       security:
-        - { }
-        - TransferWriter: [ ]
+        - {}
+        - TransferWriter: []
       operationId: downloadFile
       summary: Download one file as binary data
       description: |
@@ -794,8 +968,8 @@ paths:
       tags:
         - Files
       security:
-        - { }
-        - TransferWriter: [ ]
+        - {}
+        - TransferWriter: []
       operationId: getThumbnail
       summary: Fetch a generated image or video thumbnail
       description: |
@@ -835,8 +1009,8 @@ paths:
       tags:
         - Files
       security:
-        - { }
-        - TransferWriter: [ ]
+        - {}
+        - TransferWriter: []
       operationId: getLargeThumbnail
       summary: Fetch a large image or video thumbnail for Android
       description: |
@@ -877,7 +1051,7 @@ components:
     TransferWriter:
       type: http
       scheme: bearer
-      description: Use writeToken for writes or to renew sender access on a read. It cannot unlock files.
+      description: Use writeToken for writes, receive status, event tickets or authenticated file reads. It cannot unlock files.
 
   headers:
     ContentLength:
@@ -895,13 +1069,20 @@ components:
     NoStore:
       schema:
         type: string
-        enum: [ no-store ]
+        enum: [no-store]
     NoSniff:
       schema:
         type: string
-        enum: [ nosniff ]
+        enum: [nosniff]
 
   parameters:
+    ReceiveMode:
+      name: mode
+      in: query
+      required: true
+      schema:
+        $ref: '#/components/schemas/ReceiveMode'
+
     Uuid:
       name: uuid
       in: path
@@ -927,10 +1108,51 @@ components:
         $ref: '#/components/schemas/Slug'
 
   schemas:
+    ReceiveMode:
+      type: string
+      enum: [standard, secure]
+
+    TicketScope:
+      type: object
+      additionalProperties: false
+      required: [kind, mode, id]
+      properties:
+        kind:
+          type: string
+          enum: [receive]
+        mode:
+          $ref: '#/components/schemas/ReceiveMode'
+        id:
+          $ref: '#/components/schemas/Uuid'
+
+    ReceiveTiming:
+      type: object
+      required: [serverTime, expiresAt]
+      properties:
+        serverTime:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+          description: Fixed deadline for Reverse Copy writes. Transfer and file lifetimes are independent.
+
+    ReceiveAvailability:
+      type: object
+      required: [readable]
+      properties:
+        readable:
+          type: boolean
+          description: At least one file is stored and Secure transfers have a published manifest.
+
+    Token:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{43}$'
+
     PublicEnvironment:
       type: object
       additionalProperties: false
-      required: [ maxFileBytes, maxFilesPerTransfer, maxTransferBytes, uploadRetentionMinutes ]
+      required: [maxFileBytes, maxFilesPerTransfer, maxTransferBytes, uploadRetentionMinutes]
       properties:
         maxFileBytes:
           type: integer
@@ -951,25 +1173,25 @@ components:
     SecureManifest:
       type: object
       additionalProperties: false
-      required: [ version, kdf, salt, nonce, wrappedTransferKey ]
+      required: [version, kdf, salt, nonce, wrappedTransferKey]
       properties:
         version:
           type: integer
-          enum: [ 2 ]
+          enum: [2]
         kdf:
           type: object
           additionalProperties: false
-          required: [ algorithm, iterations, memoryMiB ]
+          required: [algorithm, iterations, memoryMiB]
           properties:
             algorithm:
               type: string
-              enum: [ Argon2id ]
+              enum: [Argon2id]
             iterations:
               type: integer
-              enum: [ 2 ]
+              enum: [2]
             memoryMiB:
               type: integer
-              enum: [ 64 ]
+              enum: [64]
         salt:
           type: string
           description: 16 random bytes encoded as unpadded Base64URL.
@@ -998,7 +1220,7 @@ components:
 
     SecureFileResponse:
       type: object
-      required: [ slug, filename, size, expiresAt, thumbnailUrl, thumbnailLargeUrl ]
+      required: [slug, filename, size, expiresAt, thumbnailUrl, thumbnailLargeUrl]
       properties:
         slug:
           $ref: '#/components/schemas/SecureSlug'
@@ -1024,7 +1246,7 @@ components:
 
     SecureListFilesResponse:
       type: object
-      required: [ files ]
+      required: [files]
       properties:
         files:
           type: array
@@ -1064,7 +1286,7 @@ components:
       properties:
         sent:
           type: boolean
-          enum: [ true ]
+          enum: [true]
           description: Mailtrap accepted the support email.
 
     Slug:
@@ -1175,6 +1397,54 @@ components:
             - TRANSFER_LIMIT_REACHED
 
   responses:
+    EventTicket:
+      description: Single-use ticket valid for up to 30 seconds. Send only inside a subscribe frame.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Content-Type-Options:
+          $ref: '#/components/headers/NoSniff'
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ticket, expiresAt]
+            properties:
+              ticket:
+                $ref: '#/components/schemas/Token'
+              expiresAt:
+                type: string
+                format: date-time
+    InvalidReceiveRequest:
+      description: Invalid UUID, mode or request body.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    TransportDenied:
+      description: Reverse Copy and ticket requests require HTTPS outside local development.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    ReceiveTooLarge:
+      description: The JSON request exceeds 1024 bytes.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    JsonRequired:
+      description: Expected uncompressed application/json.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    ReceiveUnavailable:
+      description: The transfer is missing, in a different mode or no longer accepting Reverse Copy writes.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
     EncryptedBytes:
       description: Encrypted bytes as uploaded, without a filename.
       headers:
@@ -1205,7 +1475,7 @@ components:
         Content-Disposition:
           schema:
             type: string
-            enum: [ inline ]
+            enum: [inline]
       content:
         image/webp:
           schema:
@@ -1249,7 +1519,7 @@ components:
         application/json:
           schema:
             type: object
-            required: [ expiresAt, writeToken ]
+            required: [expiresAt, writeToken]
             additionalProperties: false
             properties:
               expiresAt:
@@ -1257,9 +1527,7 @@ components:
                 format: date-time
                 description: Initial sender deadline in UTC. Only successful sender operations can extend it.
               writeToken:
-                type: string
-                pattern: '^[A-Za-z0-9_-]{43}$'
-                description: One-time response field used only for sender authorization.
+                $ref: '#/components/schemas/Token'
     InvalidStatusRequest:
       description: Invalid UUID or nonempty request body.
     StatusCheckFailed:
@@ -1267,10 +1535,10 @@ components:
     TransferExists:
       description: The UUID already exists in this mode.
     CreationRateLimited:
-      description: More than 30 creation requests per client address in one minute in this mode.
+      description: More than 30 requests per client address in one minute for this operation.
       headers:
         Retry-After:
-          description: Seconds to wait before creating another transfer.
+          description: Seconds to wait before retrying.
           schema:
             type: integer
             minimum: 0
@@ -1297,7 +1565,11 @@ components:
           schema:
             $ref: '#/components/schemas/ApiError'
     InvalidWriter:
-      description: Missing, invalid or unrelated sender credential.
+      description: Missing or invalid write token, or Reverse Copy writes have ended.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
     TransferMissing:
       description: Transfer or file expired, or the transfer, manifest, staged upload or requested file is missing or linked.
     TransferLimit:

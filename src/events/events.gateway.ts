@@ -1,0 +1,350 @@
+import { type OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
+import {
+  ConnectedSocket,
+  MessageBody,
+  type OnGatewayConnection,
+  type OnGatewayDisconnect,
+  SubscribeMessage,
+  WebSocketGateway,
+} from '@nestjs/websockets';
+import type { Subscription } from 'rxjs';
+import { WebSocket } from 'ws';
+import { createGrant, grantDigest } from '../common/transfer-access.js';
+import { ReceiveService } from '../transfer/receive.service.js';
+import { type TransferMode, transferRoutes } from '../transfer/transfer-routes.js';
+import type { ReceiveAccess } from '../transfer/transfer-storage.js';
+import { type EventFrame, MAX_BUFFERED } from './events.adapter.js';
+
+interface Ticket {
+  scope: ReceiveAccess;
+  expiresAt: number;
+  timer: NodeJS.Timeout;
+}
+
+interface Channel {
+  listeners: Set<(ended: boolean) => void>;
+  expiry: NodeJS.Timeout;
+  pending?: NodeJS.Immediate;
+}
+
+type ServerFrame =
+  | {
+      type: 'subscribed' | 'receive.changed' | 'scope.ended';
+      sub: string;
+      epoch: string;
+      rev: number;
+    }
+  | {
+      type: 'error';
+      sub?: string;
+      code: 'BAD_FRAME' | 'DENIED' | 'DUPLICATE' | 'CAPACITY';
+    };
+
+interface Client {
+  subscriptions: Map<string, () => void>;
+  idle?: NodeJS.Timeout;
+  ping: NodeJS.Timeout;
+  pong?: NodeJS.Timeout;
+  window: number;
+  frames: number;
+}
+
+function send(socket: WebSocket, frame: ServerFrame) {
+
+  if (socket.readyState !== WebSocket.OPEN) {
+    return;
+  }
+
+  if (socket.bufferedAmount > MAX_BUFFERED) {
+    socket.terminate();
+
+    return;
+  }
+
+  try {
+
+    socket.send(JSON.stringify({ v: 1, ...frame }), (error) => {
+
+      if (error) {
+        socket.terminate();
+      }
+    });
+
+  } catch {
+
+    // Reconnect to refresh the file list if a change was missed.
+    socket.terminate();
+  }
+}
+
+@WebSocketGateway({ path: transferRoutes.events })
+export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, OnModuleDestroy {
+
+  private readonly tickets = new Map<string, Ticket>();
+
+  private readonly clients = new Map<WebSocket, Client>();
+
+  private readonly channels = new Map<string, Channel>();
+
+  private readonly changes: Subscription;
+
+  private idle = 0;
+
+  constructor(private readonly receive: ReceiveService) {
+
+    this.changes = receive.changes.subscribe((id) => {
+
+      const channel = this.channels.get(id);
+
+      if (!channel || channel.pending) {
+        return;
+      }
+
+      // Coalesce committed changes and never send frames inside the transfer operation queue.
+      channel.pending = setImmediate(() => {
+
+        channel.pending = undefined;
+
+        channel.listeners.forEach((notify) => notify(false));
+      });
+    });
+  }
+
+  async issue(mode: TransferMode, id: string, authorization: string | undefined) {
+
+    const scope = await this.receive.eventScope(mode, id, authorization);
+
+    if (this.tickets.size >= 10_000) {
+      throw new ServiceUnavailableException();
+    }
+
+    const { token, digest } = createGrant();
+
+    const expiresAt = Math.min(Date.now() + 30_000, scope.expiresAt);
+
+    const timer = setTimeout(() => this.tickets.delete(digest), expiresAt - Date.now());
+
+    this.tickets.set(digest, { scope, expiresAt, timer });
+
+    return { ticket: token, expiresAt: new Date(expiresAt).toISOString() };
+  }
+
+  private consume(token: string) {
+
+    const digest = grantDigest(token).toString('hex');
+
+    const ticket = this.tickets.get(digest);
+
+    if (ticket) {
+      this.tickets.delete(digest);
+      clearTimeout(ticket.timer);
+
+      if (ticket.expiresAt > Date.now() && ticket.scope.writable()) {
+        return ticket.scope;
+      }
+    }
+
+    return undefined;
+  }
+
+  private waitForSubscription(socket: WebSocket, client: Client) {
+
+    if (this.idle >= 64) {
+      socket.terminate();
+
+      return;
+    }
+
+    this.idle++;
+
+    client.idle = setTimeout(() => socket.terminate(), 5000);
+  }
+
+  private stopWaiting(client: Client) {
+
+    if (client.idle) {
+      clearTimeout(client.idle);
+      client.idle = undefined;
+      this.idle--;
+    }
+  }
+
+  handleConnection(socket: WebSocket) {
+
+    if (this.clients.size >= 10_000) {
+      socket.terminate();
+
+      return;
+    }
+
+    const client: Client = {
+      subscriptions: new Map(),
+      window: Date.now(),
+      frames: 0,
+      ping: setInterval(() => {
+
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.ping();
+          client.pong = setTimeout(() => socket.terminate(), 10_000);
+        }
+      }, 25_000),
+    };
+
+    socket.on('pong', () => clearTimeout(client.pong));
+
+    this.clients.set(socket, client);
+
+    this.waitForSubscription(socket, client);
+  }
+
+  handleDisconnect(socket: WebSocket) {
+
+    const client = this.clients.get(socket);
+
+    if (client) {
+      this.clients.delete(socket);
+      clearInterval(client.ping);
+      clearTimeout(client.pong);
+      this.stopWaiting(client);
+      client.subscriptions.forEach((remove) => remove());
+    }
+  }
+
+  @SubscribeMessage('frame')
+  message(@ConnectedSocket() socket: WebSocket, @MessageBody() frame: EventFrame | null) {
+
+    const client = this.clients.get(socket);
+
+    if (!client) {
+      return;
+    }
+
+    const now = Date.now();
+
+    if (now - client.window >= 1000) {
+      client.window = now;
+      client.frames = 0;
+    }
+
+    if (++client.frames > 32) {
+      socket.terminate();
+
+      return;
+    }
+
+    if (!frame) {
+      return send(socket, { type: 'error', code: 'BAD_FRAME' });
+    }
+
+    const { sub } = frame;
+
+    const subscriptions = client.subscriptions;
+
+    if (frame.type === 'unsubscribe') {
+      subscriptions.get(sub)?.();
+    } else if (subscriptions.has(sub)) {
+      send(socket, { type: 'error', code: 'DUPLICATE', sub });
+    } else if (subscriptions.size >= 8) {
+      send(socket, { type: 'error', code: 'CAPACITY', sub });
+    } else {
+      const scope = this.consume(frame.ticket);
+
+      if (!scope) {
+        return send(socket, { type: 'error', code: 'DENIED', sub });
+      }
+
+      this.listen(socket, client, sub, scope);
+    }
+  }
+
+  private channel(scope: ReceiveAccess) {
+
+    const existing = this.channels.get(scope.id);
+
+    if (existing) {
+      return existing;
+    }
+
+    // Receive access has one fixed deadline for all devices, independent of revisions.
+    const listeners: Channel['listeners'] = new Set();
+
+    const expiry = setTimeout(() => {
+
+      listeners.forEach((notify) => notify(true));
+    }, scope.expiresAt - Date.now());
+
+    const channel: Channel = { listeners, expiry };
+
+    this.channels.set(scope.id, channel);
+
+    return channel;
+  }
+
+  private listen(socket: WebSocket, client: Client, sub: string, scope: ReceiveAccess) {
+
+    this.stopWaiting(client);
+
+    const channel = this.channel(scope);
+
+    const { epoch } = scope;
+
+    let rev = scope.revision;
+
+    const remove = () => {
+
+      channel.listeners.delete(notify);
+
+      if (!channel.listeners.size) {
+        clearTimeout(channel.expiry);
+
+        if (channel.pending) {
+          clearImmediate(channel.pending);
+        }
+
+        this.channels.delete(scope.id);
+      }
+
+      client.subscriptions.delete(sub);
+
+      if (!client.subscriptions.size && this.clients.has(socket)) {
+        this.waitForSubscription(socket, client);
+      }
+    };
+
+    const notify = (ended: boolean) => {
+
+      if (ended || !scope.writable()) {
+        send(socket, { type: 'scope.ended', sub, epoch, rev: scope.revision });
+        remove();
+
+        return;
+      }
+
+      if (scope.revision > rev) {
+        rev = scope.revision;
+        send(socket, { type: 'receive.changed', sub, epoch, rev });
+      }
+    };
+
+    client.subscriptions.set(sub, remove);
+
+    channel.listeners.add(notify);
+
+    send(socket, { type: 'subscribed', sub, epoch, rev });
+  }
+
+  onModuleDestroy() {
+
+    this.changes.unsubscribe();
+
+    this.tickets.forEach((ticket) => clearTimeout(ticket.timer));
+    this.tickets.clear();
+
+    this.clients.forEach((_, socket) => {
+
+      this.handleDisconnect(socket);
+
+      socket.terminate();
+    });
+  }
+}

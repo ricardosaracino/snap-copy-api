@@ -11,8 +11,8 @@ import { createTestApp } from '../../test/create-test-app.js';
 import { encode } from '../../test/groups.js';
 import { manifestFixture } from '../../test/manifest.js';
 import { CleanupService } from '../cleanup.service.js';
+import { TRANSFER_JSON_BYTES } from '../transfer/transfer-limits.js';
 import { paths } from '../transfer/transfer-paths.js';
-import { manifestLimit } from './secure-manifest.js';
 
 const temp = await realpath(tmpdir());
 const binary = 'application/octet-stream';
@@ -300,7 +300,7 @@ describe('Secure Transfer HTTP contract', () => {
     }
     await request(server).put(manifest).set('Authorization', auth).type(binary).send(randomBytes(94)).expect(415);
     await request(server).put(manifest).set('Authorization', auth).type('json').send('{"private value":').expect(400);
-    await publish(auth, { salt: 'A'.repeat(manifestLimit) }).expect(413);
+    await publish(auth, { salt: 'A'.repeat(TRANSFER_JSON_BYTES) }).expect(413);
     expect(JSON.stringify(logger.mock.calls)).not.toContain('private value');
     await request(server).get(manifest).expect(404);
     await publish(auth).expect(201);

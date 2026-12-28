@@ -344,7 +344,7 @@ export class ApiKeysController {
 `@Authenticate({...})` on a class or method:
 
 | Option                     | Effect                                                                                      |
-|----------------------------|---------------------------------------------------------------------------------------------|
+| -------------------------- | ------------------------------------------------------------------------------------------- |
 | `optional: true`           | Anonymous callers get through with `null`; bad credentials are still a 401.                 |
 | `providers: [SessionAuth]` | Only these providers may authenticate the route; other credentials count as none (checked). |
 | `mfa: true`                | Requires a verified second factor (API keys never qualify).                                 |

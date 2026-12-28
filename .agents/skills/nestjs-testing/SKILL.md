@@ -16,7 +16,7 @@ route and its main error) rather than broad e2e suites, and verify the rest by r
 ## Pick the level
 
 | What                                | How                                                                                                                      | Speed      |
-|-------------------------------------|--------------------------------------------------------------------------------------------------------------------------|------------|
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ---------- |
 | A policy, a pure function, a mapper | `new NotePolicy(fakeQuotas)`: no Nest at all                                                                             | ms         |
 | A service's rules                   | `Test.createTestingModule({ providers: [NotesService, { provide: NotesRepository, useValue: { findById: vi.fn() } }] })` | ms         |
 | A service with the real policies    | the above plus `imports: [AuthorizationModule.forRoot()]` and a stub `AuthenticationContext`                             | ms         |

@@ -1,7 +1,8 @@
 import { Controller, Get } from '@nestjs/common';
+import { transferRoutes } from './transfer-routes.js';
 import { TransferService } from './transfer.service.js';
 
-@Controller('environment')
+@Controller(transferRoutes.environment)
 export class EnvironmentController {
 
   constructor(private readonly transfers: TransferService) {

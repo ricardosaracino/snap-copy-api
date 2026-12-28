@@ -148,7 +148,7 @@ export class NotesService {
 ## 401 or 403
 
 | Caller                                             | Status                   | From                                              |
-|----------------------------------------------------|--------------------------|---------------------------------------------------|
+| -------------------------------------------------- | ------------------------ | ------------------------------------------------- |
 | No or bad credentials on a route that needs a user | 401 (`WWW-Authenticate`) | authentication, before any policy                 |
 | Guest on an optional route, policy denies `null`   | 401                      | authorization: signing in might change the answer |
 | Signed-in user, policy denies                      | 403                      | authorization                                     |

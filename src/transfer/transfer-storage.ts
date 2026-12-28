@@ -20,7 +20,21 @@ import { paths, type TransferPaths } from './transfer-paths.js';
 
 export const TRANSFER_CONCURRENCY = 4;
 
+export interface ReceiveAccess {
+  id: string;
+  epoch: string;
+  revision: number;
+  expiresAt: number;
+
+  writable(): boolean;
+
+  changed(): void;
+
+  close(): void;
+}
+
 export interface Transfer extends TransferPaths, StoredAccess {
+  receive?: ReceiveAccess;
   manifestReservation: number;
   bytes: number;
   count: number;
@@ -173,10 +187,14 @@ export class TransferStorage {
 
     const now = Date.now();
 
-    if (
+    const expired =
       record.expiresAt <= now &&
-      retentionStartMs(await lstat(layout.directory)) <= now - this.retention
-    ) {
+      retentionStartMs(await lstat(layout.directory)) <= now - this.retention;
+
+    // Restart ends receive access. Only groups with originals still need a transfer slot.
+    const usage = expired ? undefined : await this.measure(layout);
+
+    if (!usage || (record.receiveId && !usage.count)) {
       try {
 
         const removed = await this.revoke(layout.directory);
@@ -188,23 +206,23 @@ export class TransferStorage {
 
       } catch (error) {
 
-        // If revocation failed, restore the expired group so the sweep can retry it.
+        // If revocation failed, restore the group so the sweep can retry it.
         if (!(await directoryExists(layout.directory))) {
           throw error;
         }
 
-        this.logger.error('Unable to revoke expired transfer');
+        this.logger.error('Unable to revoke inactive transfer');
       }
     }
 
-    const { bytes, count, manifestReservation } = await this.measure(layout);
+    const restored = usage ?? (await this.measure(layout));
 
     this.limits.acquireTransfer(true);
 
-    this.budget.used += bytes + record.accessBytes;
-    this.budget.reserved += manifestReservation;
+    this.budget.used += restored.bytes + record.accessBytes;
+    this.budget.reserved += restored.manifestReservation;
 
-    this.register(uuid, layout, record, manifestReservation, bytes, count);
+    this.register(uuid, layout, record, restored);
   }
 
   async recount(transfer: Transfer) {
@@ -275,22 +293,20 @@ export class TransferStorage {
     uuid: string,
     layout: TransferPaths,
     record: StoredAccess,
-    manifestReservation: number,
-    bytes = 0,
-    count = 0,
+    usage: Pick<Transfer, 'manifestReservation' | 'bytes' | 'count'>,
+    receive?: ReceiveAccess,
   ) {
 
     this.transfers.set(uuid, {
       ...layout,
       ...record,
-      manifestReservation,
-      bytes,
-      count,
+      ...usage,
+      receive,
       pending: new Map(),
     });
   }
 
-  async create(uuid: string) {
+  async create(uuid: string, receive?: ReceiveAccess) {
 
     const layout = paths(this.root, uuid);
 
@@ -310,9 +326,11 @@ export class TransferStorage {
 
     try {
 
-      const { record, response } = await createTransfer(this, layout.directory);
+      const { record, response } = await createTransfer(this, layout.directory, receive?.id);
 
-      this.register(uuid, layout, record, this.manifestBytes);
+      const usage = { manifestReservation: this.manifestBytes, bytes: 0, count: 0 };
+
+      this.register(uuid, layout, record, usage, receive);
 
       return response;
 
@@ -398,6 +416,8 @@ export class TransferStorage {
       await requireDirectory(this.root);
     } else {
       transfer.removedPath = await this.revoke(transfer.directory);
+      // The UUID loses access at rename, even if deleting previews needs a later retry.
+      transfer.receive?.close();
     }
 
     await this.removeDirectories(transfer.thumbs, transfer.removedPath);
