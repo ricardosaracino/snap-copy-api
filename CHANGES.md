@@ -4,7 +4,7 @@
 
 ### Added
 
-- Store write token digests, Reverse Copy identifiers, [Secure manifests](handoffs/secure-manifest.md), filenames, slugs, file UUIDs, original and preview sizes, and independent access and file deadlines in [SQLite WAL](handoffs/sqlite-wal.md). Keep Secure names encrypted.
+- Store write token digests, Reverse Copy identifiers, [Secure manifests](handoffs/secure-manifest.md), filenames, file UUIDs, original and preview sizes, and independent access and file deadlines in [SQLite WAL](handoffs/sqlite-wal.md). Keep Secure names encrypted.
 - Add Reverse Copy for Standard and Secure transfers. Create a transfer with `POST /receive`, use its write token for QR uploads and stop writes without removing published files. Limit write access to ten minutes or the configured retention period, whichever is shorter.
 - Issue single-use tickets for live transfer updates over a shared WebSocket. Forward WebSocket upgrades to `/events` and configure allowed origins before enabling the feature.
 - Document proposed API features and their acceptance tests in the [implementation handoffs](handoffs/README.md).
@@ -17,7 +17,7 @@
 - Preserve the previous upload if a replacement fails before publication. Reconcile interrupted uploads and missing files on startup.
 - Return the saved file's listing entry from Standard and Secure uploads, including its stored size, fixed expiration and available thumbnail paths. Senders can use the response without requesting a file listing.
 - Skip routine directory scans on clean storage. Reconcile storage at startup, remove up to four abandoned staging entries at a time and retry cleanup of unowned data.
-- Reuse the uploaded filename and slug when building the response. Avoid checking missing preview folders twice during uploads and deletions.
+- Reuse the stored filename and file UUID when building the response. Avoid checking missing preview folders twice during uploads and deletions.
 - Pass decoded video frames directly to Sharp and share the large preview size between Sharp and FFmpeg.
 - Skip preview rendering for uploads stopped during streaming. Share a fixed expiry timer across listeners on the same Reverse Copy transfer.
 - Clarify in the [privacy policy](./PRIVACY.md) what transfer links reveal, when files become unavailable, how deletion works and how support messages and diagnostic logs are handled.
@@ -34,8 +34,8 @@
 
 ### Breaking Changes
 
-- Rename the encoded filename field and path parameter to `slug` in Standard and Secure transfers. Update clients to read `slug` from uploads and listings and pass it unchanged when downloading, previewing or deleting a file. The public slug format stays the same.
-- Start with empty upload directories and a fresh SQLite database. Use the Git-ignored `./database/snapcopy.db` locally. Set `DATABASE_PATH` to an external absolute path in production. Build the API and run `npm run db:init` once. Schema 2 requires a clean installation with no import from earlier databases or filesystem metadata.
+- Use the [file UUID](handoffs/file-uuids.md) returned as `uuid` by uploads and listings for downloads, previews and deletion in both modes. Update Web, Android and Windows together. Each replacement gets a fresh UUID and the previous URLs return `404`.
+- Start with empty upload directories and a fresh SQLite database. Use the Git-ignored `./database/snapcopy.db` locally. Set `DATABASE_PATH` to an external absolute path in production. Build the API and run `npm run db:init` once. Schema 3 requires a clean installation with no import from earlier databases or filesystem metadata.
 
 ### Security
 
@@ -46,7 +46,7 @@
 - Keep only originals, previews and temporary uploads on disk in the upload roots. Assign each file revision a fresh UUID for the original and its preview directory. Commit file and manifest changes together with the sender renewal.
 - Share one replaceable NestJS transfer and file metadata provider across modes. Run Node's SQLite connection on a worker thread with a bounded queue and return HTTP `503` when metadata is unavailable.
 - Share upload staging, path checks and storage accounting across Standard and Secure transfers. Skip active uploads and pending deletions when scanning unowned storage.
-- Reuse SQLite statements and fetch only IDs, slugs and deadlines during expiry scans. Limit space reclamation during upload to the affected transfer and stop after the last partial batch.
+- Reuse SQLite statements and fetch only row IDs, UUIDs and deadlines during expiry scans. Limit space reclamation during upload to the affected transfer and stop after the last partial batch.
 - Reuse the FFmpeg process result during shutdown and validate Mailtrap delivery confirmations before reporting success.
 - Share spacing rules between Prettier and Oxlint. Isolate test data between cases and share multipart request helpers, temporary directory cleanup and Reverse Copy setup across the test suites.
 - Reuse upload and listing helpers in HTTP tests. Check OpenAPI error codes against the NestJS exceptions and verify filesystem calls during uploads and restarts.

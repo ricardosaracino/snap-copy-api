@@ -4,15 +4,14 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import request from 'supertest';
 import { closeTestApp, createTestApp } from '../../test/create-test-app.js';
-import { storedId } from '../../test/database.js';
-import { encode, groupId, otherId, sender, uploadStandard } from '../../test/groups.js';
+import { groupId, otherId, sender, uploadStandard } from '../../test/groups.js';
 import { createTestDirectory } from '../../test/temp-directory.js';
 import { TransferService } from '../transfer/transfer.service.js';
 
-function listItem(slug: string, size: number) {
+function listItem(fileUuid: string, filename: string, size: number) {
   return {
-    slug,
-    filename: Buffer.from(slug, 'base64url').toString('utf8'),
+    uuid: fileUuid,
+    filename,
     size,
     expiresAt: expect.any(String),
     thumbnailUrl: null,
@@ -35,20 +34,20 @@ describe('Standard downloads (e2e)', () => {
     return uploadStandard(app, uuid, filename, contents);
   }
 
-  async function expectSingleFile(endpoint: string, slug: string, size: number) {
+  async function expectSingleFile(endpoint: string, fileUuid: string, filename: string, size: number) {
     const response = await request(app.getHttpServer())
       .get(endpoint)
       .expect(200)
       .expect('Cache-Control', 'no-store');
-    expect(response.body).toEqual({ files: [listItem(slug, size)] });
+    expect(response.body).toEqual({ files: [listItem(fileUuid, filename, size)] });
   }
 
   it('keeps the indexed deadline when the modification time changes', async () => {
     const uuid = groupId;
     const published = Date.now();
     vi.spyOn(Date, 'now').mockReturnValue(published);
-    const slug = await upload(uuid, 'file.txt', Buffer.from('contents'));
-    const path = join(uploadDirectory, uuid, await storedId(app, uuid, slug));
+    const fileUuid = await upload(uuid, 'file.txt', Buffer.from('contents'));
+    const path = join(uploadDirectory, uuid, fileUuid);
     await utimes(path, new Date(), new Date(Date.now() - 60_000));
     vi.restoreAllMocks();
 
@@ -57,14 +56,14 @@ describe('Standard downloads (e2e)', () => {
       .expect(200);
 
     expect(response.body.files[0]).toEqual({
-      ...listItem(slug, 8),
+      ...listItem(fileUuid, 'file.txt', 8),
       expiresAt: new Date(published + 15 * 60_000).toISOString(),
     });
   });
 
   it('lists regular files belonging to the supplied identifier', async () => {
     const uuid = groupId;
-    const slugs = await Promise.all([
+    const fileUuids = await Promise.all([
       upload(uuid, 'z-last.txt', Buffer.from('last')),
       upload(uuid, 'a-first.txt', Buffer.from('first')),
     ]);
@@ -84,8 +83,8 @@ describe('Standard downloads (e2e)', () => {
       .expect(200);
     expect(response.body).toEqual({
       files: expect.arrayContaining([
-        listItem(slugs[0], 4),
-        listItem(slugs[1], 5),
+        listItem(fileUuids[0], 'z-last.txt', 4),
+        listItem(fileUuids[1], 'a-first.txt', 5),
       ]),
     });
     expect(response.body.files).toHaveLength(2);
@@ -111,9 +110,9 @@ describe('Standard downloads (e2e)', () => {
 
   it('streams the original binary bytes with the original attachment name and length', async () => {
     const contents = Buffer.from([0, 1, 2, 127, 128, 254, 255]);
-    const slug = await upload(groupId, 'sample.bin', contents);
+    const fileUuid = await upload(groupId, 'sample.bin', contents);
     const response = await request(app.getHttpServer())
-      .get(`/download/${groupId}/${slug}`)
+      .get(`/download/${groupId}/${fileUuid}`)
       .expect(200)
       .expect('Cache-Control', 'no-store')
       .expect('X-Content-Type-Options', 'nosniff')
@@ -125,9 +124,9 @@ describe('Standard downloads (e2e)', () => {
       );
 
     expect(contents.equals(response.body)).toBe(true);
-    await expectSingleFile(`/download/${groupId}`, slug, contents.length);
+    await expectSingleFile(`/download/${groupId}`, fileUuid, 'sample.bin', contents.length);
     await request(app.getHttpServer())
-      .get(`/download/${otherId}/${slug}`)
+      .get(`/download/${otherId}/${fileUuid}`)
       .expect(404);
   });
 
@@ -136,18 +135,20 @@ describe('Standard downloads (e2e)', () => {
     const originalFilename = 'résumé 📄.txt';
     const contents = Buffer.from('a Unicode document: résumé 📄');
     const endpoint = `/download/${uuid}`;
-    const slug = await upload(
+    const fileUuid = await upload(
       uuid,
       originalFilename,
       Buffer.from('first'),
     );
 
-    await expectSingleFile(endpoint, slug, 5);
-    await upload(uuid, originalFilename, contents);
+    await expectSingleFile(endpoint, fileUuid, originalFilename, 5);
+    const replacement = await upload(uuid, originalFilename, contents);
 
-    await expectSingleFile(endpoint, slug, contents.length);
+    expect(replacement).not.toBe(fileUuid);
+    await request(app.getHttpServer()).get(`${endpoint}/${fileUuid}`).expect(404);
+    await expectSingleFile(endpoint, replacement, originalFilename, contents.length);
     const response = await request(app.getHttpServer())
-      .get(`${endpoint}/${slug}`)
+      .get(`${endpoint}/${replacement}`)
       .expect(200);
 
     expect(contents.equals(response.body)).toBe(true);
@@ -157,13 +158,13 @@ describe('Standard downloads (e2e)', () => {
   });
 
   it('escapes quotes in download attachment names', async () => {
-    const slug = await upload(
+    const fileUuid = await upload(
       groupId,
       'report "final".txt',
       Buffer.from('quoted name'),
     );
     await request(app.getHttpServer())
-      .get(`/download/${groupId}/${slug}`)
+      .get(`/download/${groupId}/${fileUuid}`)
       .expect(200)
       .expect(
         'Content-Disposition',
@@ -177,7 +178,7 @@ describe('Standard downloads (e2e)', () => {
       { name: 'second.bin', contents: Buffer.alloc(160 * 1024, 0xff) },
       { name: 'empty.bin', contents: Buffer.alloc(0) },
     ];
-    const slugs = await Promise.all(
+    const fileUuids = await Promise.all(
       files.map((file) => upload(groupId, file.name, file.contents)),
     );
     const listing = await request(app.getHttpServer())
@@ -185,16 +186,16 @@ describe('Standard downloads (e2e)', () => {
       .expect(200);
     expect(listing.body).toEqual({
       files: expect.arrayContaining(
-        slugs.map((slug, index) =>
-          listItem(slug, files[index].contents.length),
+        fileUuids.map((fileUuid, index) =>
+          listItem(fileUuid, files[index].name, files[index].contents.length),
         ),
       ),
     });
     expect(listing.body.files).toHaveLength(files.length);
     const responses = await Promise.all(
-      slugs.map((slug) =>
+      fileUuids.map((fileUuid) =>
         request(app.getHttpServer())
-          .get(`/download/${groupId}/${slug}`)
+          .get(`/download/${groupId}/${fileUuid}`)
           .expect(200),
       ),
     );
@@ -207,36 +208,36 @@ describe('Standard downloads (e2e)', () => {
     });
   });
 
-  it('returns 404 for a missing file or an encoded name belonging to a directory', async () => {
-    await mkdir(join(uploadDirectory, groupId, 'Zm9sZGVy'), {
+  it('returns 404 for a missing file or a UUID belonging to a directory', async () => {
+    await mkdir(join(uploadDirectory, groupId, otherId), {
       recursive: true,
     });
     await request(app.getHttpServer())
-      .get(`/download/${groupId}/c2FtcGxlLnR4dA`)
+      .get(`/download/${groupId}/${groupId}`)
       .expect(404);
     await request(app.getHttpServer())
-      .get(`/download/${groupId}/Zm9sZGVy`)
+      .get(`/download/${groupId}/${otherId}`)
       .expect(404);
   });
 
   it.each([
     'sample.txt',
+    'c2FtcGxlLnR4dA',
     'c2FtcGxlLnR4dA==',
     'A',
     '_w',
     'Zh',
     '..%5Coutside.txt',
-  ])('rejects malformed encoded filename %s', async (slug) => {
+  ])('rejects malformed file UUID %s', async (fileUuid) => {
     await request(app.getHttpServer())
-      .get(`/download/${groupId}/${slug}`)
+      .get(`/download/${groupId}/${fileUuid}`)
       .expect(400);
   });
 
   it.each(['../outside.txt', '..\\outside.txt', 'C:\\folder/sub\\outside.txt'])(
-    'lists and downloads the same basename for %j while preserving the slug',
+    'lists and downloads the same basename for %j while using the file UUID',
     async (name) => {
       const uuid = groupId;
-      const slug = encode(name);
       const endpoint = `/download/${uuid}`;
       await sender(app, uuid);
       await writeFile(
@@ -245,19 +246,19 @@ describe('Standard downloads (e2e)', () => {
       );
 
       await request(app.getHttpServer())
-        .get(`${endpoint}/${slug}`)
+        .get(`${endpoint}/${otherId}`)
         .expect(404);
 
       const contents = Buffer.from('encoded entry contents');
-      await app.get(TransferService).standard.upload(uuid, await sender(app, uuid), store =>
+      const { uuid: fileUuid } = await app.get(TransferService).standard.upload(uuid, await sender(app, uuid), store =>
         store(name, 'original', Readable.from([contents])),
       );
       const listing = await request(app.getHttpServer()).get(endpoint).expect(200);
       expect(listing.body.files).toEqual([
-        { ...listItem(slug, contents.length), filename: 'outside.txt' },
+        listItem(fileUuid, 'outside.txt', contents.length),
       ]);
       const response = await request(app.getHttpServer())
-        .get(`${endpoint}/${slug}`)
+        .get(`${endpoint}/${fileUuid}`)
         .expect(200)
         .expect('Content-Type', 'application/octet-stream')
         .expect('Content-Length', String(contents.length))
@@ -277,7 +278,7 @@ describe('Standard downloads (e2e)', () => {
     'rejects %j on all standard routes without publishing any files',
     async (id) => {
       const segment = encodeURIComponent(id);
-      const name = 'c2FtcGxlLnR4dA';
+      const name = otherId;
       const server = app.getHttpServer();
       await request(server).get('/download/' + segment).expect(400);
       await request(server).get('/download/' + segment + '/' + name).expect(400);

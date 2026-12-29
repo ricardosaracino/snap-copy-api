@@ -14,13 +14,13 @@ export class StandardController extends TransferController {
     super(transfers.standard, thumbnails);
   }
 
-  @Get(largeThumbnailRoute + '/:uuid/:slug')
+  @Get(largeThumbnailRoute + '/:uuid/:fileUuid')
   largeThumbnail(
     @Param('uuid') uuid: string,
-    @Param('slug') slug: string,
+    @Param('fileUuid') fileUuid: string,
     @Headers('authorization') authorization?: string,
   ) {
 
-    return this.preview(uuid, slug, authorization, 'large');
+    return this.preview(uuid, fileUuid, authorization, 'large');
   }
 }

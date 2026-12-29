@@ -232,7 +232,7 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
     expect(before.readable).toBe(true);
     const manager = app.get(TransferService)[mode];
     const { metadata } = manager.storage;
-    const file = await metadata.available(mode, uuid, body.slug);
+    const file = await metadata.available(mode, uuid, body.uuid);
     expireFile(file.id, Date.now());
     await manager.cleanup();
     const after = (await status().expect(200)).body;

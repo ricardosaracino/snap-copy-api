@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { listTransferFiles } from '../common/file-list.js';
 import { readRegularFile, requireFile, streamRegularFile } from '../common/file-system.js';
 import { previewNames, readPreview, type ThumbnailVariant } from '../common/preview-paths.js';
-import { displayFilename } from '../common/storage-name.js';
+import { displayFilename, requireFileId } from '../common/storage-name.js';
 import { checkFileExpiry } from '../common/upload-retention.js';
 import type { FileRules, TransferManager } from './transfer-manager.js';
 import { filePaths } from './transfer-paths.js';
@@ -29,11 +29,11 @@ export class TransferReader {
     });
   }
 
-  private async original(transfer: Transfer, slug: string) {
+  private async original(transfer: Transfer, fileUuid: string) {
 
     const { mode, metadata } = this.manager.storage;
 
-    const file = await metadata.available(mode, transfer.uuid, slug);
+    const file = await metadata.available(mode, transfer.uuid, fileUuid);
 
     if (file.size < this.rules.minimumBytes) {
       throw new NotFoundException('File not found');
@@ -42,13 +42,13 @@ export class TransferReader {
     return file;
   }
 
-  async download(uuid: string, slug: string, authorization?: string) {
+  async download(uuid: string, fileUuid: string, authorization?: string) {
 
-    this.rules.validate(slug);
+    requireFileId(fileUuid);
 
     return this.manager.run(uuid, authorization, async (transfer) => {
 
-      const file = await this.original(transfer, slug);
+      const file = await this.original(transfer, fileUuid);
 
       const path = join(transfer.directory, file.uuid);
 
@@ -66,12 +66,12 @@ export class TransferReader {
 
   async thumbnail(
     uuid: string,
-    slug: string,
+    fileUuid: string,
     variant: ThumbnailVariant = 'small',
     authorization?: string,
   ) {
 
-    this.rules.validate(slug);
+    requireFileId(fileUuid);
 
     const secure = this.manager.storage.mode === 'secure';
 
@@ -82,7 +82,7 @@ export class TransferReader {
           throw new NotFoundException();
         }
 
-        const file = await this.original(transfer, slug);
+        const file = await this.original(transfer, fileUuid);
 
         const { path: original, folder } = filePaths(transfer, file.uuid);
 

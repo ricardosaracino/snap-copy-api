@@ -58,7 +58,7 @@ function controllerRoutes(controller: Type) {
 
 const standard = controllerRoutes(StandardController);
 const secure = controllerRoutes(SecureController);
-const shared = standard.filter(route => route !== 'get /thumbnail/large/{uuid}/{slug}');
+const shared = standard.filter(route => route !== 'get /thumbnail/large/{uuid}/{fileUuid}');
 
 describe('API route contracts', () => {
   it('matches the package, lockfile and public API prefix', () => {
@@ -110,17 +110,16 @@ describe('API route contracts', () => {
     ].sort()).toEqual(routes.sort());
   });
 
-  it.each(['', 'Secure'])('uses the same slug schema for %s file responses and paths', prefix => {
-    const slug = prefix + 'Slug';
-    const schema = { $ref: '#/components/schemas/' + slug };
+  it.each(['', 'Secure'])('uses the same UUID schema for %s file responses and paths', prefix => {
+    const schema = { $ref: '#/components/schemas/FileUuid' };
     expect(spec.components).toMatchObject({
       parameters: {
-        [slug]: { name: 'slug', in: 'path', required: true, schema },
+        FileUuid: { name: 'fileUuid', in: 'path', required: true, schema },
       },
       schemas: {
         [prefix + 'FileResponse']: {
-          required: expect.arrayContaining(['slug']),
-          properties: { slug: schema },
+          required: expect.arrayContaining(['uuid']),
+          properties: { uuid: schema },
         },
       },
     });

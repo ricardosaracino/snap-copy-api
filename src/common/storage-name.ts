@@ -1,5 +1,4 @@
 import { BadRequestException } from '@nestjs/common';
-import { isUtf8 } from 'node:buffer';
 import { win32 } from 'node:path';
 import { z } from 'zod';
 import { FilenameTooLongException } from './upload-errors.js';
@@ -19,53 +18,34 @@ export function requireGroupId(value: string): string {
   return id.data;
 }
 
-// Preserve the v2 URL slug limit independently of the UUID storage layout.
-export const MAX_ENCODED_LENGTH = 255;
+export const fileId = z.uuidv4().lowercase();
 
-const MAX_NAME_BYTES = Math.floor((MAX_ENCODED_LENGTH * 3) / 4);
+export function requireFileId(value: string) {
 
-export function encodeFilename(name: string): string {
+  if (!fileId.safeParse(value).success) {
+    throw new BadRequestException('Expected a file UUID');
+  }
+}
+
+const MAX_NAME_BYTES = 191;
+
+export function requireFilename(name: string): string {
 
   if (!name) {
     throw new BadRequestException('Invalid filename');
   }
 
-  const bytes = Buffer.from(name);
-
-  if (bytes.length > MAX_NAME_BYTES) {
+  if (Buffer.byteLength(name) > MAX_NAME_BYTES) {
     throw new FilenameTooLongException(`Filenames must fit in ${MAX_NAME_BYTES} UTF-8 bytes`);
   }
 
-  return bytes.toString('base64url');
-}
-
-export function decodeSlugBytes(slug: string, minimumLength = 1): Buffer | undefined {
-
-  if (slug.length < minimumLength || slug.length > MAX_ENCODED_LENGTH) {
-    return undefined;
-  }
-
-  const bytes = Buffer.from(slug, 'base64url');
-
-  // Node's decoder accepts padding, noncanonical trailing bits and the standard Base64 alphabet.
-  return bytes.toString('base64url') === slug ? bytes : undefined;
+  return name;
 }
 
 export function displayFilename(filename: string): string {
 
-  // Recognize both path separators on every host. The slug identifies the full original name.
+  // Recognize both path separators on every host.
   const name = win32.basename(filename);
 
   return name && name !== '.' && name !== '..' ? name : 'download';
-}
-
-export function decodeFilename(slug: string): string {
-
-  const bytes = decodeSlugBytes(slug);
-
-  if (!bytes || !isUtf8(bytes)) {
-    throw new BadRequestException('Invalid Base64URL slug');
-  }
-
-  return bytes.toString('utf8');
 }

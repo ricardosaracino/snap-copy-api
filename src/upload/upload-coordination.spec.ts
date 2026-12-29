@@ -1,15 +1,21 @@
 import { ConfigService } from '@nestjs/config';
+import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import sharp from 'sharp';
 import { testStore } from '../../test/database.js';
-import { encode, groupId } from '../../test/groups.js';
+import { fileUuidPattern, groupId } from '../../test/groups.js';
 import { createTestDirectory, removeTestDirectory } from '../../test/temp-directory.js';
 import { ThumbnailService } from '../thumbnail/thumbnail.service.js';
 import { VideoFrameService } from '../thumbnail/video-frame.service.js';
 import { TransferService } from '../transfer/transfer.service.js';
+
+vi.mock('node:crypto', async importOriginal => {
+  const crypto = await importOriginal<typeof import('node:crypto')>();
+  return { ...crypto, randomUUID: vi.fn(crypto.randomUUID) };
+});
 
 const metadataStore = testStore();
 
@@ -20,9 +26,9 @@ describe('upload and preview coordination', () => {
   const uuid = groupId;
   let auth: string;
   const filename = 'photo.png';
-  const slug = encode(filename);
-  async function originalPath() {
-    return join(root, uuid, (await metadataStore().available('standard', uuid, slug)).uuid);
+  let fileUuid: string;
+  function originalPath() {
+    return join(root, uuid, fileUuid);
   }
 
   beforeEach(async () => {
@@ -34,6 +40,7 @@ describe('upload and preview coordination', () => {
   });
 
   afterEach(async () => {
+    vi.mocked(randomUUID).mockReset();
     vi.restoreAllMocks();
     await removeTestDirectory(root);
   });
@@ -44,12 +51,14 @@ describe('upload and preview coordination', () => {
       .toBuffer();
   }
 
-  function upload(contents: Buffer) {
-    return uploads.upload(uuid, auth, store => store(filename, 'original', Readable.from([contents])), thumbnails);
+  async function upload(contents: Buffer) {
+    const saved = await uploads.upload(uuid, auth, store => store(filename, 'original', Readable.from([contents])), thumbnails);
+    fileUuid = saved.uuid;
+    return saved;
   }
 
   async function readPreview(variant: 'small' | 'large' = 'small') {
-    const data = await uploads.reader.thumbnail(uuid, slug, variant);
+    const data = await uploads.reader.thumbnail(uuid, fileUuid, variant);
     assert(Buffer.isBuffer(data));
     return data;
   }
@@ -58,11 +67,11 @@ describe('upload and preview coordination', () => {
     ['C:\\folder/part\\notes.txt', 'notes.txt'],
     ['..', 'download'],
     ['résumé 📄.txt', 'résumé 📄.txt'],
-  ])('returns the listing name and original slug when uploading %j', async (original, display) => {
+  ])('returns the listing name and file UUID when uploading %j', async (original, display) => {
     const saved = await uploads.upload(uuid, auth, store =>
       store(original, 'original', Readable.from([Buffer.from('contents')])),
     );
-    expect(saved).toMatchObject({ slug: encode(original), filename: display });
+    expect(saved).toMatchObject({ uuid: expect.stringMatching(fileUuidPattern), filename: display });
     expect(await uploads.reader.listFiles(uuid)).toEqual([saved]);
   });
 
@@ -86,9 +95,23 @@ describe('upload and preview coordination', () => {
       return null;
     });
     await expect(upload(await png('blue'))).rejects.toMatchObject({ status: 404 });
-    expect(contents.equals(await readFile(await originalPath()))).toBe(true);
+    expect(contents.equals(await readFile(originalPath()))).toBe(true);
     expect(preview.equals(await readPreview())).toBe(true);
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
+  });
+
+  it('retries an occupied UUID without overwriting another original', async () => {
+    const existing = await upload(Buffer.from('existing'));
+    const next = randomUUID();
+    const saved = await uploads.upload(uuid, auth, async store => {
+      await store('other.txt', 'original', Readable.from(['other']));
+      vi.mocked(randomUUID)
+        .mockReturnValueOnce(existing.uuid as ReturnType<typeof randomUUID>)
+        .mockReturnValueOnce(next);
+    });
+    expect(saved.uuid).toBe(next);
+    expect(await readFile(join(root, uuid, existing.uuid), 'utf8')).toBe('existing');
+    expect(await readFile(join(root, uuid, next), 'utf8')).toBe('other');
   });
 
   it('publishes matching originals and previews for concurrent same-name uploads', async () => {
@@ -98,15 +121,15 @@ describe('upload and preview coordination', () => {
       upload(first),
       upload(contents),
     ]);
-    expect(contents.equals(await readFile(await originalPath()))).toBe(true);
-    const previews = await thumbnails.render(await originalPath());
+    expect(contents.equals(await readFile(originalPath()))).toBe(true);
+    const previews = await thumbnails.render(originalPath());
     for (const variant of ['small', 'large'] as const) {
       expect(previews![variant].equals(await readPreview(variant))).toBe(true);
     }
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
   });
 
-  it('waits for pending rendering before deleting, preventing a preview from returning', async () => {
+  it('rejects a stale delete queued behind publication of a replacement', async () => {
     await upload(await png('red'));
     const replacement = await png('blue');
     const rendering = new EventEmitter();
@@ -119,11 +142,11 @@ describe('upload and preview coordination', () => {
     });
     const uploading = upload(replacement);
     await started;
-    const deleting = uploads.delete(uuid, auth, slug);
+    const deleting = uploads.delete(uuid, auth, fileUuid);
     rendering.emit('resume');
-    await Promise.all([uploading, deleting]);
-    expect(await readdir(join(root, uuid))).toEqual([]);
-    expect(await uploads.reader.listFiles(uuid)).toEqual([]);
+    const [saved] = await Promise.all([uploading, expect(deleting).rejects.toMatchObject({ status: 404 })]);
+    expect(await readdir(join(root, uuid))).toEqual([saved.uuid]);
+    expect(await uploads.reader.listFiles(uuid)).toEqual([saved]);
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
   });
 
@@ -138,12 +161,12 @@ describe('upload and preview coordination', () => {
     await expect(
       upload(await png('blue')),
     ).rejects.toBe(failure);
-    expect(contents.equals(await readFile(await originalPath()))).toBe(true);
+    expect(contents.equals(await readFile(originalPath()))).toBe(true);
     expect(await uploads.reader.listFiles(uuid)).toEqual(oldListing);
     expect(oldThumbnail.equals(await readPreview())).toBe(true);
     expect(oldLargeThumbnail.equals(await readPreview('large'))).toBe(true);
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
-    await uploads.delete(uuid, auth, slug);
+    await uploads.delete(uuid, auth, fileUuid);
     expect(await readdir(join(root, uuid))).toEqual([]);
   });
 });

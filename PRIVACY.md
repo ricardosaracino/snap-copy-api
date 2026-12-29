@@ -18,7 +18,7 @@ We store the encrypted files, names and previews along with an encrypted key and
 settings your device needs to unlock it. Anyone with the link can download this data.
 They need your transfer key to read the filenames, files and previews.
 
-In both modes, the upload confirmation and shared file list include each file’s stored name,
+In both modes, the upload confirmation and shared file list include a random file identifier, the stored name,
 size, expiry time and available preview links. With Secure Share, the name stays encrypted.
 Snap Copy and anyone with the link can still see the file count, encrypted sizes, expiry times
 and which files have previews.
@@ -33,7 +33,7 @@ published files available until they expire or someone deletes them.
 ## Storage and deletion <!-- #retention -->
 
 We store files and previews on disk under random file identifiers. A local database records
-transfer and file identifiers, sharing mode, a hash of the write token, filenames and their link identifiers,
+transfer and file identifiers, sharing mode, a hash of the write token, filenames,
 file and preview sizes, creation times and expiry times. It also holds the Reverse Copy
 identifier and Secure Share encryption details when applicable. Secure Share filenames stay
 encrypted in the database.

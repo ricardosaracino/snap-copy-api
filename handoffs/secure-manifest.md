@@ -7,7 +7,7 @@
 still produces the manifest and uses it to unlock the transfer locally. Existing clients send and
 receive the same JSON. This handoff changes storage only.
 
-The [file UUID](sqlite-wal.md#file-uuids) identifies a file for requests and storage. Keep its
+The [file UUID](file-uuids.md) identifies a file for requests and storage. Keep its
 encrypted name in `files.filename` for client-side name, original and preview decryption.
 The manifest remains transfer-scoped. Do not add file UUIDs, filenames or a file list to it.
 The file response changes independently of this manifest contract.
@@ -80,21 +80,20 @@ and transfer lock. Keep the same authorization, transfer expiry, renewal and
    Keep the reservation on failure. Rebuild used or reserved bytes on restart. Preserve renewal
    for accepted writes, including identical retries. A rejected write cannot renew access.
    Publish the existing receive change only after the first successful commit.
-4. Remove the manifest staging, rename and disk read paths after migration. Changing, replacing,
+4. Changing, replacing,
    deleting or expiring an individual file leaves the manifest intact. Revoke access at transfer
    expiry or deletion. Remove the manifest with its transfer row and release any unused reservation.
 
 ## Migration and acceptance
 
-Run the [offline import](sqlite-wal.md#cutover-and-recovery) before enabling the new reader.
-Validate every existing manifest. Preserve pending publications as null and stop on corrupt or
-conflicting input. Do not generate a key, rewrap the transfer key or rewrite encrypted files.
+Use a [clean installation](sqlite-wal.md#cutover-and-recovery). A pending publication has
+a null manifest. Do not generate a key, rewrap the transfer key or rewrite encrypted files.
 
 - Use [service tests](../src/secure/secure.service.spec.ts) and [HTTP tests](../src/secure/secure.e2e-spec.ts)
   with a temporary on-disk database. Exercise every outcome above and reject extra fields.
 - Race identical and conflicting first writes. Interrupt before commit and after commit before
   the response. A retry must produce one stored value and one capacity charge.
-- Import a populated Secure transfer. Restart the API and unlock it with the original client
+- Upload a Secure file and publish its manifest. Restart the API and unlock it with the original client
   and key. Verify the filename, preview and downloaded bytes. Repeat with a missing manifest
   published after restart for a normal Secure transfer.
 - Verify Standard transfers never accept a manifest and a restart never reopens Reverse Copy

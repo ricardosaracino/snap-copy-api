@@ -1,5 +1,6 @@
 ## Release 2.1.1
 
+- Old file links can no longer open or delete a replacement with the same name.
 - Files keep their original expiry time when storage settings change.
 - You can keep a transfer active with your sender token even when upload storage is full.
 - If a replacement upload fails before it finishes, the previous file and previews stay available.

@@ -7,7 +7,7 @@ import { dirname, join, parse } from 'node:path';
 import { Readable } from 'node:stream';
 import type { MockInstance } from 'vitest';
 import { expireFile, seedFile, testStore } from '../../test/database.js';
-import { encode, groupId, otherId } from '../../test/groups.js';
+import { groupId, otherId } from '../../test/groups.js';
 import { manifestFixture } from '../../test/manifest.js';
 import { createTestDirectory, removeTestDirectory } from '../../test/temp-directory.js';
 import { CleanupService } from '../cleanup.service.js';
@@ -61,8 +61,8 @@ describe('upload cleanup', () => {
     await removeTestDirectory(root);
   });
 
-  async function expire(slug: string, mode: 'standard' | 'secure' = 'standard', uuid = groupId) {
-    const file = await metadataStore().available(mode, uuid, slug);
+  async function expire(fileUuid: string, mode: 'standard' | 'secure' = 'standard', uuid = groupId) {
+    const file = await metadataStore().available(mode, uuid, fileUuid);
     expireFile(file.id, now);
   }
 
@@ -126,10 +126,9 @@ describe('upload cleanup', () => {
     const { writeToken } = await manager.create(groupId);
     const layout = paths(manager.storage.root, groupId);
     const name = mode === 'standard' ? 'note.txt' : Buffer.alloc(48).toString('base64url');
-    const { slug } = await manager.upload(groupId, 'Bearer ' + writeToken, store =>
+    const { uuid: id } = await manager.upload(groupId, 'Bearer ' + writeToken, store =>
       store(name, 'original', Readable.from([Buffer.alloc(50)])),
     );
-    const { uuid: id } = await metadataStore().available(mode, groupId, slug);
     const folder = join(layout.thumbs, id);
     const checks = (path: string) => vi.mocked(lstat).mock.calls.filter(([target]) => target === path);
     expect(checks(folder)).toHaveLength(0);
@@ -183,17 +182,18 @@ describe('upload cleanup', () => {
     await transfers[mode].create(groupId);
     await transfers[mode].create(otherId);
     await transfers[other].create(groupId);
-    const slug = encode('x'.repeat(48));
-    const id = seedFile(mode, groupId, randomUUID(), slug, 50, now - hour, now);
-    seedFile(mode, groupId, randomUUID(), encode('y'.repeat(48)), 50, now - hour, now + 1);
-    seedFile(mode, otherId, randomUUID(), slug, 50, now - hour, now);
-    seedFile(other, groupId, randomUUID(), slug, 50, now - hour, now);
+    const filename = 'x'.repeat(64);
+    const fileUuid = randomUUID();
+    const id = seedFile(mode, groupId, fileUuid, filename, 50, now - hour, now);
+    seedFile(mode, groupId, randomUUID(), 'y'.repeat(64), 50, now - hour, now + 1);
+    seedFile(mode, otherId, randomUUID(), filename, 50, now - hour, now);
+    seedFile(other, groupId, randomUUID(), filename, 50, now - hour, now);
 
     const candidates = [];
     for await (const batch of store.expired(mode, now, groupId)) {
       candidates.push(...batch);
     }
-    expect(candidates).toEqual([{ id, transferUuid: groupId, slug, expiresAt: now }]);
+    expect(candidates).toEqual([{ id, transferUuid: groupId, uuid: fileUuid, expiresAt: now }]);
   });
 
   it('pages through tied deadlines without skipping or repeating a failed removal', async () => {
@@ -201,7 +201,7 @@ describe('upload cleanup', () => {
     await cleanup.create(groupId);
     const expected = new Set<number>();
     for (let i = 0; i < 130; i++) {
-      expected.add(seedFile('standard', groupId, randomUUID(), encode(String(i)), 0, now - hour, now));
+      expected.add(seedFile('standard', groupId, randomUUID(), String(i), 0, now - hour, now));
     }
     let failed: number | undefined;
     for await (const batch of store.expired('standard', now)) {
@@ -220,22 +220,22 @@ describe('upload cleanup', () => {
 
   it('retries failed unlinks without forgetting the row or scanning managed files', async () => {
     const auth = 'Bearer ' + (await cleanup.create(groupId)).writeToken;
-    const { slug } = await cleanup.upload(groupId, auth, store =>
+    const { uuid: fileUuid } = await cleanup.upload(groupId, auth, store =>
       store('item.txt', 'original', Readable.from(['contents'])));
     const store = metadataStore();
-    const { id, uuid: fileUuid } = await store.available('standard', groupId, slug);
+    const { id } = await store.available('standard', groupId, fileUuid);
     const directory = join(root, groupId);
     const path = join(directory, fileUuid);
-    await expire(slug);
+    await expire(fileUuid);
     vi.mocked(readdir).mockClear();
     vi.mocked(unlink).mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EBUSY' }));
     await cleanup.cleanup();
-    expect(await store.find('standard', groupId, slug)).toMatchObject({ id });
+    expect(await store.find('standard', groupId, fileUuid)).toMatchObject({ id });
     expect(await readFile(path, 'utf8')).toBe('contents');
-    await expect(cleanup.reader.download(groupId, slug)).rejects.toMatchObject({ status: 404 });
+    await expect(cleanup.reader.download(groupId, fileUuid)).rejects.toMatchObject({ status: 404 });
     await cleanup.cleanup();
     expect(vi.mocked(readdir).mock.calls.some(([target]) => target === directory)).toBe(false);
-    expect(await store.find('standard', groupId, slug)).toBeUndefined();
+    expect(await store.find('standard', groupId, fileUuid)).toBeUndefined();
     await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(cleanup.storage.transfers.get(groupId)?.count).toBe(0);
   });
@@ -244,23 +244,22 @@ describe('upload cleanup', () => {
     const auth = 'Bearer ' + (await cleanup.create(groupId)).writeToken;
     const upload = (value: string) =>
       cleanup.upload(groupId, auth, store => store('item.txt', 'original', Readable.from([value])));
-    const { slug } = await upload('old');
+    const { uuid: fileUuid } = await upload('old');
     const directory = paths(root, groupId).directory;
-    await expire(slug);
+    await expire(fileUuid);
 
-    let replaced = false;
+    let replacementId = '';
     const store = metadataStore();
     const query = store.expired.bind(store);
     vi.spyOn(store, 'expired').mockImplementation(async function* (mode, deadline) {
       for await (const batch of query(mode, deadline)) {
-        replaced = true;
-        await upload('replacement');
+        replacementId = (await upload('replacement')).uuid;
         yield batch;
       }
     });
     await cleanup.cleanup();
-    expect(replaced).toBe(true);
-    const replacementId = (await metadataStore().available('standard', groupId, slug)).uuid;
+    expect(replacementId).not.toBe(fileUuid);
+    expect(await store.find('standard', groupId, fileUuid)).toBeUndefined();
     expect(await readFile(join(directory, replacementId), 'utf8')).toBe('replacement');
     expect(cleanup.storage.transfers.get(groupId)?.count).toBe(1);
     expect(errorLog).not.toHaveBeenCalled();
@@ -290,10 +289,10 @@ describe('upload cleanup', () => {
   it('frees the file slot before a staged replacement publishes behind cleanup', async () => {
     const manager = standard(new ConfigService({ UPLOAD_DIR: root, MAX_FILES_PER_TRANSFER: 1 }));
     const auth = 'Bearer ' + (await manager.create(groupId)).writeToken;
-    const { slug } = await manager.upload(groupId, auth, store =>
+    const { uuid: fileUuid } = await manager.upload(groupId, auth, store =>
       store('item.txt', 'original', Readable.from(['old'])));
     const directory = paths(root, groupId).directory;
-    await expire(slug);
+    await expire(fileUuid);
 
     const events = new EventEmitter();
     const staged = once(events, 'staged');
@@ -308,8 +307,8 @@ describe('upload cleanup', () => {
       await filesystem.unlink(entry);
     });
 
-    await Promise.all([manager.cleanup(), replacement]);
-    const replacementId = (await metadataStore().available('standard', groupId, slug)).uuid;
+    const [, { uuid: replacementId }] = await Promise.all([manager.cleanup(), replacement]);
+    expect(replacementId).not.toBe(fileUuid);
     expect(await readFile(join(directory, replacementId), 'utf8')).toBe('replacement');
     const transfer = manager.storage.transfers.get(groupId)!;
     expect(transfer.count).toBe(1);
@@ -330,11 +329,11 @@ describe('upload cleanup', () => {
     if (mode === 'secure') {
       await new SecureService(transfers).publishManifest(uuid, auth, manifestFixture);
     }
-    const { slug } = await manager.upload(uuid, auth, store =>
+    const { uuid: fileUuid } = await manager.upload(uuid, auth, store =>
       store(name, 'original', Readable.from([Buffer.alloc(50)])),
     );
     await expect(receive.status(mode, uuid, auth)).resolves.toMatchObject({ readable: true });
-    await expire(slug, mode, uuid);
+    await expire(fileUuid, mode, uuid);
     let status: ReturnType<ReceiveService['status']> | undefined;
     vi.mocked(unlink).mockImplementationOnce(async entry => {
       status = receive.status(mode, uuid, auth);

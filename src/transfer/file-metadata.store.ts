@@ -7,7 +7,6 @@ export interface FileRecord {
   id: number;
   uuid: string;
   transferUuid: string;
-  slug: string;
   filename: string;
   size: number;
   thumbnailBytes: number;
@@ -16,7 +15,7 @@ export interface FileRecord {
   expiresAt: number;
 }
 
-export type ExpiredFile = Pick<FileRecord, 'id' | 'transferUuid' | 'slug' | 'expiresAt'>;
+export type ExpiredFile = Pick<FileRecord, 'id' | 'transferUuid' | 'uuid' | 'expiresAt'>;
 
 export type SavedFile = Omit<FileRecord, 'id' | 'transferUuid'>;
 
@@ -39,7 +38,17 @@ export abstract class FileMetadataStore implements OnApplicationShutdown {
 
   abstract files(mode: TransferMode, uuid: string): Promise<FileRecord[]>;
 
-  abstract find(mode: TransferMode, uuid: string, slug: string): Promise<FileRecord | undefined>;
+  abstract find(
+    mode: TransferMode,
+    uuid: string,
+    fileUuid: string,
+  ): Promise<FileRecord | undefined>;
+
+  abstract findByName(
+    mode: TransferMode,
+    uuid: string,
+    filename: string,
+  ): Promise<FileRecord | undefined>;
 
   abstract expired(mode: TransferMode, now: number, uuid?: string): AsyncIterable<ExpiredFile[]>;
 
@@ -49,9 +58,9 @@ export abstract class FileMetadataStore implements OnApplicationShutdown {
 
   abstract onApplicationShutdown(): Promise<void>;
 
-  async available(mode: TransferMode, uuid: string, slug: string) {
+  async available(mode: TransferMode, uuid: string, fileUuid: string) {
 
-    const file = await this.find(mode, uuid, slug);
+    const file = await this.find(mode, uuid, fileUuid);
 
     if (!file) {
       throw new NotFoundException('File not found');

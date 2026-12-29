@@ -2,7 +2,6 @@ import type { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { join } from 'node:path';
 import { DatabaseSync, type DatabaseSyncOptions } from 'node:sqlite';
-import { decodeFilename } from '../src/common/storage-name.js';
 import { Connection } from '../src/database/connection.js';
 import { SqliteFileMetadataStore } from '../src/database/database.service.js';
 import { FileMetadataStore } from '../src/transfer/file-metadata.store.js';
@@ -64,24 +63,15 @@ export function expireFile(id: number, now: number) {
     .run(now - 1000, now, id));
 }
 
-export function seedFile(mode: TransferMode, transferUuid: string, fileUuid: string, slug: string,
+export function seedFile(mode: TransferMode, transferUuid: string, fileUuid: string, filename: string,
   size: number, createdAt: number, expiresAt: number) {
-  const filename = mode === 'standard' ? decodeFilename(slug) : slug;
   return withDatabase(db => Number(db.prepare(`
-    INSERT INTO files (transfer_id, uuid, slug, filename, size_bytes, thumbnail_bytes,
+    INSERT INTO files (transfer_id, uuid, filename, size_bytes, thumbnail_bytes,
       thumbnail_large_bytes, created_at, expires_at)
-    VALUES ((SELECT id FROM transfers WHERE mode = ? AND uuid = ?), ?, ?, ?, ?, 0, 0, ?, ?)
-  `).run(mode, transferUuid, fileUuid, slug, filename, size, createdAt, expiresAt).lastInsertRowid));
+    VALUES ((SELECT id FROM transfers WHERE mode = ? AND uuid = ?), ?, ?, ?, 0, 0, ?, ?)
+  `).run(mode, transferUuid, fileUuid, filename, size, createdAt, expiresAt).lastInsertRowid));
 }
 
 export function storedAccess(app: INestApplication, uuid: string, mode: TransferMode = 'standard') {
   return app.get(FileMetadataStore).transfer(mode, uuid);
-}
-
-export async function storedId(app: INestApplication, uuid: string, slug: string, mode: TransferMode = 'standard') {
-  const row = await app.get(FileMetadataStore).find(mode, uuid, slug);
-  if (!row) {
-    throw new Error('Missing stored file');
-  }
-  return row.uuid;
 }

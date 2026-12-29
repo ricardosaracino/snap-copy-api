@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import sharp from 'sharp';
 import request from 'supertest';
 import { closeTestApp, createTestApp } from '../../test/create-test-app.js';
-import { encode, groupId, listStandard, sender, uploadStandard } from '../../test/groups.js';
+import { groupId, listStandard, sender, uploadStandard } from '../../test/groups.js';
 import { getStandardPreview } from '../../test/preview.js';
 import { createTestDirectory } from '../../test/temp-directory.js';
 import { VideoFrameService } from './video-frame.service.js';
@@ -26,11 +26,8 @@ describe('Video thumbnails (e2e)', () => {
   const uuid = groupId;
   // The extension and multipart type deliberately do not identify video content.
   const filename = 'clip.bin';
-  const slug = encode(filename);
-  const urls = [
-    `/thumbnail/${uuid}/${slug}`,
-    `/thumbnail/large/${uuid}/${slug}`,
-  ];
+  let fileUuid: string;
+  let urls: string[];
 
   beforeEach(async () => {
     root = await createTestDirectory('video-e2e');
@@ -50,8 +47,9 @@ describe('Video thumbnails (e2e)', () => {
     return readFile(join(import.meta.dirname, 'fixtures', name));
   }
 
-  function upload(contents: Buffer) {
-    return uploadStandard(app!, uuid, filename, contents, 'application/octet-stream');
+  async function upload(contents: Buffer) {
+    fileUuid = await uploadStandard(app!, uuid, filename, contents, 'application/octet-stream');
+    urls = [`/thumbnail/${uuid}/${fileUuid}`, `/thumbnail/large/${uuid}/${fileUuid}`];
   }
 
   function list() {
@@ -60,7 +58,7 @@ describe('Video thumbnails (e2e)', () => {
 
   async function original(contents: Buffer) {
     const response = await request(app!.getHttpServer())
-      .get(`/download/${uuid}/${slug}`)
+      .get(`/download/${uuid}/${fileUuid}`)
       .expect(200);
     expect(contents.equals(response.body)).toBe(true);
   }
@@ -87,7 +85,7 @@ describe('Video thumbnails (e2e)', () => {
         const extractor = vi.spyOn(app!.get(VideoFrameService), 'extract');
         expect(await list()).toEqual([
           {
-            slug,
+            uuid: fileUuid,
             filename,
             size: contents.length,
             expiresAt: expect.any(String),
@@ -153,7 +151,7 @@ describe('Video thumbnails (e2e)', () => {
         await request(app!.getHttpServer()).get(url).expect(200);
       }
       await request(app!.getHttpServer())
-        .delete(`/upload/${uuid}/${slug}`)
+        .delete(`/upload/${uuid}/${fileUuid}`)
         .set('Authorization', await sender(app!, uuid))
         .expect(204);
       expect(await list()).toEqual([]);
@@ -161,7 +159,7 @@ describe('Video thumbnails (e2e)', () => {
         await request(app!.getHttpServer()).get(url).expect(404);
       }
       await request(app!.getHttpServer())
-        .get(`/download/${uuid}/${slug}`)
+        .get(`/download/${uuid}/${fileUuid}`)
         .expect(404);
     });
   });

@@ -50,7 +50,7 @@ describe('SQLite installation and startup', () => {
     await expect(worker.open(config, true)).rejects.toThrow('already used');
     await expect(ready).resolves.toEqual(result);
     reader = new DatabaseSync(path, { readOnly: true });
-    expect(result).toEqual({ engine: process.versions['sqlite'], schema: 2 });
+    expect(result).toEqual({ engine: process.versions['sqlite'], schema: 3 });
     expect(reader.prepare('PRAGMA journal_mode').get()).toMatchObject({ journal_mode: 'wal' });
     expect(reader.prepare('PRAGMA integrity_check').get()).toMatchObject({ integrity_check: 'ok' });
     expect(reader.prepare('SELECT identity FROM installation').get()).toMatchObject({
@@ -62,7 +62,7 @@ describe('SQLite installation and startup', () => {
     await expect(worker.send({ kind: 'clear', mode: 'standard', uuid: randomUUID() })).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 
-  it('does not replace missing state or modify a mismatched identity or version', async () => {
+  it.each([2, 42])('rejects missing state, mismatched identity and schema %i without resetting storage', async version => {
     await expect(connection().open(config)).rejects.toThrow('missing');
     await install();
     const identity = await readFile(path + '.identity');
@@ -70,10 +70,14 @@ describe('SQLite installation and startup', () => {
     await expect(connection().open(config)).rejects.toThrow('identity mismatch');
     await writeFile(path + '.identity', identity);
     reader = new DatabaseSync(path);
-    reader.exec('PRAGMA user_version = 42');
+    reader.exec('PRAGMA user_version = ' + version);
     reader.close();
     reader = undefined;
     await expect(connection().open(config)).rejects.toThrow('schema version');
+    reader = new DatabaseSync(path, { readOnly: true });
+    expect(reader.prepare('PRAGMA user_version').get()).toEqual({ user_version: version });
+    reader.close();
+    reader = undefined;
     await unlink(path);
     await expect(connection().open(config)).rejects.toThrow('missing');
     await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });

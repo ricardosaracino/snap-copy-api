@@ -49,7 +49,7 @@ export async function readPreview<T>(load: () => Promise<T | undefined>): Promis
 export function thumbnailUrls(
   mode: TransferMode,
   uuid: string,
-  slug: string,
+  fileUuid: string,
   smallBytes?: number,
   largeBytes?: number,
 ): ThumbnailUrls {
@@ -57,15 +57,15 @@ export function thumbnailUrls(
   const prefix = transferPrefixes[mode] + transferRoutes.thumbnail;
 
   return {
-    small: smallBytes ? `${prefix}/${uuid}/${slug}` : null,
-    large: largeBytes ? `${largeThumbnailRoute}/${uuid}/${slug}` : null,
+    small: smallBytes ? `${prefix}/${uuid}/${fileUuid}` : null,
+    large: largeBytes ? `${largeThumbnailRoute}/${uuid}/${fileUuid}` : null,
   };
 }
 
 export async function previewUrls(
   directory: string,
   transferUuid: string,
-  files: readonly { uuid: string; slug: string }[],
+  files: readonly { uuid: string }[],
   mode: TransferMode,
 ): Promise<Map<string, ThumbnailUrls>> {
 
@@ -92,7 +92,7 @@ export async function previewUrls(
 
   await forEachConcurrent(
     available,
-    async ({ uuid, slug }) => {
+    async ({ uuid }) => {
 
       const folder = join(directory, uuid);
 
@@ -105,7 +105,7 @@ export async function previewUrls(
         secure ? undefined : listedFile(join(folder, previewNames.large)),
       ]);
 
-      urls.set(slug, thumbnailUrls(mode, transferUuid, slug, small?.size, large?.size));
+      urls.set(uuid, thumbnailUrls(mode, transferUuid, uuid, small?.size, large?.size));
     },
     secure ? FILE_CONCURRENCY : FILE_CONCURRENCY / 2,
   );

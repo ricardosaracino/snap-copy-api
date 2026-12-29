@@ -21,7 +21,8 @@ export type Command =
   | { kind: 'expiredTransfers'; mode: TransferMode; now: number }
   | { kind: 'list'; mode: TransferMode; uuid: string }
   | { kind: 'groups'; mode: TransferMode }
-  | { kind: 'get'; mode: TransferMode; uuid: string; slug: string }
+  | { kind: 'get'; mode: TransferMode; uuid: string; fileUuid: string }
+  | { kind: 'byName'; mode: TransferMode; uuid: string; filename: string }
   | {
       kind: 'expired';
       mode: TransferMode;
@@ -47,13 +48,14 @@ export interface Results {
   list: FileRow[];
   groups: { uuid: string }[];
   get: FileRow | undefined;
+  byName: FileRow | undefined;
   expired: ExpiredFile[];
   remove: void;
   clear: void;
   close: void;
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 let db: DatabaseSync;
 let queries: ReturnType<typeof prepareQueries>;
@@ -157,7 +159,7 @@ function open(command: Open) {
 function prepareQueries() {
 
   const select = `
-    SELECT f.id, f.uuid, t.uuid AS transferUuid, f.slug,
+    SELECT f.id, f.uuid, t.uuid AS transferUuid,
       CAST(f.filename AS BLOB) AS filename, f.size_bytes AS size,
       f.thumbnail_bytes AS thumbnailBytes, f.thumbnail_large_bytes AS thumbnailLargeBytes,
       f.created_at AS createdAt, f.expires_at AS expiresAt
@@ -170,7 +172,7 @@ function prepareQueries() {
 
   // Read the full row only after acquiring the transfer lock and checking for replacement.
   const expired = `
-    SELECT f.id, t.uuid AS transferUuid, f.slug, f.expires_at AS expiresAt
+    SELECT f.id, t.uuid AS transferUuid, f.uuid, f.expires_at AS expiresAt
     FROM files f
   `;
 
@@ -207,16 +209,17 @@ function prepareQueries() {
       )
     `),
     list: db.prepare(select + group),
-    bySlug: db.prepare(select + group + ' AND f.slug = ?'),
+    byUuid: db.prepare(select + group + ' AND f.uuid = ?'),
+    byName: db.prepare(select + group + ' AND f.filename = ?'),
     expired: db.prepare(expired + ' INDEXED BY idx_files_expires_at' + transfer + page),
     expiredInTransfer: db.prepare(expired + group + page),
     save: db.prepare(`
       INSERT INTO files (
-        transfer_id, uuid, slug, filename, size_bytes, thumbnail_bytes,
+        transfer_id, uuid, filename, size_bytes, thumbnail_bytes,
         thumbnail_large_bytes, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (transfer_id, slug) DO UPDATE SET
-        id = excluded.id, uuid = excluded.uuid, filename = excluded.filename,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (transfer_id, filename) DO UPDATE SET
+        id = excluded.id, uuid = excluded.uuid,
         size_bytes = excluded.size_bytes,
         thumbnail_bytes = excluded.thumbnail_bytes,
         thumbnail_large_bytes = excluded.thumbnail_large_bytes,
@@ -252,7 +255,6 @@ function commit(mode: TransferMode, change: Renewal, mutation?: Mutation) {
       queries.save.run(
         row['id'],
         file.uuid,
-        file.slug,
         file.filename,
         file.size,
         file.thumbnailBytes,
@@ -305,7 +307,9 @@ function execute(command: Command) {
     case 'list':
       return queries.list.all(command.mode, command.uuid);
     case 'get':
-      return queries.bySlug.get(command.mode, command.uuid, command.slug);
+      return queries.byUuid.get(command.mode, command.uuid, command.fileUuid);
+    case 'byName':
+      return queries.byName.get(command.mode, command.uuid, command.filename);
     case 'expired': {
       const { mode, uuid, now, after, id, limit } = command;
 

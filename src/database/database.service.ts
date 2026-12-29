@@ -6,7 +6,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { groupId } from '../common/storage-name.js';
+import { fileId, groupId } from '../common/storage-name.js';
 import { accessRecord, type AccessRecord, type Renewal } from '../common/transfer-access.js';
 import {
   type ExpiredFile,
@@ -29,7 +29,7 @@ function fileRecord(row: FileRow): FileRecord {
     ...row,
     transferUuid: groupId.parse(row.transferUuid),
     filename: Buffer.from(row.filename).toString('utf8'),
-    uuid: groupId.parse(row.uuid),
+    uuid: fileId.parse(row.uuid),
   };
 }
 
@@ -109,9 +109,16 @@ export class SqliteFileMetadataStore extends FileMetadataStore {
     return rows.map(fileRecord);
   }
 
-  async find(mode: TransferMode, uuid: string, slug: string) {
+  async find(mode: TransferMode, uuid: string, fileUuid: string) {
 
-    const row = await this.connection.send({ kind: 'get', mode, uuid, slug });
+    const row = await this.connection.send({ kind: 'get', mode, uuid, fileUuid });
+
+    return row && fileRecord(row);
+  }
+
+  async findByName(mode: TransferMode, uuid: string, filename: string) {
+
+    const row = await this.connection.send({ kind: 'byName', mode, uuid, filename });
 
     return row && fileRecord(row);
   }

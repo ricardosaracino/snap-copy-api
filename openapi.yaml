@@ -44,11 +44,11 @@ info:
     an upload for a transfer's file count or size, the API reclaims its expired files.
     Each file keeps its original expiry across restarts and retention changes.
     Expired files are unavailable immediately, even before the next cleanup.
-    Anonymous reads and invalid tokens never renew access. Pass slug unchanged.
+    Anonymous reads and invalid tokens never renew access. Pass the file UUID unchanged.
     Preview URLs use lowercase UUIDs. Add the API base path to relative thumbnail URLs.
     Use a same-origin API or proxy.
 
-    Standard filenames support up to 191 UTF-8 bytes. The server encodes them as Base64URL.
+    Standard filenames support up to 191 UTF-8 bytes.
     Secure clients encrypt filenames of up to 151 UTF-8 bytes and all file and preview bytes.
     Keep the transfer key and plaintext on the client. Fetch the encryption details before
     listing encrypted names.
@@ -503,7 +503,7 @@ paths:
       description: |
         Uploads require a valid write token and can proceed without a manifest.
         Use the encrypted filename for both multipart filenames. Keep all bytes
-        and the filename identical on retries. An existing name is replaced.
+        and the filename identical on retries. Replacing a name issues a new file UUID.
         Default limits allow 1,000 originals and 1 GiB including previews and the manifest.
       security:
         - TransferWriter: []
@@ -534,7 +534,7 @@ paths:
                     shared storage limits. An empty or omitted part clears any previous preview.
       responses:
         '200':
-          description: The saved file's listing entry. Both slug and filename contain the encrypted name.
+          description: The saved file's listing entry. Use uuid for requests and filename for decryption.
           headers:
             Transfer-Expires-At:
               $ref: '#/components/headers/TransferExpiresAt'
@@ -571,7 +571,7 @@ paths:
       summary: List encrypted filenames, byte counts, expiry times and preview paths
       description: |
         Fetch and unlock the manifest first. The server lists unexpired files in upload completion order,
-        oldest first, using the encrypted filename to break ties. Decrypt names locally.
+        oldest first, using the file UUID to break ties. Decrypt names locally.
         Omit missing originals, encrypted originals shorter than 41 bytes and files whose size has changed. Return a null preview URL if the
         preview is missing or empty.
         Each file expires one retention period after upload completion.
@@ -603,17 +603,17 @@ paths:
         '503':
           $ref: '#/components/responses/TransferUnavailable'
 
-  /secure/download/{uuid}/{slug}:
+  /secure/download/{uuid}/{fileUuid}:
     get:
       tags: [Secure Transfer]
       security:
         - {}
         - TransferWriter: []
       operationId: downloadSecureFile
-      summary: Retrieve the encrypted original by encrypted filename
+      summary: Retrieve the encrypted original by file UUID
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/SecureSlug'
+        - $ref: '#/components/parameters/FileUuid'
       responses:
         '200':
           $ref: '#/components/responses/EncryptedBytes'
@@ -628,17 +628,17 @@ paths:
         '503':
           $ref: '#/components/responses/TransferUnavailable'
 
-  /secure/thumbnail/{uuid}/{slug}:
+  /secure/thumbnail/{uuid}/{fileUuid}:
     get:
       tags: [Secure Transfer]
       security:
         - {}
         - TransferWriter: []
       operationId: getSecureThumbnail
-      summary: Retrieve the encrypted preview by encrypted filename
+      summary: Retrieve the encrypted preview by file UUID
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/SecureSlug'
+        - $ref: '#/components/parameters/FileUuid'
       responses:
         '200':
           $ref: '#/components/responses/EncryptedBytes'
@@ -653,7 +653,7 @@ paths:
         '503':
           $ref: '#/components/responses/TransferUnavailable'
 
-  /secure/upload/{uuid}/{slug}:
+  /secure/upload/{uuid}/{fileUuid}:
     delete:
       tags: [Secure Transfer]
       operationId: deleteSecureFile
@@ -662,7 +662,7 @@ paths:
         - TransferWriter: []
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/SecureSlug'
+        - $ref: '#/components/parameters/FileUuid'
       responses:
         '204':
           $ref: '#/components/responses/RemovedFile'
@@ -756,9 +756,9 @@ paths:
         filename of up to 191 UTF-8 bytes. The default file limit is 100,000,000 bytes.
         Zero-byte files are allowed. Let the HTTP client set the multipart boundary.
 
-        Uploading the same original filename under the same UUID overwrites
-        the existing file. filename is the original UTF-8 name, including its
-        extension, and slug is its unpadded Base64URL encoding.
+        Uploading the same original filename under the same transfer UUID replaces
+        the existing file. The new file UUID identifies the original and its previews.
+        Requests using the previous file UUID return 404.
         JPEG, PNG, WebP, and GIF content gets both 256 by 256 and 768 by 768
         maximum-size WebP previews before success is returned. MP4, MOV, and
         WebM content gets the same previews when optional FFmpeg decoding succeeds.
@@ -794,7 +794,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/FileResponse'
               example:
-                slug: cmVwb3J0LnBkZg
+                uuid: 84151d7a-37e0-47f3-8d51-3e9307236049
                 filename: report.pdf
                 size: 16384
                 expiresAt: '2026-12-15T15:00:00.000Z'
@@ -822,7 +822,7 @@ paths:
         '503':
           $ref: '#/components/responses/TransferUnavailable'
 
-  /upload/{uuid}/{slug}:
+  /upload/{uuid}/{fileUuid}:
     delete:
       tags:
         - Files
@@ -831,7 +831,7 @@ paths:
       operationId: deleteFile
       summary: Delete one uploaded file
       description: |
-        Use the original UUID and the slug returned by uploadFile
+        Use the transfer UUID and the file UUID returned by uploadFile
         or listFiles. Removes the selected original and both thumbnails, retaining
         the UUID directory and all other files. Send an empty request body.
 
@@ -841,7 +841,7 @@ paths:
 
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/Slug'
+        - $ref: '#/components/parameters/FileUuid'
 
       responses:
         '204':
@@ -851,7 +851,7 @@ paths:
           $ref: '#/components/responses/InvalidWriter'
 
         '400':
-          $ref: '#/components/responses/InvalidSlug'
+          $ref: '#/components/responses/InvalidFileUuid'
 
         '404':
           $ref: '#/components/responses/FileNotFound'
@@ -872,7 +872,7 @@ paths:
       summary: List files, sizes, expiry times, and thumbnail URLs for an identifier
       description: |
         Returns unexpired files sorted by upload completion time, oldest first.
-        Equal completion times are ordered by slug. Reuploading a file
+        Equal completion times are ordered by file UUID. Reuploading a file
         uses the replacement's completion time for both ordering and expiry.
         expiresAt is the upload completion time plus the configured retention
         period (60 minutes by default).
@@ -881,13 +881,13 @@ paths:
         returns an empty files array with status 200. A missing, expired or linked transfer returns 404.
         Anonymous listings do not create directories or render previews.
         size is the size at upload completion, including zero for empty files.
-        filename matches the download attachment name. Use slug unchanged
+        filename matches the download attachment name. Use the file UUID unchanged
         for requests even if two entries have the same display name.
         Files removed before their metadata is read are omitted from the list.
         thumbnailUrl selects the preview up to 256 by 256 pixels. thumbnailLargeUrl
         selects the preview up to 768 by 768 pixels, intended for Android.
-        Each URL is null if its preview is missing, empty, linked or a directory. Preview URLs remain
-        the same when a file is overwritten and always serve the current preview.
+        Each URL is null if its preview is missing, empty, linked or a directory. A replacement
+        receives new preview URLs. The previous URLs return 404.
 
       parameters:
         - $ref: '#/components/parameters/Uuid'
@@ -911,7 +911,7 @@ paths:
                   summary: A stored report.pdf file
                   value:
                     files:
-                      - slug: cmVwb3J0LnBkZg
+                      - uuid: 84151d7a-37e0-47f3-8d51-3e9307236049
                         filename: report.pdf
                         size: 16384
                         expiresAt: '2026-12-15T15:00:00.000Z'
@@ -935,7 +935,7 @@ paths:
         '503':
           $ref: '#/components/responses/TransferUnavailable'
 
-  /download/{uuid}/{slug}:
+  /download/{uuid}/{fileUuid}:
     get:
       tags:
         - Files
@@ -945,7 +945,7 @@ paths:
       operationId: downloadFile
       summary: Download one file as binary data
       description: |
-        Use the slug returned by uploadFile or listFiles. The response
+        Use the file UUID returned by uploadFile or listFiles. The response
         streams the original bytes as application/octet-stream, including
         zero-byte files. Configure the UI client to consume a binary response
         such as a Blob and retain response headers when the attachment name
@@ -957,7 +957,7 @@ paths:
 
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/Slug'
+        - $ref: '#/components/parameters/FileUuid'
 
       responses:
         '200':
@@ -983,7 +983,7 @@ paths:
                 format: binary
 
         '400':
-          $ref: '#/components/responses/InvalidSlug'
+          $ref: '#/components/responses/InvalidFileUuid'
 
         '401':
           $ref: '#/components/responses/InvalidWriter'
@@ -995,7 +995,7 @@ paths:
         '503':
           $ref: '#/components/responses/TransferUnavailable'
 
-  /thumbnail/{uuid}/{slug}:
+  /thumbnail/{uuid}/{fileUuid}:
     get:
       tags:
         - Files
@@ -1019,14 +1019,14 @@ paths:
 
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/Slug'
+        - $ref: '#/components/parameters/FileUuid'
 
       responses:
         '200':
           $ref: '#/components/responses/WebpThumbnail'
 
         '400':
-          $ref: '#/components/responses/InvalidSlug'
+          $ref: '#/components/responses/InvalidFileUuid'
 
         '401':
           $ref: '#/components/responses/InvalidWriter'
@@ -1038,7 +1038,7 @@ paths:
         '503':
           $ref: '#/components/responses/TransferUnavailable'
 
-  /thumbnail/large/{uuid}/{slug}:
+  /thumbnail/large/{uuid}/{fileUuid}:
     get:
       tags:
         - Files
@@ -1063,14 +1063,14 @@ paths:
 
       parameters:
         - $ref: '#/components/parameters/Uuid'
-        - $ref: '#/components/parameters/Slug'
+        - $ref: '#/components/parameters/FileUuid'
 
       responses:
         '200':
           $ref: '#/components/responses/WebpThumbnail'
 
         '400':
-          $ref: '#/components/responses/InvalidSlug'
+          $ref: '#/components/responses/InvalidFileUuid'
 
         '401':
           $ref: '#/components/responses/InvalidWriter'
@@ -1123,25 +1123,17 @@ components:
       name: uuid
       in: path
       required: true
-      description: Original UUID. The API uses lowercase UUIDs for storage and preview URLs.
+      description: Transfer UUID. The API uses lowercase UUIDs for storage and preview URLs.
       schema:
         $ref: '#/components/schemas/Uuid'
 
-    SecureSlug:
-      name: slug
+    FileUuid:
+      name: fileUuid
       in: path
       required: true
-      description: Pass the slug from the Secure upload or listing unchanged.
+      description: File UUID from the upload or listing within this mode and transfer.
       schema:
-        $ref: '#/components/schemas/SecureSlug'
-
-    Slug:
-      name: slug
-      in: path
-      required: true
-      description: File slug returned by uploadFile or listFiles, used without further Base64URL encoding.
-      schema:
-        $ref: '#/components/schemas/Slug'
+        $ref: '#/components/schemas/FileUuid'
 
   schemas:
     ReceiveMode:
@@ -1247,7 +1239,7 @@ components:
       pattern: '^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$'
       example: 71910067-a7f1-41bd-a84a-3b9e1ad2a8a7
 
-    SecureSlug:
+    EncryptedFilename:
       type: string
       minLength: 55
       maxLength: 255
@@ -1256,12 +1248,12 @@ components:
 
     SecureFileResponse:
       type: object
-      required: [slug, filename, size, expiresAt, thumbnailUrl, thumbnailLargeUrl]
+      required: [uuid, filename, size, expiresAt, thumbnailUrl, thumbnailLargeUrl]
       properties:
-        slug:
-          $ref: '#/components/schemas/SecureSlug'
+        uuid:
+          $ref: '#/components/schemas/FileUuid'
         filename:
-          $ref: '#/components/schemas/SecureSlug'
+          $ref: '#/components/schemas/EncryptedFilename'
         size:
           type: integer
           format: int64
@@ -1325,16 +1317,12 @@ components:
           enum: [true]
           description: Mailtrap accepted the support email.
 
-    Slug:
+    FileUuid:
       type: string
-      minLength: 1
-      maxLength: 255
-      pattern: '^[A-Za-z0-9_-]+$'
-      description: |
-        Canonical unpadded Base64URL encoding of a complete UTF-8 filename,
-        including its extension. The decoded name must be valid UTF-8 and
-        re-encode to the same slug. Pass this value unchanged to the API.
-      example: cmVwb3J0LnBkZg
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      description: Server-generated lowercase UUID v4. Each replacement receives a new UUID.
+      example: 84151d7a-37e0-47f3-8d51-3e9307236049
 
     UploadFileRequest:
       type: object
@@ -1351,15 +1339,15 @@ components:
     FileResponse:
       type: object
       required:
-        - slug
+        - uuid
         - filename
         - size
         - expiresAt
         - thumbnailUrl
         - thumbnailLargeUrl
       properties:
-        slug:
-          $ref: '#/components/schemas/Slug'
+        uuid:
+          $ref: '#/components/schemas/FileUuid'
         filename:
           type: string
           description: |
@@ -1381,12 +1369,12 @@ components:
           type: string
           nullable: true
           description: Stable API-origin-relative URL for the current preview up to 256 by 256 pixels; null when unavailable.
-          example: /thumbnail/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/cGhvdG8ucG5n
+          example: /thumbnail/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/84151d7a-37e0-47f3-8d51-3e9307236049
         thumbnailLargeUrl:
           type: string
           nullable: true
           description: Stable API-origin-relative URL for the current preview up to 768 by 768 pixels, intended for Android; null when unavailable.
-          example: /thumbnail/large/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/cGhvdG8ucG5n
+          example: /thumbnail/large/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/84151d7a-37e0-47f3-8d51-3e9307236049
 
     ListFilesResponse:
       type: object
@@ -1396,7 +1384,7 @@ components:
         files:
           type: array
           description: |
-            Unexpired files sorted by upload completion time, oldest first, with slug breaking ties.
+            Unexpired files sorted by upload completion time, oldest first, with file UUID breaking ties.
             An active transfer can have an empty list. The configurable upload count defaults to 1,000 per transfer.
           items:
             $ref: '#/components/schemas/FileResponse'
@@ -1628,15 +1616,15 @@ components:
                 message: Missing file
                 error: Bad Request
 
-    InvalidSlug:
-      description: The group ID is invalid or the file slug is invalid or longer than 255 characters.
+    InvalidFileUuid:
+      description: The transfer UUID or file UUID is invalid.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/ApiError'
           example:
             statusCode: 400
-            message: Invalid Base64URL slug
+            message: Expected a file UUID
             error: Bad Request
 
     FileNotFound:

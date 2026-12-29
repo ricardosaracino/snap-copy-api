@@ -7,12 +7,12 @@ import type { FileResponse } from './file.dto.js';
 import { previewUrls, type ThumbnailUrls } from './preview-paths.js';
 import { displayFilename } from './storage-name.js';
 
-type StoredFile = Pick<FileRecord, 'slug' | 'filename' | 'size' | 'expiresAt'>;
+type StoredFile = Pick<FileRecord, 'uuid' | 'filename' | 'size' | 'expiresAt'>;
 
 export function fileResponse(file: StoredFile, preview?: ThumbnailUrls): FileResponse {
 
   return {
-    slug: file.slug,
+    uuid: file.uuid,
     filename: displayFilename(file.filename),
     size: file.size,
     expiresAt: new Date(file.expiresAt).toISOString(),
@@ -57,11 +57,11 @@ export async function listTransferFiles(
       return a.createdAt - b.createdAt;
     }
 
-    if (a.slug === b.slug) {
+    if (a.uuid === b.uuid) {
       return 0;
     }
 
-    return a.slug < b.slug ? -1 : 1;
+    return a.uuid < b.uuid ? -1 : 1;
   });
 
   const urls = await previewUrls(thumbs, uuid, files, mode);
@@ -71,5 +71,5 @@ export async function listTransferFiles(
 
   return files
     .filter((file) => file.expiresAt > now)
-    .map((file) => fileResponse(file, urls.get(file.slug)));
+    .map((file) => fileResponse(file, urls.get(file.uuid)));
 }

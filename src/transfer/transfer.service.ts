@@ -2,7 +2,7 @@ import { Injectable, type OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { join } from 'node:path';
 import { checkRoot } from '../common/file-system.js';
-import { decodeFilename, encodeFilename } from '../common/storage-name.js';
+import { requireFilename } from '../common/storage-name.js';
 import { minimumEncryptedBytes, requireSecureName } from '../secure/secure-files.js';
 import { storedManifestBytes } from '../secure/secure-manifest.js';
 import { FileMetadataStore } from './file-metadata.store.js';
@@ -38,8 +38,7 @@ export class TransferService implements OnModuleInit {
     this.standard = new TransferManager(standard, {
       fileLimit: this.limits.fileBytes,
       minimumBytes: 0,
-      encode: encodeFilename,
-      validate: decodeFilename,
+      requireName: requireFilename,
     });
 
     const secure = new TransferStorage(
@@ -53,8 +52,7 @@ export class TransferService implements OnModuleInit {
     this.secure = new TransferManager(secure, {
       fileLimit: this.limits.encryptedBytes,
       minimumBytes: minimumEncryptedBytes,
-      encode: requireSecureName,
-      validate: requireSecureName,
+      requireName: requireSecureName,
     });
   }
 

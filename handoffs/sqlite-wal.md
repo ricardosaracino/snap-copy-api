@@ -2,19 +2,11 @@
 
 [API handoffs](README.md) · [Secure manifest](secure-manifest.md) · [Storage decision](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/handoffs/sqlite-wal.md) · [Ops rollout](https://github.com/ricardosaracino/snap-copy-ops/blob/main/handoffs/sqlite-wal.md) · [Roadmap](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/ROADMAP.md#sqlite-wal)
 
-**Implementation status for API 2.1.1** — [File storage and cleanup](../README.md#storage-and-cleanup)
-use SQLite WAL for transfer access, Reverse Copy identifiers, compact Secure manifests, file slugs,
-original and preview sizes and expiry. Only originals, thumbnails and staged uploads use the upload
-roots. [Schema 2](../src/database/schema.ts) requires a clean installation. Local development uses
-`./database/snapcopy.db` and production keeps the database outside the application. Use
-[the installation instructions](../README.md#local-development) for the current version.
-File UUIDs identify originals and previews on disk. Clients keep using `slug` for downloads,
-previews and deletion. [Transfer receipts](transfer-receipts.md) and [burn after download](burn-after-download.md)
-remain separate proposals.
-
-**Proposed file API.** The following plan would expose the existing file UUIDs to clients
-and remove `slug` from the schema and [file API](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/HTTP.md#file-uuids).
-It requires a coordinated client update.
+[Schema 3](../src/database/schema.ts) stores transfer access, Reverse Copy identifiers,
+Secure manifests, filenames, file UUIDs, sizes and expiry. Only originals, previews and staged
+uploads use the upload roots. Use [File UUIDs](file-uuids.md) for the HTTP contract and the
+[installation guide](../README.md#local-development) for a fresh database. The API, Web,
+Android and Windows use the same UUID-only contract.
 
 ## Storage ownership
 
@@ -41,7 +33,7 @@ filenames. Treat Standard filenames and all file identifiers as sensitive.
 | `id`            | INTEGER   | Internal primary key                              |
 | `uuid`          | TEXT      | Existing normalized transfer UUID                 |
 | `mode`          | TEXT      | Standard or Secure                                |
-| `token_digest`  | TEXT      | Existing `access.json` field `digest`             |
+| `token_digest`  | TEXT      | Write token digest                                |
 | `receive_id`    | TEXT NULL | Existing `receiveId` marker for Reverse Copy      |
 | `manifest_json` | TEXT NULL | Single validated v2 manifest for Secure transfers |
 | `created_at`    | INTEGER   | Transfer creation time for new transfers          |
@@ -53,8 +45,8 @@ validation, unique receive marker, manifest mode check and timestamp constraints
 
 ### files
 
-The target table stores one current publication per exact filename in a transfer. Keep the
-existing globally unique `uuid`. Drop `slug` and `UNIQUE (transfer_id, slug)` together.
+The table stores one current publication per exact filename in a transfer. Keep the
+globally unique `uuid` separate from the per-transfer replacement key `(transfer_id, filename)`.
 
 ```sql
 CREATE TABLE files (
@@ -80,7 +72,7 @@ foreign keys on every connection. The UUID constraint already supplies its uniqu
 ## File UUIDs
 
 - Generate a canonical 36-character lowercase UUID v4 with Node's `randomUUID()` from `node:crypto` for
-  every new publication. Keep a valid existing file UUID during import. Return the stored
+  every new publication. Return the stored
   value as `uuid` on upload and listing. Repeated reads and restarts must keep it stable.
 - Use the file UUID as the original's basename and preview directory name under the existing
   mode and transfer roots. Derive paths from validated records. Keep the current symlink and
@@ -95,21 +87,17 @@ foreign keys on every connection. The UUID constraint already supplies its uniqu
 
 ### Publication and replacement
 
-1. Stage bytes and previews privately. Reserve new paths exclusively. Enforce global uniqueness
-   in SQLite. Retry a UUID collision with a fresh value, within a bounded retry limit. Never
-   overwrite an existing path or retry unrelated database errors as collisions.
-2. Under the transfer lock, match the exact stored `filename` within that transfer using
-   SQLite's binary comparison. Compare encrypted Secure names byte for byte. A
-   different transfer can contain the same name. Preserve the existing single-file replacement
-   behaviour and keep the previous publication readable until the replacement commits.
-3. Recheck authorization, deadlines and capacity. In a short transaction replace the previous
-   row with a fresh internal ID, file UUID and deadline. Persist cleanup information for the old
-   paths. Roll back the transaction on failure. Avoid `INSERT OR REPLACE`, which could remove
-   an unrelated row on UUID conflict.
-4. Publish the response and existing notifications after commit. The previous UUID cannot
-   address the replacement. Delete old bytes by their recorded UUID. Keep failed removals
-   charged until cleanup succeeds. A retried request that republishes the same stored name
-   leaves one current row.
+1. Stage the original and previews privately. Under the transfer lock, match the exact
+   stored filename. Standard uses the original UTF-8 name. Secure uses the encrypted
+   multipart name. Each transfer has its own namespace.
+2. Allocate a fresh UUID and check the destination before publishing. SQLite enforces global
+   uniqueness. If publication or the database write fails, discard the staged replacement
+   and keep the previous file available.
+3. In one transaction renew access and upsert the file on `(transfer_id, filename)` with a
+   fresh internal ID, UUID, sizes and deadlines. Never use `INSERT OR REPLACE`, which could
+   remove an unrelated row on a UUID conflict.
+4. After commit, discard superseded bytes by their old UUID and notify the receiver. Retain
+   failed removals in the storage budget. Stale reads and deletes return `404`.
 
 ## Open and verify the database
 
@@ -138,8 +126,7 @@ PRAGMA busy_timeout = 5000;
 
 ## Transfer access and manifest
 
-- Replace `access.json` reads and writes in [transfer access](../src/common/transfer-access.ts)
-  with row lookups and conditional updates. Retain the token format, digest comparison,
+- Use row lookups and conditional updates for [transfer access](../src/common/transfer-access.ts). Retain the token format, digest comparison,
   transfer lock and [renewal rules](../README.md#transfer-and-file-deadlines). Only eligible
   successful authenticated operations renew a live transfer. Status checks, anonymous reads
   and failed operations cannot extend it.
@@ -148,7 +135,7 @@ PRAGMA busy_timeout = 5000;
   reclaims empty receive transfers and keeps published files readable until expiry.
 - Follow the [Secure manifest handoff](secure-manifest.md). The client supplies the complete v2
   object. Validate and store one compact JSON value on the Secure transfer. Preserve first write,
-  retry, conflict, reservation and pending-upload behaviour. Retire both JSON files after cutover.
+  retry, conflict, reservation and pending-upload behaviour.
 
 ## Files and expiry
 
@@ -181,52 +168,19 @@ WHERE expires_at <= ?;
 
 ## Cutover and recovery
 
-API 2.1.1 starts with an empty database and empty upload roots. Follow the
-[clean installation instructions](../README.md#local-development) for that release.
-The offline import below belongs to the proposed client transition only.
+Start with empty upload roots and a new database directory. Build the API and run
+`npm run db:init` once as described in [local development](../README.md#local-development).
+Deploy the UUID-based clients together with the API. There is no import step.
 
-- With traffic stopped and both storage roots backed up, import valid existing transfers using
-  the existing access and manifest validators. Preserve mode, UUID, token digest, exact deadline
-  and receive marker. For legacy files calculate expiry from the original
-  modification time and pre-migration retention. Do not restart a clock at import.
-- For a database with the previous file schema, check for duplicate `(transfer_id, filename)`
-  pairs and invalid UUIDs before upgrading. Stop on conflicts. Rebuild the table transactionally
-  using the target definition. Copy IDs, UUIDs, exact names, sizes and timestamps explicitly,
-  preserve the previous AUTOINCREMENT high-water mark, recreate the indexes and verify row
-  counts, foreign keys and integrity. Never rerun `db:init`
-  over existing data.
-- For filesystem-only files, decode the original Standard name with the existing codec and
-  preserve Secure names verbatim. Allocate a UUID once per imported file. If a legacy transfer
-  lacks a creation time, use the recorded import time only for still-live transfers and keep
-  the original expiry unchanged. Reclaim expired transfers without extending access.
-- Journal each source path and destination UUID before moving any original or preview. Resume
-  interrupted imports from the same mapping. Verify both preview sizes, bytes, names, links
-  and deadlines before removing old paths. Prevent a new path from clobbering an old one.
-- Distinguish an unpublished Secure manifest from a damaged one. Stop on malformed records,
-  path conflicts or inconsistent counts. Check rows, bytes, reservations, expiry and manifest
-  values against the source. Repeated or interrupted imports must not duplicate records or
-  resurrect deleted transfers. Mark import complete before retiring legacy JSON files.
-- After verification, make SQLite authoritative. Never fall back to stale sidecars or rebuild
-  access from loose files. Keep the rollback copy outside both roots. Follow the
-  [Ops rollback criteria](https://github.com/ricardosaracino/snap-copy-ops/blob/main/handoffs/sqlite-wal.md#5-rollback-criteria).
-- File operations and SQL commits can fail independently. Persist pending work before replacing
-  or deleting bytes. Use distinct staging or retirement paths per operation so recovery cannot
-  unlink a replacement. Keep incomplete files unavailable. Reconcile pending operations, missing
-  files, orphaned previews and abandoned staging in [startup restoration](../src/transfer/transfer-storage.ts)
-  before accepting requests. A deleted transfer must stay inaccessible during cleanup retries.
+On restart, require a matching identity and schema 3. Never initialize or reset storage
+automatically. Reconcile missing originals, orphaned preview directories and abandoned
+staging in [startup restoration](../src/transfer/transfer-storage.ts) before serving files.
+Do not rebuild transfer access from loose files.
 
 ## Acceptance
 
-For the current API, initialize an empty temporary database and reopen populated storage
-twice. Verify that missing or incompatible storage stops startup. Check both transfer
-modes, manifest reservations, sender renewals, fixed file deadlines and Reverse Copy
-write restrictions across restarts.
-
-For the proposed file UUID transition, run `npm run check` and the shared
-[DB checks](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/TESTING.md#sqlite-wal-recovery) against real temporary
-databases. Include a pre-migration link in each mode, same UUID across modes, renewal during
-cleanup, replacement at expiry, concurrent uploads, restart with and without a manifest,
-interrupted imports, failed unlinks, disk full, lock contention and missing or incompatible
-database files. Force a UUID collision and verify an unrelated file survives. Test the
-[client transition](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/HTTP.md#client-transition) and both sides of a
-same-name replacement. Verify that stale reads, deletes and cleanup cannot affect the new file.
+Run `npm run check` with a temporary database. Reopen populated storage twice and confirm
+that file identifiers, sizes, manifests and deadlines survive. Check both modes, write
+authorization, expiry and Reverse Copy across restarts. Reject mismatched identity or schema
+without resetting the database. Test same-name replacements, failed writes, concurrent
+uploads, cleanup retries and the [file UUID scenarios](file-uuids.md#acceptance).

@@ -23,14 +23,13 @@ export const schema = `
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     transfer_id INTEGER NOT NULL REFERENCES transfers(id) ON DELETE CASCADE,
     uuid TEXT NOT NULL UNIQUE,
-    slug TEXT NOT NULL,
     filename TEXT NOT NULL,
     size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
     thumbnail_bytes INTEGER NOT NULL CHECK (thumbnail_bytes >= 0),
     thumbnail_large_bytes INTEGER NOT NULL CHECK (thumbnail_large_bytes >= 0),
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
-    UNIQUE (transfer_id, slug)
+    UNIQUE (transfer_id, filename)
   ) STRICT;
 
   CREATE INDEX idx_transfers_expires_at ON transfers(expires_at);

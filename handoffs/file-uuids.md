@@ -4,8 +4,8 @@
 
 ## Decision
 
-Use the existing `files.uuid` as the only public file identifier. Remove `slug` entirely
-from the database, responses, request paths, validation, tests and examples. Web, Android
+Use the existing `files.uuid` as the only public file identifier. Use it in
+SQLite, responses, request paths, validation, tests and examples. Web, Android
 and Windows switch together on the existing API prefix. Do not add a compatibility adapter,
 accept filename-based requests or return a second identifier.
 
@@ -56,7 +56,7 @@ file operations. Preserve transfer links, QR codes, write tokens and receive dea
 1. In the [schema](../src/database/schema.ts), keep `files.uuid TEXT NOT NULL UNIQUE`,
    remove the old identifier column and replace its per-transfer constraint with
    `UNIQUE (transfer_id, filename)`. Keep internal integer keys, sizes, indexes and deadlines.
-   Increment the [worker](../src/database/sqlite.worker.ts) schema version for a clean
+   Use [worker](../src/database/sqlite.worker.ts) schema 3 for a clean
    installation. Reject incompatible storage on startup without modifying it.
 2. In the [manager](../src/transfer/transfer-manager.ts), match the exact stored name only
    during publication. Use the existing server-generated UUID for the row, original and
