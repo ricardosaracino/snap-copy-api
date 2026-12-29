@@ -4,6 +4,8 @@ import { MailtrapClient } from 'mailtrap';
 import { z } from 'zod';
 import type { SendSupportEmail } from './send-support-email.schema.js';
 
+const providerAcceptance = z.object({ success: z.literal(true) });
+
 const providerFailure = z.object({ response: z.object({ status: z.int().min(300).max(599) }) });
 
 @Injectable()
@@ -11,20 +13,18 @@ export class MailService {
 
   private readonly logger = new Logger(MailService.name);
 
-  private readonly from: string;
-
-  private readonly to: string;
-
-  private readonly subject: string;
+  private readonly headers;
 
   constructor(
     private readonly client: MailtrapClient,
     config: ConfigService,
   ) {
 
-    this.from = config.getOrThrow<string>('MAIL_FROM');
-    this.to = config.getOrThrow<string>('MAIL_TO');
-    this.subject = config.getOrThrow<string>('MAIL_SUBJECT');
+    this.headers = {
+      from: { email: config.getOrThrow<string>('MAIL_FROM') },
+      to: [{ email: config.getOrThrow<string>('MAIL_TO') }],
+      subject: config.getOrThrow<string>('MAIL_SUBJECT'),
+    };
   }
 
   async sendSupportEmail({ from, subject, body }: SendSupportEmail): Promise<void> {
@@ -43,16 +43,14 @@ export class MailService {
     try {
 
       // Only an explicit boolean true confirms acceptance by the provider.
-      const response: { success?: unknown } = await this.client.send({
-        from: { email: this.from },
-        to: [{ email: this.to }],
+      const response = await this.client.send({
+        ...this.headers,
         reply_to: { email: from },
-        subject: this.subject,
         html,
         text: `From: ${from}\nSubject: ${subject}\n\n${body}`,
       });
 
-      if (response?.success === true) {
+      if (providerAcceptance.safeParse(response).success) {
         return;
       }
 

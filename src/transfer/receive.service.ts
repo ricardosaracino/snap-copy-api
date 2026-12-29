@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Subject } from 'rxjs';
 import type { TransferMode } from './transfer-routes.js';
-import type { ReceiveAccess, Transfer } from './transfer-storage.js';
+import { canRemoveTransfer, type ReceiveAccess, type Transfer } from './transfer-storage.js';
 import { TransferService } from './transfer.service.js';
 
 const RECEIVE_LIFETIME = 10 * 60_000;
@@ -86,8 +86,8 @@ export class ReceiveService {
 
       access.close();
 
-      if (!transfer.count && !transfer.pending.size) {
-        await manager.storage.remove(access.id, transfer);
+      if (canRemoveTransfer(transfer)) {
+        await manager.storage.remove(transfer);
       }
 
       return { readable: readable(transfer) };

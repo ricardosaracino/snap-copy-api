@@ -4,7 +4,7 @@
 
 ### Added
 
-- Document the [SQLite WAL](handoffs/sqlite-wal.md) plan for transfer access, [file UUIDs](handoffs/sqlite-wal.md#file-uuids), expiry and [Secure manifests](handoffs/secure-manifest.md).
+- Store write token digests, Reverse Copy identifiers, [Secure manifests](handoffs/secure-manifest.md), filenames, slugs, file UUIDs, original and preview sizes, and independent access and file deadlines in [SQLite WAL](handoffs/sqlite-wal.md). Keep Secure names encrypted.
 - Add Reverse Copy for Standard and Secure transfers. Create a transfer with `POST /receive`, use its write token for QR uploads and stop writes without removing published files. Limit write access to ten minutes or the configured retention period, whichever is shorter.
 - Issue single-use tickets for live transfer updates over a shared WebSocket. Forward WebSocket upgrades to `/events` and configure allowed origins before enabling the feature.
 - Document proposed API features and their acceptance tests in the [implementation handoffs](handoffs/README.md).
@@ -13,8 +13,10 @@
 
 ### Improved
 
+- Query indexed file and transfer deadlines each minute. Deny expired reads immediately, remove originals and previews before deleting their records, and retry failed removals.
+- Preserve the previous upload if a replacement fails before publication. Reconcile interrupted uploads and missing files on startup.
 - Return the saved file's listing entry from Standard and Secure uploads, including its stored size, fixed expiration and available thumbnail paths. Senders can use the response without requesting a file listing.
-- Skip already counted transfer folders when scheduling storage scans. Reuse the access record size on startup, skip size checks for absent manifests and remove up to four abandoned staging entries at a time.
+- Skip routine directory scans on clean storage. Reconcile storage at startup, remove up to four abandoned staging entries at a time and retry cleanup of unowned data.
 - Reuse the uploaded filename and slug when building the response. Avoid checking missing preview folders twice during uploads and deletions.
 - Pass decoded video frames directly to Sharp and share the large preview size between Sharp and FFmpeg.
 - Skip preview rendering for uploads stopped during streaming. Share a fixed expiry timer across listeners on the same Reverse Copy transfer.
@@ -22,14 +24,18 @@
 
 ### Fixed
 
+- Allow successful sender requests to renew access even when the shared upload budget is full.
+- Keep file records and block transfer UUID reuse until startup cleanup removes both originals and previews. Recount changed file sizes before releasing storage.
 - Validate `UPLOAD_RETENTION_MINUTES` like the other transfer limits. Use positive decimal digits such as `60` in place of hexadecimal or scientific notation.
-- Wait for cleanup in both modes to finish before starting the next sweep, even when one storage scan fails.
+- Wait for active filesystem operations and both transfer modes to finish before starting the next cleanup sweep, even when a scan fails.
+- Release WebSocket heartbeat listeners and timers when clients disconnect.
 - Document `code` as an optional top-level field in OpenAPI error responses so generated clients can read upload rejection reasons.
 - Refresh Reverse Copy availability when cleanup removes the last original. Reclaim empty, read-only transfers at startup so they stop consuming storage and transfer slots.
 
 ### Breaking Changes
 
-- Rename the encoded filename field and path parameter to `slug` in Standard and Secure transfers. Update clients to read `slug` from uploads and listings and pass it unchanged when downloading, previewing or deleting a file. Existing URLs and stored files need no migration.
+- Rename the encoded filename field and path parameter to `slug` in Standard and Secure transfers. Update clients to read `slug` from uploads and listings and pass it unchanged when downloading, previewing or deleting a file. The public slug format stays the same.
+- Start with empty upload directories and a fresh SQLite database. Use the Git-ignored `./database/snapcopy.db` locally. Set `DATABASE_PATH` to an external absolute path in production. Build the API and run `npm run db:init` once. Schema 2 requires a clean installation with no import from earlier databases or filesystem metadata.
 
 ### Security
 
@@ -37,16 +43,21 @@
 
 ### Technical Changes
 
-- Share storage path validation, filename handling, directory traversal, stored JSON validation and upload cancellation across Standard and Secure transfers.
+- Keep only originals, previews and temporary uploads on disk in the upload roots. Assign each file revision a fresh UUID for the original and its preview directory. Commit file and manifest changes together with the sender renewal.
+- Share one replaceable NestJS transfer and file metadata provider across modes. Run Node's SQLite connection on a worker thread with a bounded queue and return HTTP `503` when metadata is unavailable.
+- Share upload staging, path checks and storage accounting across Standard and Secure transfers. Skip active uploads and pending deletions when scanning unowned storage.
+- Reuse SQLite statements and fetch only IDs, slugs and deadlines during expiry scans. Limit space reclamation during upload to the affected transfer and stop after the last partial batch.
+- Reuse the FFmpeg process result during shutdown and validate Mailtrap delivery confirmations before reporting success.
+- Share spacing rules between Prettier and Oxlint. Isolate test data between cases and share multipart request helpers, temporary directory cleanup and Reverse Copy setup across the test suites.
 - Reuse upload and listing helpers in HTTP tests. Check OpenAPI error codes against the NestJS exceptions and verify filesystem calls during uploads and restarts.
 - Update the README architecture diagram, multipart size guidance and download examples. Add screenshots of a Standard upload and live Reverse Copy events. Clarify the difference between the current API and the proposed receiver approval flow.
 - Share bounded JSON parsing across receive requests, event tickets and Secure manifests. Reuse transfer modes, routes and token validation across HTTP and WebSocket handlers.
 - Apply project formatting to source, configuration and documentation.
-- Limit agent work to the API by default. Require explicit permission for each task that involves other repositories or their documentation.
+- Limit agent work to the API by default. Require explicit permission for each task that involves other repositories or their documentation. Document clean local reinstalls that clear SQLite and both upload directories without migrating temporary transfers.
 - Require agents to keep the README architecture diagram and its explanation in sync with the code and verify that the updated diagram renders.
 - Require agents to suggest one commit message per repository covering all pending changes, including work from earlier tasks.
 - Use concrete NestJS exceptions for upload and transfer limits in both sharing modes.
-- Update the API version to 2.1.0 in the npm package, lockfile and OpenAPI contract.
+- Update the API version to 2.1.1 in the npm package, lockfile and OpenAPI contract.
 
 ## [2.0.0] - Draft
 

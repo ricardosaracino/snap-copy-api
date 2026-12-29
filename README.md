@@ -2,7 +2,7 @@
 
 [Live Snap Copy demo](https://snapcopy.cc/) · [Architecture](#architecture) · [Local development](#local-development) · [OpenAPI contract](./openapi.yaml) · [API reference](#api-reference) · [Reverse Copy](#reverse-copy) · [Secure Transfer](#secure-transfer) · [Storage and cleanup](#storage-and-cleanup) · [Development commands](#development-commands) · [Deployment](#droplet-deployment) · [Privacy Policy](#privacy-policy) · [License](#license)
 
-Snap Copy API 2.1.0 is a NestJS 12 service for temporary file sharing. Send files by link or start [Reverse Copy](#reverse-copy) to receive uploads from another device. The API stores files on local disk, generates Standard previews with Sharp and optional FFmpeg, and sends support requests through Mailtrap. Each file expires 60 minutes after upload by default. Sender access has a separate deadline.
+Snap Copy API 2.1.1 is a NestJS 12 service for temporary file sharing. Send files by link or start [Reverse Copy](#reverse-copy) to receive uploads from another device. The API stores transfer access, Secure manifests and file metadata in SQLite, keeps file contents on local disk, generates Standard previews with Sharp and optional FFmpeg, and sends support requests through Mailtrap. Each file expires 60 minutes after upload by default. Sender access has a separate deadline.
 
 **Anyone with the write token can add, replace or delete files while writes are open.** Anyone with a standard link can read the files. [Secure Transfer](#secure-transfer) also requires a transfer key to decrypt names and contents locally. Review [cleanup behavior](#storage-and-cleanup) before storing files.
 
@@ -37,6 +37,15 @@ flowchart TD
   TransferManager -->|Saved file| item["fileResponse"]
   TransferReader -->|Listed files| item
   TransferManager -->|Standard previews| ThumbnailService
+  TransferService -->|Initializes| FileMetadataStore
+  TransferStorage -->|Creates and restores transfers| FileMetadataStore
+  TransferManager -->|Checks access and updates files| FileMetadataStore
+  TransferManager -.->|Publishes Secure manifests| FileMetadataStore
+  TransferReader -->|Lists and looks up| FileMetadataStore
+  FileMetadataStore -->|Nest provider| SqliteFileMetadataStore
+  SqliteFileMetadataStore -->|Worker thread| db[("SQLite WAL<br/>transfers and files")]
+  TransferStorage -->|Reconciles originals and previews| disk[("Local filesystem")]
+  TransferManager -->|Publishes files and previews| disk
   TransferStorage --> TransferLimits
   TransferLimits --> StorageBudget
   ThumbnailService --> VideoFrameService
@@ -47,6 +56,14 @@ Both modes share one [`TransferLimits`](./src/transfer/transfer-limits.ts) insta
 concurrent uploads and the storage budget. [`EnvironmentController`](./src/transfer/environment.controller.ts)
 reads the [public settings](#public-environment) from that instance.
 [`CleanupService`](./src/cleanup.service.ts) calls `cleanup()` on both managers every minute.
+
+[`TransferModule`](./src/transfer/transfer.module.ts) binds the shared
+[`FileMetadataStore`](./src/transfer/file-metadata.store.ts) provider to
+[`SqliteFileMetadataStore`](./src/database/database.service.ts). Both managers and readers
+use it through their storage instance. The provider owns one SQLite connection on a worker
+thread. The same file lifecycle applies to Standard, Secure and Reverse Copy uploads.
+SQLite stores the write token digest and the validated Secure manifest. The manager commits each
+file or manifest change together with the sender renewal. The database never holds file contents.
 
 For [Reverse Copy](#reverse-copy), [`ReceiveController`](./src/transfer/receive.controller.ts)
 uses [`ReceiveService`](./src/transfer/receive.service.ts) to create a Standard or Secure
@@ -73,9 +90,27 @@ Install the locked dependencies from the repository root.
 npm ci
 ```
 
-If you don't have a `.env` file, copy [.env.example](./.env.example) to `.env`. The example values are sufficient to try file operations locally. Set real [Mailtrap credentials](#configuration) before sending support email.
+Copy [.env.example](./.env.example) to `.env` if needed. For local development, use
+`DATABASE_PATH=./database/snapcopy.db`. The API resolves that path from the project root.
+Git ignores the entire `/database/` directory, including the identity, WAL and shared-memory
+files. Keep the database separate from both upload directories and the public web root.
+In production, use an absolute path outside the project on a local drive, such as
+`/var/lib/snapcopy/v2/database/snapcopy.db`.
+Set real [Mailtrap credentials](#configuration) before sending support email.
 
-Start the development server.
+The API uses Node's built-in `node:sqlite`. Check the embedded SQLite version with
+`node -p "process.versions.sqlite"`. It must be at least 3.51.3. The SQLite command-line
+tool is optional. On Windows the API uses Windows PowerShell to check directory permissions.
+
+For a **first installation** start with empty upload roots. Build and initialize the database
+once as the account that runs the API.
+
+```bash
+npm run build
+npm run db:init
+```
+
+Start the development server. On later starts use just this command.
 
 ```bash
 npm run start:dev
@@ -135,16 +170,17 @@ The app loads settings through `@nestjs/config`. Values from the process environ
 | -------------------------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | `PORT`                     | `3000`                      | Decimal TCP port from 0 to 65535. Use 0 to let the operating system choose a port.                                |
 | `EVENT_ORIGINS`            | Depends on `NODE_ENV`       | Comma-separated browser origins allowed to connect. See [Receive events](#receive-events).                        |
+| `DATABASE_PATH`            | Required                    | Use `./database/snapcopy.db` locally or a private absolute path outside the project in production.                |
 | `UPLOAD_DIR`               | `./uploads`                 | Dedicated storage folder, absolute or relative to the app's working directory.                                    |
 | `SECURE_UPLOAD_DIR`        | `./secure-uploads`          | Private directory for secure transfers, separate from standard uploads and the web root.                          |
 | `MAX_FILE_BYTES`           | `100000000`                 | Maximum original bytes per file. Secure allows additional encryption overhead.                                    |
 | `MAX_FILES_PER_TRANSFER`   | `1000`                      | Maximum originals per transfer. Replacing a file keeps its slot.                                                  |
 | `MAX_TRANSFER_BYTES`       | `1073741824`                | Maximum bytes per transfer including previews and the Secure manifest (1 GiB).                                    |
-| `MAX_STORAGE_BYTES`        | `10737418240`               | Combined file bytes under both roots, including staged files and metadata (10 GiB).                               |
+| `MAX_STORAGE_BYTES`        | `10737418240`               | Combined original, preview, staged upload and Secure manifest bytes (10 GiB).                                     |
 | `MAX_CONCURRENT_UPLOADS`   | `16`                        | Simultaneous upload requests across both modes.                                                                   |
 | `MAX_ACTIVE_TRANSFERS`     | `10000`                     | Total registered transfers across both modes, including empty transfers.                                          |
 | `WEB_ROOT`                 | `./public`                  | Public web directory used for the storage overlap check. Set it to the actual static site directory.              |
-| `UPLOAD_RETENTION_MINUTES` | `60`                        | Initial sender lifetime and file retention in minutes. Must be a positive integer.                                |
+| `UPLOAD_RETENTION_MINUTES` | `60`                        | Initial sender lifetime and lifetime of new uploads in minutes. Existing file deadlines stay fixed.               |
 | `FFMPEG_PATH`              | `ffmpeg`                    | Optional executable name or absolute path for video previews. Missing FFmpeg does not prevent startup or uploads. |
 | `MAILTRAP_API_TOKEN`       | Required                    | Nonblank Mailtrap Email Sending API token, without URL encoding.                                                  |
 | `MAIL_FROM`                | Required                    | One sender email address on a verified Mailtrap sending domain.                                                   |
@@ -224,7 +260,7 @@ to share files. Keep the Secure Copy key separate from both links.
 The receive deadline is ten minutes after creation or the configured retention period,
 whichever is shorter. Renewing the transfer never extends this deadline. Stopping an empty
 transfer with no pending uploads releases its slot immediately. At startup the API uses
-`receiveId` in `access.json` to reclaim empty Reverse Copy transfers and restore the others
+`transfers.receive_id` in SQLite to reclaim empty Reverse Copy transfers and restore the others
 as read-only. Status, stop and ticket requests return `404` after closure. An expired or missing
 transfer returns `404`. For a closed transfer that still exists, omit the bearer token on reads.
 Using the closed token for a file operation returns `401`.
@@ -276,11 +312,11 @@ When the first file is ready to upload, create the transfer with `PUT /transfer/
 
 Keep `writeToken` in memory. In both Standard and Secure transfers, send `Authorization: Bearer <writeToken>` on file uploads, manifest publication and deletions. There is no separate `Write-Token` header. For [Reverse Copy](#reverse-copy), use the same `writeToken` returned by `POST /receive`.
 
-Missing or incorrect credentials return `401` for active transfers. Reads need only the download link. Download links and their QR codes exclude `writeToken`. Both modes store the token digest and expiry in `access.json`.
+Missing or incorrect credentials return `401` for active transfers. Reads need only the download link. Download links and their QR codes exclude `writeToken`. Both modes store the token digest and expiry in SQLite.
 
 The transfer deadline starts with the configured retention period. Only a successful operation with a valid `writeToken` can renew it. The new deadline is one hour from success, or the configured retention period if longer. This includes authenticated reads, successful file uploads and deletions, and accepted Secure manifest writes. Uploads must finish publication while the transfer is active.
 
-Failed requests, anonymous reads and transfer status checks leave the deadline unchanged. Deleting an entire transfer ends access. If the budget cannot fit a temporary copy of `access.json`, the existing deadline stays in place so senders can still delete files.
+Failed requests, anonymous reads and transfer status checks leave the deadline unchanged. Deleting an entire transfer ends access. A full upload budget still permits sender renewal and deletion.
 
 ### Upload validation
 
@@ -341,11 +377,11 @@ Both modes share 16 upload slots, 10,000 transfer slots and 10 GiB of storage by
 | `deleteTransfer`    | `DELETE /transfer/:uuid`           | `204` after deleting the entire transfer. |
 | `sendSupportEmail`  | `POST /mail`                       | `200` with `{ sent: true }`.              |
 
-- Reuse the UUID from creation in each request path. The API encodes it on disk.
+- Reuse the UUID from creation in each request path. The API uses the lowercase UUID as the directory name.
 - `filename` is the display name, including the extension. Standard listings and download attachments use the last filename component after either `/` or `\`. A name with no usable component, such as `.` or `..`, appears as `download`.
 - `slug` is the file identifier returned by uploads and listings. Pass it unchanged when downloading, previewing or deleting a file. In Standard it encodes the original filename as unpadded Base64URL. In Secure it is the encrypted filename supplied by the sender.
 
-A standard filename must fit in **191 UTF-8 bytes**, including the extension. This keeps each encoded path component within 255 characters. Multibyte characters use more than one byte. An oversized name returns `400` and the server discards the staged upload.
+A standard filename must fit in **191 UTF-8 bytes**, including the extension. This keeps the public Base64URL slug within 255 characters. Multibyte characters use more than one byte. An oversized name returns `400` and the server discards the staged upload.
 
 Error responses are JSON with `statusCode`, a string `message`, and an `error` label when available. An invalid `slug` returns `400` with `Invalid Base64URL slug`. Missing original files and thumbnails return `404`. If a staged file disappears during media processing or publication, the upload also returns `404`.
 
@@ -404,9 +440,9 @@ Files are listed by upload completion time, oldest first, with `slug` breaking t
 
 `expiresAt` is the upload completion time plus `UPLOAD_RETENTION_MINUTES` (60 minutes by default), in ISO 8601 UTC. At that instant, the API omits the file from new listings and returns `404` for new downloads, previews and single-file deletions, even before [cleanup](#storage-and-cleanup). A failed deletion leaves sender access unchanged. Open downloads can finish.
 
-The list includes only regular files with valid encoded names. An active transfer with no files returns `{ "files": [] }`. Missing, linked or expired transfers return `404`. The server reads the group directory and its preview directory once each, then checks the two known preview paths for each matching original. It runs up to 64 metadata checks at a time. Listing creates no folders or previews.
+The list includes only indexed originals that are regular files with a single link and the expected size. An active transfer with no files returns `{ "files": [] }`. Missing, linked or expired transfers return `404`. The server uses SQLite to list the files, checks their sizes on disk and looks up matching preview folders. Listing creates no folders or previews.
 
-`size` is the original file's current size in bytes, or `0` for an empty file. The API omits missing and linked originals. Each preview URL is `null` if that variant is missing, empty, linked or a directory. The other variant can still be available.
+`size` is the stored size in bytes at publication, or `0` for an empty Standard file. Each preview URL is `null` if that variant is missing, empty, linked or a directory. The other variant can still be available.
 
 Pass the file’s `slug` unchanged to download it. The sharing link is enough for read access.
 
@@ -414,7 +450,7 @@ Pass the file’s `slug` unchanged to download it. The sharing link is enough fo
 curl -OJ "$api/download/$uuid/cmVwb3J0LnBkZg"
 ```
 
-The API streams the file as `application/octet-stream`. The response includes its size in `Content-Length` and the same display name as the listing in `Content-Disposition`, with support for Unicode filenames. You can download each file in a separate request. If the file is missing or the slug points to a link or folder, the API returns `404`.
+The API streams the file as `application/octet-stream`. The response includes its size in `Content-Length` and the same display name as the listing in `Content-Disposition`, with support for Unicode filenames. You can download each file in a separate request. If the file is missing or has been replaced with a link or folder, the API returns `404`.
 
 ### Thumbnails
 
@@ -439,7 +475,7 @@ Send the original UUID and the file's `slug` without a request body.
 curl -X DELETE "$api/upload/$uuid/cmVwb3J0LnBkZg" -H "Authorization: Bearer $writeToken"
 ```
 
-On success, the API returns `204` and removes the file and both previews. The UUID folder and other files stay in place. To revoke the link and delete everything at once, send the same bearer token to `DELETE /transfer/:uuid`. Single-file deletion returns `404` if the file is missing, has already been deleted, or the slug points to a folder.
+On success, the API returns `204` and removes the file and both previews. The UUID folder and other files stay in place. To revoke the link and delete everything at once, send the same bearer token to `DELETE /transfer/:uuid`. Single-file deletion returns `404` if the file is missing, has already been deleted, or has been replaced with a folder.
 
 ### Support email
 
@@ -475,7 +511,7 @@ The browser encrypts each filename, original and optional preview before upload.
 
 ### Key names
 
-The key entered in the UI is `userSecret`. The browser uses it to derive a `wrappingKey` that protects a random `transferKey`. The browser derives separate `nameKey` and `streamKey` values from that key. Only the wrapped key, format, key derivation parameters, salt and nonce go in `manifest.json`. The API issues a separate `writeToken` for sender permissions. It cannot decrypt files.
+The key entered in the UI is `userSecret`. The browser uses it to derive a `wrappingKey` that protects a random `transferKey`. The browser derives separate `nameKey` and `streamKey` values from that key. Only the wrapped key, format, key derivation parameters, salt and nonce go in the Secure manifest. The API issues a separate `writeToken` for sender permissions. It cannot decrypt files.
 
 ### Secure API operations
 
@@ -492,13 +528,13 @@ The key entered in the UI is `userSecret`. The browser uses it to derive a `wrap
 | `deleteSecureFile`       | `DELETE /secure/upload/:uuid/:slug` | `204` after deleting the file and its preview.               |
 | `deleteSecureTransfer`   | `DELETE /secure/transfer/:uuid`     | `204` after revoking the token and removing the transfer.    |
 
-The browser prepares the key locally. On the first upload, `PUT /secure/transfer/:uuid` creates the transfer directory and its `access.json` and starts the expiry timer. With the returned token, the browser sends `PUT /secure/manifest/:uuid` and `POST /secure/upload/:uuid` in parallel. Either request can finish first.
+The browser prepares the key locally. On the first upload, `PUT /secure/transfer/:uuid` creates the transfer directory and SQLite record and starts the expiry timer. With the returned token, the browser sends `PUT /secure/manifest/:uuid` and `POST /secure/upload/:uuid` in parallel. Either request can finish first.
 
 Creation reserves space for the compact manifest in both `MAX_TRANSFER_BYTES` and `MAX_STORAGE_BYTES`. If the manifest cannot fit, creation returns `413`. The API restores the reservation after a restart and keeps it through failed publication attempts. A successful write replaces the reservation with the stored bytes. Deleting the transfer releases any unused reservation.
 
 The API accepts authorized file uploads even if the manifest is missing. Until it arrives, `GET /secure/manifest/:uuid` returns `404`. Recipients need the manifest to decrypt the files. Retry a failed manifest request with the original JSON and enable sharing once the manifest and at least one file are saved.
 
-Publish `manifest.json` once as `application/json`. Requests must be uncompressed and at most 1 KiB. The request body and the GET response use the same schema. This example uses the fixed test values from [the compatibility fixture](./test/manifest.ts).
+Publish the manifest once as `application/json`. Requests must be uncompressed and at most 1 KiB. The request body and the GET response use the same schema. This example uses the fixed test values from [the compatibility fixture](./test/manifest.ts).
 
 ```json
 {
@@ -527,56 +563,84 @@ The API stores and returns every nonempty `thumbnail` byte for byte. There is no
 
 ## Storage and cleanup
 
-The [SQLite WAL handoff](handoffs/sqlite-wal.md) covers transfer access, [file UUIDs](handoffs/sqlite-wal.md#file-uuids), expiry and [Secure manifest storage](handoffs/secure-manifest.md). The following layout describes the current filesystem implementation.
+API 2.1.1 stores transfer metadata in SQLite WAL, including [Secure manifests](handoffs/secure-manifest.md).
+The API uses file UUIDs on disk and keeps `slug` in requests and responses. The
+[SQLite WAL handoff](handoffs/sqlite-wal.md#file-uuids) describes the proposed switch to file UUIDs in requests.
 
-### Standard transfers
+Run **one API process** for both upload roots and the local SQLite database. Transfer locks,
+in-flight uploads and shared storage limits are held in memory. Restrict the directories to the
+service account. Use ordinary local directories and independent files without links or junctions.
 
-The app uses canonical, unpadded Base64URL to encode UTF-8 folder and file names. `slug` encodes the whole original filename, including its extension.
+### Transfer and file metadata
 
-| Content          | Location under `UPLOAD_DIR`                             |
-| ---------------- | ------------------------------------------------------- |
-| Sender access    | `<base64url(uuid)>/access.json`                         |
-| Original files   | `<base64url(uuid)>/<slug>`                              |
-| Staged uploads   | `.incoming/<random-filename>`                           |
-| Desktop previews | `.thumbs/<base64url(uuid)>/<slug>/thumbnail.webp`       |
-| Large previews   | `.thumbs/<base64url(uuid)>/<slug>/thumbnail-large.webp` |
+SQLite uses write-ahead logging (WAL). The [schema](./src/database/schema.ts) has two lifecycle tables.
 
-[`StagedUpload`](./src/transfer/staged-upload.ts) writes each multipart file to a random path in `.incoming`. Only the final file uses `slug`. Each file keeps its own cleanup deadline when sender access is renewed.
+- `transfers` identifies each transfer by mode and UUID. It holds the write token digest, optional
+  Reverse Copy identifier, creation time and access deadline. Secure transfers can also hold the
+  complete validated manifest as compact JSON. The browser supplies the wrapped key. The API
+  never receives a plaintext key or passphrase.
+- `files` links each original to its transfer by integer ID. It stores the public slug, filename,
+  random file UUID, original and preview sizes, completion time and fixed expiry. Standard
+  stores the original UTF-8 filename and its unpadded Base64URL slug. Secure stores the encrypted
+  name in both fields. Each replacement gets a new row ID and file UUID for the same slug.
 
-Run **one API process for both storage roots**. The filesystem holds the transfer data and the process tracks shared limits in memory. The service account needs permission to create, read, write and delete files and folders there. Restrict write access to that account. Use ordinary directories with no symbolic links or junctions. File operations reject linked groups, originals and preview paths. Use independent files instead of hard links.
+The database directory contains the database, its matching `.identity` file and temporary
+SQLite sidecars. The installer requires a new or empty directory. Normal startup checks the
+existing database identity, schema, integrity and WAL settings before serving requests.
+It fails if storage is missing or unsafe. The worker uses full synchronization, automatic
+checkpoints and a five-second lock timeout. A full queue or an unavailable metadata provider
+returns HTTP `503` for requests that need transfer or file metadata.
 
-In both modes, different uploads can stream in parallel. For the same transfer, the server serializes publication, opening reads, deletion and cleanup. Both previews finish rendering before the original is replaced. Each preview becomes visible only after its write completes. An upload without a preview clears both old sizes. A rendering I/O error preserves the old upload. If publishing previews fails after the original has moved, the new original stays in place, partial previews are removed, and the request fails.
+### Files on disk
+
+Use `UPLOAD_DIR` for Standard and `SECURE_UPLOAD_DIR` for Secure. Both use lowercase UUIDs.
+`<file-uuid>` is the value of `files.uuid`. It names the original file and its preview
+directory. Neither `filename` nor `slug` is part of a filesystem path.
+
+| Content                    | Path relative to the mode's root                           |
+| -------------------------- | ---------------------------------------------------------- |
+| Original                   | `<transfer-uuid>/<file-uuid>`                              |
+| Small or encrypted preview | `.thumbs/<transfer-uuid>/<file-uuid>/thumbnail.webp`       |
+| Large Standard preview     | `.thumbs/<transfer-uuid>/<file-uuid>/thumbnail-large.webp` |
+| Upload in progress         | `.incoming/<temporary-uuid>`                               |
+
+[`StagedUpload`](./src/transfer/staged-upload.ts) streams uploads in parallel. Each transfer
+serializes publication, opening reads, deletion and cleanup. The server publishes the original
+and any previews under a fresh file UUID before saving the metadata. A replacement uses the
+same public slug. If publication or the database write fails, the previous file remains available.
+After a successful replacement the server discards the old UUID and its previews. Secure uploads
+bypass Sharp and FFmpeg.
+
+The shared budget counts originals, previews, temporary uploads and compact Secure manifests.
+Allow additional space for SQLite and its WAL. Staging reserves space as
+bytes arrive. Failed removals remain charged until cleanup succeeds.
 
 ### Cleanup in both modes
 
-On startup the API removes up to four abandoned staging entries at a time, then restores up to
-four transfers at a time in each storage root. It reclaims expired folders due for cleanup and
-empty Reverse Copy transfers before accepting requests. It restores sender deadlines and counts
-stored files, including files outside recognized transfers. It checks the size of a Secure
-manifest only when the folder contains one.
+The API saves `created_at` and `expires_at` as UTC epoch milliseconds at publication. The deadline
+is the completion time plus `UPLOAD_RETENTION_MINUTES`. File modification times, sender renewals,
+restarts and later configuration changes leave that deadline unchanged. A replacement gets a new
+deadline. Listings, downloads, previews and single-file deletions check expiry immediately.
 
-The shared budget counts the bytes in originals, all previews, `access.json`, `manifest.json` and temporary files. Streaming reserves space before writing each chunk. Replacing a file needs space for the staged copy while the old file still exists. Failed deletions stay charged until removal succeeds. The next cleanup retries discarded uploads and revoked transfers. If a transfer folder has been renamed for deletion, access stays revoked during retries.
+Once a minute the cleanup job queries `idx_files_expires_at` in batches. Each batch contains
+only file IDs, transfer UUIDs, slugs and deadlines. If an upload needs to reclaim space, the
+API queries expired files in that transfer alone. In both cases it reads the current file
+record under the transfer lock, skips replacements, removes the previews and original, then
+deletes the row.
+A failed deletion leaves the row for the next sweep. The job checks `idx_transfers_expires_at`
+for expired transfers with no files. Directory timestamps never determine a registered transfer's
+expiry. The job waits for both modes before starting another sweep.
 
-While the server is running, the cleanup job checks both `UPLOAD_DIR` and `SECURE_UPLOAD_DIR` once a minute. The API stamps each original's modification time at publication, after receiving the upload and rendering any previews. Listing, downloads, preview access and cleanup use that timestamp across restarts. Preserve modification times when moving stored files. Folder retention starts at the folder's last modification time. Both storage roots stay in place.
+A clean installation needs no routine directory scan. When startup finds unowned data, cleanup
+uses its filesystem age and skips registered directories and active staging files. Empty Reverse
+Copy transfers are reclaimed when writes end. Whole-transfer deletion revokes access first,
+removes the originals and previews, then deletes the transfer and its dependent records.
 
-Cleanup protects active uploads and keeps `access.json` and any `manifest.json` until it removes the transfer folder. Normally the folder must reach the configured age and transfer access must have expired. Cleanup also reclaims empty Reverse Copy folders as soon as writes end and no uploads remain in progress. Cleanup still removes expired files and subfolders inside the group. When other folders expire, cleanup removes them and their contents. This includes `.incoming` and `.thumbs`. Publishing a preview refreshes the shared `.thumbs` folder's timestamp so older folders cannot cause early removal of new previews.
-
-The scheduler waits for both modes to finish before starting another sweep, even if one fails.
-Each sweep checks the real path of both roots and skips any root whose path contains a symbolic
-link or Windows junction. It processes up to eight entries at a time per directory tree and skips
-missing paths and links.
-
-For other filesystem failures, cleanup logs a generic message with a system error code or
-`UNKNOWN`. It omits paths and raw error messages because either can reveal filenames and
-transfer identifiers. A failed entry does not prevent the sweep from checking other entries.
-
-Cleanup rechecks each expired transfer entry under the same lock used for replacement and deletion. If a request arrives before the sweep finishes, the API refreshes affected file counts and storage usage before applying upload limits or reporting Reverse Copy availability.
-
-### Secure transfers
-
-The same layout applies under `SECURE_UPLOAD_DIR`. The group contains `access.json` and encrypted originals named by their slugs. Publishing the encryption details adds `manifest.json` to the same group. The optional encrypted preview is in `.thumbs/<base64url(uuid)>/<slug>/thumbnail.webp`. The server streams multipart bytes into `.incoming` and renames completed files without running Sharp or FFmpeg.
-
-Both modes create preview directories with mode `0700` and preview files with mode `0600` on systems that support Unix permissions. Use each file’s `expiresAt` from the listing for individual download and preview availability.
+At startup the API clears abandoned staging files, restores transfer access and checks the
+index against both storage roots. It removes unindexed UUID files and previews left by an
+interrupted publication, clears records for missing originals, and counts storage before
+accepting requests. Unknown files stay inaccessible. Cleanup logs omit filenames, transfer
+identifiers and raw filesystem errors.
 
 ## Development commands
 
@@ -594,6 +658,7 @@ npm audit
 | `npm run start:dev`    | Compile and restart on changes.                                                                       |
 | `npm run start:debug`  | Start watch mode with the Node debugger.                                                              |
 | `npm run build`        | Compile the application to `dist/`, with entry point `dist/main.js`.                                  |
+| `npm run db:init`      | Create a fresh SQLite database and identity after building the API. Run once per installation.        |
 | `npm run start:prod`   | Run the compiled app. Build it first.                                                                 |
 | `npm run typecheck`    | Check TypeScript, including unused locals and parameters, without emitting JavaScript.                |
 | `npm test`             | Run unit tests once.                                                                                  |
@@ -626,9 +691,18 @@ On Linux or macOS, use `FFMPEG_PATH=/path/to/ffmpeg npm run test:e2e`, or leave 
 
 ## Droplet deployment
 
-Deploy API 2.1.0 with a compatible Web build. Keep the `/api/v2` prefix and enable [WebSocket upgrades](#receive-events) for `/api/v2/events`. Clients must read `slug` from upload responses and file listings in both modes. The field rename preserves file URLs and storage paths.
+Deploy API 2.1.1 with a compatible Web build. Keep the `/api/v2` prefix and enable
+[WebSocket upgrades](#receive-events) for `/api/v2/events`. Both modes keep their existing
+public slug format and sender authorization header.
 
-When upgrading from a version before 2.0.0, allow existing transfers to expire before switching. Earlier sender credentials and encrypted manifests cannot be converted by this release. See the [2.0.0 migration notes](./CHANGES.md#breaking-changes-1) for storage paths, limits and client changes.
+**Start with empty upload roots and a fresh database.** Schema 2 requires a clean install.
+There is no import or fallback for earlier databases or filesystem metadata. Provision the private directory for `DATABASE_PATH`
+outside replaceable builds. Run [first installation](#local-development) once before starting
+the service. Verify the startup log reports the embedded SQLite version, schema and WAL mode.
+Test both modes across a restart, including manifest retrieval, download and deletion.
+Monitor database and WAL growth, available space, transaction failures and cleanup errors.
+Never delete active SQLite WAL or shared-memory files. If restoring a backup, stop the
+API and restore the matching database directory and upload roots together.
 
 [Snap Copy Ops](https://github.com/ricardosaracino/snap-copy-ops) maintains the production configuration for the API and web app.
 

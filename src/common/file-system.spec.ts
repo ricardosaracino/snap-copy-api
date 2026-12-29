@@ -1,14 +1,19 @@
 import { NotFoundException } from '@nestjs/common';
 import { EventEmitter, once } from 'node:events';
 import { type FileHandle, open } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { forEachConcurrent, streamRegularFile } from './file-system.js';
+import { walkStorage } from './storage-tree.js';
 
 vi.mock('node:fs/promises', () => ({
-  lstat: async (path: string) => path === '.'
+  readdir: () => Promise.resolve(['first', 'second']),
+  lstat: (path: string) => Promise.resolve(path === '.' || path === 'root'
     ? { isDirectory: () => true, isSymbolicLink: () => false }
-    : { isFile: () => true, size: 42, nlink: 1, dev: 2, ino: 3 },
-  realpath: async (path: string) => resolve(path),
+    : {
+        isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false,
+        size: 42, nlink: 1, dev: 2, ino: 3,
+      }),
+  realpath: (path: string) => Promise.resolve(resolve(path)),
   open: vi.fn(),
 }));
 
@@ -30,6 +35,25 @@ describe('bounded filesystem work', () => {
     events.emit('release');
     await work;
     expect(started).toEqual([1, 2, 3, 4]);
+  });
+
+  it('waits for a running sibling before reporting a directory scan failure', async () => {
+    const visited: string[] = [];
+    const failure = new Error('disk error');
+    const scan = walkStorage('root', {
+      batchSize: 2,
+      async visit(path) {
+        if (path === join('root', 'first')) {
+          throw failure;
+        }
+        if (path === join('root', 'second')) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          visited.push(path);
+        }
+      },
+    });
+    await expect(scan).rejects.toBe(failure);
+    expect(visited).toEqual([join('root', 'second')]);
   });
 
   it('stops assigning entries after failure and finishes any active operations', async () => {

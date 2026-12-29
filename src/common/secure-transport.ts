@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { IncomingMessage } from 'node:http';
+import { rejectRequest } from './request-body.js';
 
 export function secureTransport(request: IncomingMessage): boolean {
 
@@ -21,9 +22,7 @@ export function secureTransport(request: IncomingMessage): boolean {
 export function requireSecureTransport(req: Request, res: Response, next: NextFunction): void {
 
   if (!secureTransport(req)) {
-    res.status(403).json({ statusCode: 403, message: 'HTTPS required' });
-
-    return;
+    return rejectRequest(res, 403, 'HTTPS required');
   }
 
   next();

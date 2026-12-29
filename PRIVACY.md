@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Last updated: 2026-12-28
+Last updated: 2026-12-29
 
 You can use Snap Copy to share files by link or QR code without creating an account.
 Keep both private. Anyone who receives a link or QR code can pass it on.
@@ -32,12 +32,18 @@ published files available until they expire or someone deletes them.
 
 ## Storage and deletion <!-- #retention -->
 
+We store files and previews on disk under random file identifiers. A local database records
+transfer and file identifiers, sharing mode, a hash of the write token, filenames and their link identifiers,
+file and preview sizes, creation times and expiry times. It also holds the Reverse Copy
+identifier and Secure Share encryption details when applicable. Secure Share filenames stay
+encrypted in the database.
+
 By default, each file and its previews expire one hour after the upload finishes. Adding files
-leaves earlier expiry times unchanged. A replacement file gets its own expiry time.
+or changing the retention setting leaves earlier expiry times unchanged. A replacement file gets its own expiry time.
 
 The transfer link has a separate deadline. A successful request using the write token can
 renew access, normally for one hour from that request. Failed requests, status checks and
-recipient activity leave the deadline unchanged. If storage is full, renewal may fail.
+recipient activity leave the deadline unchanged.
 
 While you have sender access, you can delete a file and its previews together. Removing the
 last file leaves the link active for files you add later. To disable the link, delete the
@@ -48,10 +54,10 @@ already in progress can finish. We ask browsers and proxies to avoid caching tra
 Recipients can still save copies, which remain on their devices after expiry or deletion.
 
 We check for expired data every minute and retry failed deletions, so files can remain on disk
-after access ends. We remove the sender access record and Secure Share encryption details
-when we delete the transfer folder. Automatic cleanup removes an expired transfer folder once
-it has gone a full retention period without changes. Empty Reverse Copy transfers can be
-removed sooner when uploads close.
+after access ends. We remove the expired file's database entry after deleting the file and
+its previews. We remove the sender access record and Secure Share encryption details
+when we delete the transfer. Automatic cleanup removes expired transfers after removing
+their files. Empty Reverse Copy transfers can be removed sooner when uploads close.
 
 We use temporary storage during uploads and discard temporary files when we reject an upload,
 including when it exceeds a size limit. We also check for abandoned uploads and expired

@@ -6,41 +6,40 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
-import { lstat, readdir, rename, unlink, utimes, writeFile } from 'node:fs/promises';
-import { dirname, join, relative, sep } from 'node:path';
+import { rename, unlink } from 'node:fs/promises';
+import { join, relative, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileResponse } from '../common/file-list.js';
-import type { FileResponse } from '../common/file.dto.js';
 import {
+  checkedFile,
   directoryExists,
   ensureDirectory,
   fileSystemError,
   forEachConcurrent,
   isRealPath,
-  listedFile,
-  PRIVATE_FILE_MODE,
-  readDirectory,
   regularFile,
   removeDirectory,
-  requireFile,
+  requireDirectory,
 } from '../common/file-system.js';
 import { OperationQueue } from '../common/operation-queue.js';
 import { previewNames, thumbnailUrls } from '../common/preview-paths.js';
-import { decodeStorageName, displayFilename, requireGroupId } from '../common/storage-name.js';
-import { checkExpiry, readAccess, renewAccess, requireSender } from '../common/transfer-access.js';
-import { CLEANUP_BATCH_SIZE, cleanupUploads, removeUpload } from '../common/upload-cleanup.js';
+import { groupId, requireGroupId } from '../common/storage-name.js';
+import { checkExpiry, renewal, requireSender } from '../common/transfer-access.js';
+import { cleanupUploads, removeUpload } from '../common/upload-cleanup.js';
 import {
   FileCountExceededException,
   FileTooLargeException,
   StorageFullException,
   TransferTooLargeException,
 } from '../common/upload-errors.js';
-import { checkFileExpiry, fileExpiryMs } from '../common/upload-retention.js';
 import type { ThumbnailService } from '../thumbnail/thumbnail.service.js';
+import type { ExpiredFile, FileRecord, Mutation, SavedFile } from './file-metadata.store.js';
 import { StagedUpload } from './staged-upload.js';
 import type { UploadLimit } from './transfer-limits.js';
-import { type FileRules, TransferReader } from './transfer-reader.js';
+import { filePaths, previewDirectory, stagingDirectory } from './transfer-paths.js';
+import { TransferReader } from './transfer-reader.js';
 import {
+  canRemoveTransfer,
   type ReceiveAccess,
   type Transfer,
   TRANSFER_CONCURRENCY,
@@ -49,7 +48,9 @@ import {
 
 type UploadPart = 'original' | 'preview';
 
-type UploadName = Pick<FileResponse, 'slug' | 'filename'>;
+type UploadParts = Partial<Record<UploadPart, StagedUpload>>;
+
+type UploadName = Pick<SavedFile, 'slug' | 'filename'>;
 
 export type StorePart = (filename: string, part: UploadPart, stream: Readable) => Promise<void>;
 
@@ -59,11 +60,13 @@ type ReceiveUpload = (
   acceptsPreview: boolean,
 ) => Promise<void>;
 
-type TransferAction<T> = (transfer: Transfer, uuid: string) => Promise<T>;
+type TransferAction<T> = (transfer: Transfer) => T | Promise<T>;
 
-interface TransferOptions extends FileRules {
-  fileLimit: number;
+export interface FileRules {
   encode: (filename: string) => string;
+  validate: (slug: string) => void;
+  minimumBytes: number;
+  fileLimit: number;
 }
 
 export class TransferManager {
@@ -80,19 +83,15 @@ export class TransferManager {
 
   private readonly logger = new Logger(TransferManager.name);
 
-  private readonly pendingCleanup = new Set<string>();
-
-  private readonly pendingManifests = new Set<string>();
-
   private writers = 0;
 
   constructor(
     readonly storage: TransferStorage,
-    private readonly options: TransferOptions,
+    private readonly options: FileRules,
   ) {
 
     this.reader = new TransferReader(this, options);
-    this.acceptsPreview = options.mode === 'secure';
+    this.acceptsPreview = storage.mode === 'secure';
 
     const transferLimit: UploadLimit = {
       bytes: storage.limits.transferBytes,
@@ -143,17 +142,35 @@ export class TransferManager {
 
     checkExpiry(transfer);
 
-    const record = await readAccess(transfer.record, transfer);
+    await requireDirectory(transfer.directory);
+
+    const record = await this.storage.metadata.transfer(this.storage.mode, uuid);
+
+    if (
+      record.digest !== transfer.digest ||
+      record.receiveId !== transfer.receiveId ||
+      record.expiresAt !== transfer.expiresAt
+    ) {
+      throw new NotFoundException();
+    }
+
+    transfer.manifestJson = record.manifestJson;
 
     checkExpiry(record);
 
     if (authorization !== undefined) {
       requireSender(record, authorization);
       this.checkReceiveAccess(transfer);
-      await this.refreshUsageAfterCleanup(uuid, transfer);
     }
 
     return transfer;
+  }
+
+  private checkPublication(transfer: Transfer) {
+
+    checkExpiry(transfer);
+
+    this.checkReceiveAccess(transfer);
   }
 
   private checkReceiveAccess(transfer: Transfer) {
@@ -164,26 +181,6 @@ export class TransferManager {
     }
   }
 
-  // A writer or receive status check can run before the sweep's final recount.
-  private async refreshUsageAfterCleanup(uuid: string, transfer: Transfer) {
-
-    if (this.pendingCleanup.has(uuid)) {
-      const { count, bytes } = transfer;
-
-      await this.storage.recount(transfer);
-      this.pendingCleanup.delete(uuid);
-
-      if (transfer.count !== count || transfer.bytes !== bytes) {
-        transfer.receive?.changed();
-      }
-    }
-  }
-
-  run<T>(rawUuid: string, authorization: string | undefined, action: TransferAction<T>) {
-
-    return this.runActive(requireGroupId(rawUuid), authorization, action);
-  }
-
   // Authenticate receive operations under the same lock as publication, without renewing access.
   runReceive<T>(
     rawUuid: string,
@@ -191,7 +188,7 @@ export class TransferManager {
     action: (transfer: Transfer, access: ReceiveAccess) => T | Promise<T>,
   ) {
 
-    return this.run(rawUuid, undefined, async (transfer, uuid) => {
+    return this.run(rawUuid, undefined, (transfer) => {
 
       const { receive } = transfer;
 
@@ -201,25 +198,19 @@ export class TransferManager {
 
       requireSender(transfer, authorization);
 
-      if (this.pendingCleanup.has(uuid)) {
-        await this.refreshUsageAfterCleanup(uuid, transfer);
-
-        if (!receive.writable()) {
-          throw new NotFoundException();
-        }
-      }
-
       return action(transfer, receive);
     });
   }
 
-  private runActive<T>(uuid: string, authorization: string | undefined, action: TransferAction<T>) {
+  run<T>(rawUuid: string, authorization: string | undefined, action: TransferAction<T>) {
+
+    const uuid = requireGroupId(rawUuid);
 
     return this.operations.run(uuid, async () => {
 
       const transfer = await this.active(uuid, authorization);
 
-      const result = await action(transfer, uuid);
+      const result = await action(transfer);
 
       if (transfer.removedPath) {
         return result;
@@ -231,7 +222,7 @@ export class TransferManager {
         checkExpiry(transfer);
 
         if (authorization !== undefined) {
-          await renewAccess(transfer, this.storage);
+          await this.commit(transfer);
         }
 
         return result;
@@ -253,84 +244,85 @@ export class TransferManager {
     });
   }
 
-  async publishManifest(transfer: Transfer, bytes: Buffer) {
-
-    await this.ensureCapacity(transfer, bytes.length);
-
-    await ensureDirectory(transfer.staging);
-
-    const temporary = join(transfer.staging, randomUUID());
-
-    // The entire validated manifest is in memory. Convert its reservation to a staged write
-    // under the transfer lock, without making the space available to other uploads.
-    this.storage.budget.reserve(bytes.length, -transfer.manifestReservation);
-
-    this.pendingManifests.add(temporary);
-
-    try {
-
-      await writeFile(temporary, bytes, { flag: 'wx', mode: PRIVATE_FILE_MODE });
-      checkExpiry(transfer);
-      this.checkReceiveAccess(transfer);
-      await rename(temporary, transfer.manifest);
-
-    } catch (error) {
-
-      this.storage.budget.reserved += transfer.manifestReservation;
-      await this.storage.discard(temporary, bytes.length);
-
-      throw error;
-
-    } finally {
-
-      this.pendingManifests.delete(temporary);
-    }
-
-    transfer.manifestReservation = 0;
-    transfer.bytes += bytes.length;
-
-    transfer.receive?.changed();
-  }
-
-  async upload(
-    rawUuid: string,
-    authorization: string | undefined,
-    receive: ReceiveUpload,
-    thumbnails?: ThumbnailService,
-  ) {
+  // Writes commit their metadata and deadline together after all filesystem work succeeds.
+  write<T>(rawUuid: string, authorization: string | undefined, action: TransferAction<T>) {
 
     const uuid = requireGroupId(rawUuid);
 
-    const sender = authorization ?? '';
+    return this.operations.run(uuid, async () => {
 
-    const transfer = await this.operations.run(uuid, async () => {
+      const transfer = await this.active(uuid, authorization ?? '');
 
-      const current = await this.active(uuid, sender);
+      return action(transfer);
+    });
+  }
 
-      this.storage.limits.acquireUpload();
+  private async commit(transfer: Transfer, mutation?: Mutation, now = Date.now()) {
 
-      try {
+    const { mode, metadata, retention } = this.storage;
 
-        // Staging consumes the shared budget before publication checks the transfer limits.
-        if (current.count && this.storage.budget.available < this.partLimit.bytes) {
-          await this.reclaimExpired(current);
-        }
+    const change = renewal(transfer, retention, now, transfer.receive?.expiresAt);
 
-        await ensureDirectory(current.staging);
+    await metadata.commit(mode, change, mutation);
 
-      } catch (error) {
+    transfer.expiresAt = change.expiresAt;
+  }
 
-        this.storage.limits.releaseUpload();
+  async publishManifest(transfer: Transfer, manifest: string) {
 
-        throw error;
+    if (transfer.manifestJson !== null) {
+      await this.commit(transfer);
+
+      return false;
+    }
+
+    const bytes = Buffer.byteLength(manifest);
+
+    await this.ensureCapacity(transfer, bytes);
+
+    this.checkReceiveAccess(transfer);
+
+    // Keep the reservation until SQLite confirms the first publication.
+    await this.commit(transfer, { manifest });
+
+    this.storage.budget.reserved -= transfer.manifestReservation;
+    this.storage.budget.used += bytes;
+
+    transfer.manifestReservation = 0;
+    transfer.manifestJson = manifest;
+    transfer.bytes += bytes;
+
+    transfer.receive?.changed();
+
+    return true;
+  }
+
+  private async beginUpload(transfer: Transfer) {
+
+    this.storage.limits.acquireUpload();
+
+    try {
+
+      // Staging consumes the shared budget before publication checks the transfer limits.
+      if (transfer.count && this.storage.budget.available < this.partLimit.bytes) {
+        await this.reclaimExpired(transfer);
       }
 
-      this.writers++;
+      await ensureDirectory(transfer.staging);
 
-      return current;
-    });
+    } catch (error) {
 
-    const parts: Partial<Record<UploadPart, StagedUpload>> = {};
+      this.storage.limits.releaseUpload();
+
+      throw error;
+    }
+
+    this.writers++;
+
+    return transfer;
+  }
+
+  private async stageUpload(transfer: Transfer, parts: UploadParts, receive: ReceiveUpload) {
 
     // The original and optional preview share one allowance, in either multipart order.
     let remaining = this.storage.limits.transferBytes - this.storage.manifestBytes;
@@ -348,57 +340,71 @@ export class TransferManager {
 
     let pendingName: UploadName | undefined;
 
+    const available = Math.max(0, this.storage.budget.available);
+
+    // Streams run in parallel. Only publication needs the transfer lock.
+    await receive(
+      (originalName, part, source) => {
+
+        if (
+          (part === 'preview' && !this.acceptsPreview) ||
+          parts[part] ||
+          (pendingName && originalName !== pendingName.filename)
+        ) {
+          throw new BadRequestException('Expected one file and its matching thumbnail');
+        }
+
+        pendingName ??= { filename: originalName, slug: this.options.encode(originalName) };
+
+        this.requireCurrentTransfer(transfer);
+
+        const limit = part === 'preview' ? this.partLimit : this.fileLimit;
+
+        const stage = new StagedUpload(transfer.staging, source, limit, reserve);
+
+        transfer.pending.set(stage, pendingName.slug);
+
+        parts[part] = stage;
+
+        return stage.finished;
+      },
+      available < this.partLimit.bytes
+        ? { bytes: available, exception: StorageFullException }
+        : this.partLimit,
+      this.acceptsPreview,
+    );
+
+    const { original, preview } = parts;
+
+    if (!original || !pendingName) {
+      throw new BadRequestException('Missing file');
+    }
+
+    return { name: pendingName, original, preview };
+  }
+
+  async upload(
+    rawUuid: string,
+    authorization: string | undefined,
+    receive: ReceiveUpload,
+    thumbnails?: ThumbnailService,
+  ) {
+
+    const sender = authorization ?? '';
+
+    const transfer = await this.write(rawUuid, sender, (current) => this.beginUpload(current));
+
+    const parts: UploadParts = {};
+
     try {
 
-      const available = Math.max(0, this.storage.budget.available);
+      const { name, original, preview } = await this.stageUpload(transfer, parts, receive);
 
-      // Streams run in parallel. Only publication needs the transfer lock.
-      await receive(
-        (originalName, part, source) => {
+      return await this.operations.run(transfer.uuid, async () => {
 
-          if (
-            (part === 'preview' && !this.acceptsPreview) ||
-            parts[part] ||
-            (pendingName && originalName !== pendingName.filename)
-          ) {
-            throw new BadRequestException('Expected one file and its matching thumbnail');
-          }
+        this.requireCurrentTransfer(transfer);
 
-          pendingName ??= { filename: originalName, slug: this.options.encode(originalName) };
-
-          this.requireCurrentTransfer(uuid, transfer);
-
-          const limit = part === 'preview' ? this.partLimit : this.fileLimit;
-
-          const stage = new StagedUpload(transfer.staging, source, limit, reserve);
-
-          transfer.pending.set(stage, pendingName.slug);
-
-          parts[part] = stage;
-
-          return stage.finished;
-        },
-        available < this.partLimit.bytes
-          ? { bytes: available, exception: StorageFullException }
-          : this.partLimit,
-        this.acceptsPreview,
-      );
-
-      const { original, preview } = parts;
-
-      const name = pendingName;
-
-      if (!original || !name) {
-        throw new BadRequestException('Missing file');
-      }
-
-      return await this.operations.run(uuid, async () => {
-
-        this.requireCurrentTransfer(uuid, transfer);
-
-        checkExpiry(transfer);
-
-        this.checkReceiveAccess(transfer);
+        this.checkPublication(transfer);
 
         await original.verify(this.options.minimumBytes);
 
@@ -407,7 +413,6 @@ export class TransferManager {
         // Empty previews follow the normal staging discard path.
         const saved = await this.save(
           transfer,
-          uuid,
           sender,
           name,
           original,
@@ -416,8 +421,6 @@ export class TransferManager {
         );
 
         transfer.receive?.changed();
-
-        await renewAccess(transfer, this.storage);
 
         return saved;
       });
@@ -436,14 +439,18 @@ export class TransferManager {
     }
   }
 
-  private requireCurrentTransfer(uuid: string, transfer: Transfer) {
+  private requireCurrentTransfer(transfer: Transfer) {
 
-    if (transfer.removedPath || this.storage.transfers.get(uuid) !== transfer) {
+    if (transfer.removedPath || this.storage.transfers.get(transfer.uuid) !== transfer) {
       throw new NotFoundException();
     }
   }
 
-  private async previewBytes(transfer: Transfer, folder: string, originalSize?: number) {
+  private async inspectFile(transfer: Transfer, file: FileRecord) {
+
+    const { path, folder } = filePaths(transfer, file.uuid);
+
+    const size = (await checkedFile(path))?.size;
 
     const exists = await directoryExists(folder);
 
@@ -454,24 +461,27 @@ export class TransferManager {
         ])
       : [];
 
-    const bytes = (small?.size ?? 0) + (large?.size ?? 0);
+    const thumbnailBytes = small?.size ?? 0;
+
+    const thumbnailLargeBytes = large?.size ?? 0;
+
+    const bytes = thumbnailBytes + thumbnailLargeBytes;
 
     if (
-      (originalSize ?? 0) + bytes > transfer.bytes ||
-      (originalSize !== undefined && originalSize < this.options.minimumBytes) ||
-      small?.size === 0 ||
-      large?.size === 0
+      size !== file.size ||
+      size + bytes > transfer.bytes ||
+      thumbnailBytes !== file.thumbnailBytes ||
+      thumbnailLargeBytes !== file.thumbnailLargeBytes
     ) {
       // Reconcile unexpected growth or truncation before releasing the old bytes.
       await this.storage.recount(transfer);
     }
 
-    return exists ? bytes : undefined;
+    return { path, folder, size, previewBytes: exists ? bytes : undefined };
   }
 
   private async save(
     transfer: Transfer,
-    uuid: string,
     authorization: string,
     { slug, filename }: UploadName,
     original: StagedUpload,
@@ -479,135 +489,147 @@ export class TransferManager {
     thumbnails?: ThumbnailService,
   ) {
 
-    // Cleanup may have removed the previous file while this upload streamed into staging.
-    await this.refreshUsageAfterCleanup(uuid, transfer);
+    const { metadata, mode, budget } = this.storage;
 
-    const path = join(transfer.directory, slug);
+    const { uuid } = transfer;
 
-    const existing = await regularFile(path);
+    const previous = await metadata.find(mode, uuid, slug);
 
-    if (!existing && transfer.count >= this.storage.limits.files) {
-      await this.reclaimExpired(transfer);
+    const existing = previous && (await this.inspectFile(transfer, previous));
+
+    if (existing?.size === undefined && transfer.count >= this.storage.limits.files) {
+      await this.reclaimExpired(transfer, slug);
 
       if (transfer.count >= this.storage.limits.files) {
         throw new FileCountExceededException();
       }
     }
 
-    const folder = join(transfer.thumbs, slug);
+    // A fresh UUID keeps the previous version readable until the metadata write commits.
+    const fileUuid = randomUUID();
 
-    const oldBytes = await this.previewBytes(transfer, folder, existing?.size);
+    const { path, folder } = filePaths(transfer, fileUuid);
 
     const rendered = await thumbnails?.render(original.path);
 
-    const generated = rendered ? rendered.small.length + rendered.large.length : 0;
+    const thumbnailBytes = preview?.size ?? rendered?.small.length ?? 0;
 
-    const replaced = (existing?.size ?? 0) + (oldBytes ?? 0);
+    const thumbnailLargeBytes = rendered?.large.length ?? 0;
 
-    const required = original.size + (preview?.size ?? 0) + generated - replaced;
+    const generated = rendered ? thumbnailBytes + thumbnailLargeBytes : 0;
+
+    const replaced = (existing?.size ?? 0) + (existing?.previewBytes ?? 0);
+
+    const required = original.size + thumbnailBytes + thumbnailLargeBytes - replaced;
 
     await this.ensureCapacity(transfer, required + transfer.manifestReservation, slug, generated);
 
-    // Persist the publication time across renames and restarts, excluding time in staging.
-    const completed = new Date(Date.now());
-
-    await utimes(original.path, completed, completed).catch(fileSystemError);
-
-    // Use the filesystem's timestamp precision, just as a later listing will.
-    const metadata = await lstat(original.path).catch(fileSystemError);
-
-    if (preview) {
-      await utimes(preview.path, completed, completed).catch(fileSystemError);
-    }
-
-    // A long upload or render must still have valid access before publication.
     await this.active(uuid, authorization);
 
-    // Charge generated previews once. Recount any partial publication on failure.
-    this.storage.budget.reserve(generated);
+    if (thumbnails) {
+      await original.verify(this.options.minimumBytes);
+    }
+
+    budget.reserve(generated);
 
     transfer.bytes += generated;
 
+    let saved: SavedFile;
+
     try {
 
-      await this.removePreviews(transfer, folder, oldBytes);
+      await this.publish(transfer, original, path);
 
       if (preview) {
         await ensureDirectory(folder);
-      }
-
-      await this.publish(transfer, original, path, existing?.size ?? 0);
-
-      if (!existing) {
-        transfer.count++;
-      }
-
-      if (preview) {
-        await this.publish(transfer, preview, join(folder, previewNames.small), 0);
+        await this.publish(transfer, preview, join(folder, previewNames.small));
       }
 
       if (rendered && thumbnails) {
         await thumbnails.publish(folder, rendered);
       }
 
-      if (preview || rendered) {
-        // Adding a file to an existing group does not refresh the shared .thumbs directory.
-        await utimes(dirname(transfer.thumbs), completed, completed);
-      }
+      this.checkPublication(transfer);
 
-      return fileResponse(
-        {
-          slug,
-          filename: this.options.mode === 'standard' ? displayFilename(filename) : filename,
-          size: metadata.size,
-          expiresAt: fileExpiryMs(metadata, this.storage.retention),
-        },
-        thumbnailUrls(
-          this.options.mode,
-          uuid,
-          slug,
-          preview?.size ?? rendered?.small.length,
-          rendered?.large.length,
-        ),
-      );
+      const createdAt = Date.now();
+
+      saved = {
+        uuid: fileUuid,
+        slug,
+        filename,
+        size: original.size,
+        thumbnailBytes,
+        thumbnailLargeBytes,
+        createdAt,
+        expiresAt: createdAt + this.storage.retention,
+      };
+
+      await this.commit(transfer, { save: saved }, createdAt);
 
     } catch (error) {
 
-      try {
+      // Discard only the new UUID. The old file still owns the public slug.
+      const published = !transfer.pending.has(original);
 
-        await this.storage.recount(transfer);
+      const previewBytes =
+        generated + (preview && !transfer.pending.has(preview) ? preview.size : 0);
 
-      } catch {
+      transfer.bytes -= previewBytes + (published ? original.size : 0);
 
-        this.pendingCleanup.add(uuid);
+      if (published) {
+        await this.discardFile(folder, previewBytes, true);
+        await this.discardFile(path, original.size);
+      } else {
+        budget.used -= generated;
       }
 
       throw error;
     }
+
+    if (existing?.size === undefined) {
+      transfer.count++;
+    }
+
+    if (existing) {
+      transfer.bytes -= replaced;
+
+      if (existing.previewBytes !== undefined) {
+        await this.discardFile(existing.folder, existing.previewBytes, true);
+      }
+
+      if (existing.size !== undefined) {
+        await this.discardFile(existing.path, existing.size);
+      }
+    }
+
+    return fileResponse(
+      saved,
+      thumbnailUrls(mode, uuid, slug, thumbnailBytes, thumbnailLargeBytes),
+    );
   }
 
-  private async publish(transfer: Transfer, stage: StagedUpload, path: string, replaced: number) {
+  private async discardFile(path: string, size: number, directory = false) {
 
-    checkExpiry(transfer);
+    try {
 
-    this.checkReceiveAccess(transfer);
+      await this.storage.discard(path, size, directory);
+
+    } catch {
+
+      // The shared budget still charges discarded bytes until the next successful retry.
+      this.logger.error('Unable to remove discarded file');
+    }
+  }
+
+  private async publish(transfer: Transfer, stage: StagedUpload, path: string) {
+
+    this.checkPublication(transfer);
 
     await rename(stage.path, path).catch(fileSystemError);
 
-    transfer.bytes += stage.size - replaced;
-
-    this.storage.budget.used -= replaced;
+    transfer.bytes += stage.size;
 
     transfer.pending.delete(stage);
-  }
-
-  private async removePreviews(transfer: Transfer, folder: string, bytes: number | undefined) {
-
-    // The transfer lock prevents a missing folder from appearing between inspection and removal.
-    if (bytes !== undefined && (await removeDirectory(folder))) {
-      this.storage.budget.used -= bytes;
-      transfer.bytes -= bytes;
-    }
   }
 
   private async ensureCapacity(
@@ -631,96 +653,83 @@ export class TransferManager {
   // The caller holds the transfer lock. Never cancel a pending replacement during expiry.
   private async reclaimExpired(transfer: Transfer, replacing?: string) {
 
-    const now = Date.now();
+    const { metadata, mode } = this.storage;
 
-    const expired: { name: string; size: number }[] = [];
-
-    await forEachConcurrent(
-      await readDirectory(transfer.directory),
-      async (entry) => {
-
-        if (!entry.isFile() || entry.name === replacing) {
-          return;
+    for await (const batch of metadata.expired(mode, Date.now(), transfer.uuid)) {
+      for (const file of batch) {
+        if (file.slug !== replacing) {
+          await this.expire(file, transfer);
         }
-
-        const path = join(transfer.directory, entry.name);
-
-        if (path === transfer.record || path === transfer.manifest) {
-          return;
-        }
-
-        try {
-
-          const file = await listedFile(path);
-
-          if (file && fileExpiryMs(file, this.storage.retention) <= now) {
-            expired.push({ name: entry.name, size: file.size });
-          }
-
-        } catch {
-
-          this.logger.error('Unable to inspect expired upload');
-        }
-      },
-      CLEANUP_BATCH_SIZE,
-    );
-
-    // A damaged preview can require a recount. Keep it separate from other removals.
-    for (const { name, size } of expired) {
-      try {
-
-        await this.removeOriginal(transfer, name, size);
-
-      } catch {
-
-        // The scheduled sweep retries failed removals. Keep their bytes charged.
-        this.logger.error('Unable to reclaim expired upload');
       }
     }
   }
 
-  private async removeOriginal(transfer: Transfer, slug: string, size: number) {
+  private async expire(file: ExpiredFile, transfer: Transfer) {
 
-    const folder = join(transfer.thumbs, slug);
+    try {
 
-    const bytes = await this.previewBytes(transfer, folder, size);
+      const { metadata, mode } = this.storage;
 
-    checkExpiry(transfer);
+      const current = await metadata.find(mode, file.transferUuid, file.slug);
 
-    await this.removePreviews(transfer, folder, bytes);
+      // A queued replacement may already own the same filename.
+      if (current?.id !== file.id || current.expiresAt > Date.now() || transfer.removedPath) {
+        return;
+      }
 
-    await unlink(join(transfer.directory, slug)).catch(fileSystemError);
+      await this.removeOriginal(transfer, current, true);
 
-    transfer.count--;
+    } catch {
 
-    transfer.bytes -= size;
+      this.logger.error('Unable to reclaim expired upload');
+    }
+  }
 
-    this.storage.budget.used -= size;
+  private async removeOriginal(transfer: Transfer, file: FileRecord, expired = false) {
+
+    const { path, folder, size, previewBytes } = await this.inspectFile(transfer, file);
+
+    // A previous expiry attempt may already have unlinked the file before the row was removed.
+    if (size === undefined && !expired) {
+      throw new NotFoundException('File not found');
+    }
+
+    if (previewBytes !== undefined && (await removeDirectory(folder))) {
+      this.storage.budget.used -= previewBytes;
+      transfer.bytes -= previewBytes;
+    }
+
+    if (size !== undefined) {
+      await unlink(path).catch(fileSystemError);
+      transfer.count--;
+      transfer.bytes -= size;
+      this.storage.budget.used -= size;
+    }
+
+    if (expired) {
+      await this.storage.metadata.remove(file.id);
+    } else {
+      await this.commit(transfer, { remove: file.id });
+    }
 
     transfer.receive?.changed();
   }
 
   delete(rawUuid: string, authorization?: string, slug?: string) {
 
-    const uuid = requireGroupId(rawUuid);
-
     if (slug !== undefined) {
       this.options.validate(slug);
     }
 
-    return this.runActive(uuid, authorization ?? '', async (transfer) => {
+    return this.write(rawUuid, authorization, async (transfer) => {
 
       if (slug === undefined) {
-        return this.storage.remove(uuid, transfer);
+        return this.storage.remove(transfer);
       }
 
-      const path = join(transfer.directory, slug);
+      const file = await this.storage.metadata.available(this.storage.mode, transfer.uuid, slug);
 
-      const existing = await requireFile(path);
-
-      checkFileExpiry(existing, this.storage.retention);
-
-      await this.removeOriginal(transfer, slug, existing.size);
+      await this.removeOriginal(transfer, file);
 
       for (const [stage, pendingName] of transfer.pending) {
         if (pendingName === slug) {
@@ -728,16 +737,6 @@ export class TransferManager {
         }
       }
     });
-  }
-
-  private abandoned(transfer: Transfer) {
-
-    return (
-      transfer.receiveId &&
-      !transfer.count &&
-      !transfer.pending.size &&
-      !transfer.receive?.writable()
-    );
   }
 
   async cleanup() {
@@ -748,59 +747,23 @@ export class TransferManager {
 
     await this.storage.retryDiscards();
 
-    // Only files already on disk when this sweep starts can be old enough to expire.
-    const inFlight = new Set(this.pendingManifests);
-
-    for (const [uuid, transfer] of this.storage.transfers) {
-      if (transfer.removedPath || this.abandoned(transfer)) {
-        this.pendingCleanup.add(uuid);
-      }
-
-      for (const stage of transfer.pending.keys()) {
-        inFlight.add(stage.path);
-      }
+    if (this.storage.hasUnowned) {
+      await this.cleanupUnowned();
     }
+
+    await this.cleanupExpired();
+  }
+
+  private async cleanupUnowned() {
+
+    const owned = this.storage.ownedPaths();
 
     await cleanupUploads(
       this.storage.root,
       this.storage.retention,
       this.logger,
-      async (path, info) => {
-
-        if (!inFlight.has(path)) {
-          await this.removeExpired(path, info);
-        }
-      },
-    );
-
-    // Retry revoked transfers and recount each changed group once, including recursive removals.
-    await forEachConcurrent(
-      [...this.pendingCleanup],
-      async (uuid) => {
-
-        try {
-
-          await this.operations.run(uuid, async () => {
-
-            const transfer = this.storage.transfers.get(uuid);
-
-            if (transfer && !transfer.removedPath && !this.abandoned(transfer)) {
-              return this.refreshUsageAfterCleanup(uuid, transfer);
-            }
-
-            if (transfer) {
-              await this.storage.remove(uuid, transfer);
-            }
-
-            this.pendingCleanup.delete(uuid);
-          });
-
-        } catch {
-
-          this.logger.error('Unable to clean transfer');
-        }
-      },
-      TRANSFER_CONCURRENCY,
+      (path, info) => this.removeExpired(path, info),
+      (path) => owned.has(path),
     );
 
     await this.operations.runExclusive(async () => {
@@ -811,6 +774,57 @@ export class TransferManager {
     });
   }
 
+  private async cleanupExpired() {
+
+    const { metadata, mode, transfers } = this.storage;
+
+    for await (const batch of metadata.expired(mode, Date.now())) {
+      await forEachConcurrent(
+        batch,
+        (file) =>
+          this.operations.run(file.transferUuid, async () => {
+
+            const transfer = transfers.get(file.transferUuid);
+
+            if (transfer) {
+              await this.expire(file, transfer);
+            }
+          }),
+        TRANSFER_CONCURRENCY,
+      );
+    }
+
+    // A failed file removal keeps the row and protects the group until the next sweep.
+    const expired = await metadata.expiredTransfers(mode, Date.now());
+
+    const removable = (transfer: Transfer) =>
+      canRemoveTransfer(transfer) ||
+      (expired.has(transfer.uuid) && transfer.expiresAt <= Date.now());
+
+    await forEachConcurrent(
+      [...transfers.values()].filter(removable),
+      async ({ uuid }) => {
+
+        try {
+
+          await this.operations.run(uuid, async () => {
+
+            const transfer = transfers.get(uuid);
+
+            if (transfer && removable(transfer)) {
+              await this.storage.remove(transfer);
+            }
+          });
+
+        } catch {
+
+          this.logger.error('Unable to clean transfer');
+        }
+      },
+      TRANSFER_CONCURRENCY,
+    );
+  }
+
   private async removeExpired(path: string, info: Stats) {
 
     const { root, transfers } = this.storage;
@@ -819,78 +833,29 @@ export class TransferManager {
 
     const [group, name] = parts;
 
-    if (parts.length === 1 && (group === '.thumbs' || group === '.incoming')) {
-      return this.operations.runExclusive(() => this.removeSharedDirectory(path, info, group));
+    if (parts.length === 1 && (group === previewDirectory || group === stagingDirectory)) {
+      return this.operations.runExclusive(async () => {
+
+        const busy = group === stagingDirectory ? this.writers : transfers.size;
+
+        if (!busy) {
+          await removeUpload(path, info);
+        }
+      });
     }
 
-    const uuid = decodeStorageName(group === '.thumbs' ? name : group);
+    const uuid = groupId.safeParse(group === previewDirectory ? name : group).data;
 
     if (!uuid) {
-      if (await unchanged(path, info)) {
-        await removeUpload(path, info);
-      }
-
-      return;
+      return removeUpload(path, info);
     }
 
     // Creation can claim an orphaned preview folder. Check ownership only under the UUID lock.
     await this.operations.run(uuid, async () => {
 
-      const transfer = transfers.get(uuid);
-
-      if (transfer?.removedPath || !(await unchanged(path, info))) {
-        return;
+      if (!transfers.has(uuid)) {
+        await removeUpload(path, info);
       }
-
-      if (!transfer) {
-        return removeUpload(path, info);
-      }
-
-      if (path === transfer.directory) {
-        if (transfer.expiresAt <= Date.now()) {
-          await this.storage.remove(uuid, transfer);
-        }
-
-        return;
-      }
-
-      this.pendingCleanup.add(uuid);
-
-      await removeUpload(path, info);
     });
   }
-
-  private async removeSharedDirectory(path: string, info: Stats, group: '.thumbs' | '.incoming') {
-
-    if ((group === '.incoming' && this.writers) || !(await unchanged(path, info))) {
-      return;
-    }
-
-    if (group === '.thumbs' && info.isDirectory()) {
-      for (const name of await readdir(path)) {
-        const uuid = decodeStorageName(name);
-
-        if (uuid && this.storage.transfers.has(uuid)) {
-          this.pendingCleanup.add(uuid);
-        }
-      }
-    }
-
-    await removeUpload(path, info);
-  }
-}
-
-// A queued upload or sender renewal may have replaced an entry since the sweep inspected it.
-async function unchanged(path: string, info: Stats) {
-
-  const current = await lstat(path);
-
-  return (
-    !current.isSymbolicLink() &&
-    current.dev === info.dev &&
-    current.ino === info.ino &&
-    current.mtimeMs === info.mtimeMs &&
-    current.ctimeMs === info.ctimeMs &&
-    (await isRealPath(dirname(path)))
-  );
 }

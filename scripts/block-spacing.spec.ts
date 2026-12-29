@@ -1,8 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { format, getFileInfo, resolveConfig } from 'prettier';
+import { createTestDirectory, removeTestDirectory } from '../test/temp-directory.js';
+
+async function formatOptions(filepath: string) {
+  return { ...(await resolveConfig(filepath, { editorconfig: true })), filepath };
+}
 
 const expected = `import './setup.js'; // Run before loading the service.
 import { Injectable } from '@nestjs/common';
@@ -69,7 +73,7 @@ const options = {};
 const compactBodies = emptyBodies.replace(/\{\n *\}/g, '{}');
 
 it.each(['src/example.ts', 'scripts/example.cjs'])('expands empty bodies in %s without changing empty objects', async filepath => {
-  const options = { ...(await resolveConfig(filepath, { editorconfig: true })), filepath };
+  const options = await formatOptions(filepath);
   expect(await format(compactBodies, options)).toBe(emptyBodies);
   expect(await format(emptyBodies, options)).toBe(emptyBodies);
   const commented = 'class Example { /* keep this comment */ }';
@@ -78,14 +82,14 @@ it.each(['src/example.ts', 'scripts/example.cjs'])('expands empty bodies in %s w
 
 it.each(['ts', 'js'])('expands empty constructors in Markdown %s examples', async language => {
   const filepath = 'README.md';
-  const options = { ...(await resolveConfig(filepath, { editorconfig: true })), filepath };
+  const options = await formatOptions(filepath);
   const snippet = '```' + language + '\nclass Example {\n  constructor() {}\n}\n```\n';
   expect(await format(snippet, options)).toBe(snippet.replace('{}', '{\n  }'));
 });
 
 it('keeps module metadata compact without changing other objects or arrays', async () => {
   const filepath = 'src/upload/upload.module.ts';
-  const options = { ...(await resolveConfig(filepath, { editorconfig: true })), filepath };
+  const options = await formatOptions(filepath);
   expect(await format(moduleInput, options)).toBe(moduleExpected);
   expect(await format(moduleExpected, options)).toBe(moduleExpected);
   const other = moduleInput.replace('@Module', '@Other').replace('{}', '{\n}');
@@ -94,7 +98,7 @@ it('keeps module metadata compact without changing other objects or arrays', asy
 
 it('applies consistent spacing to application code and skips test files in Prettier', async () => {
   const filepath = 'src/example.ts';
-  const options = { ...(await resolveConfig(filepath, { editorconfig: true })), filepath };
+  const options = await formatOptions(filepath);
   expect(await format(input, options)).toBe(expected);
   expect(await format(expected, options)).toBe(expected);
 
@@ -107,7 +111,7 @@ it('applies consistent spacing to application code and skips test files in Prett
 });
 
 it('fixes application spacing and still reports ordinary lint issues in unformatted tests', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'snap-copy-spacing-'));
+  const root = await createTestDirectory('spacing');
   const testInput = input + 'export const values = { one: 1, one: 2 };\n';
   try {
     await writeFile(join(root, 'example.ts'), input);
@@ -130,7 +134,6 @@ it('fixes application spacing and still reports ordinary lint issues in unformat
       expect(await readFile(join(root, name), 'utf8')).toBe(testInput);
     }
   } finally {
-    expect(dirname(root)).toBe(resolve(tmpdir()));
-    await rm(root, { recursive: true, force: true });
+    await removeTestDirectory(root);
   }
 });

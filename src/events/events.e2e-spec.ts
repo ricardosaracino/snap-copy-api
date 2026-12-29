@@ -1,17 +1,13 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import type { Server } from 'node:http';
-import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
 import request from 'supertest';
 import { WebSocket } from 'ws';
-import { createTestApp } from '../../test/create-test-app.js';
+import { closeTestApp, createTransferTestApp } from '../../test/create-test-app.js';
+import { startReceiving, uploadToReceiver } from '../../test/receive.js';
+import { createTestDirectory } from '../../test/temp-directory.js';
 
-const temp = await realpath(tmpdir());
-
-describe.each(['standard', 'secure'])('%s receive events', mode => {
+describe.each(['standard', 'secure'] as const)('%s receive events', mode => {
   let root: string;
   let app: NestExpressApplication;
   let server: Server;
@@ -22,15 +18,11 @@ describe.each(['standard', 'secure'])('%s receive events', mode => {
   const clients = new Set<WebSocket>();
 
   beforeEach(async () => {
-    root = await mkdtemp(join(temp, 'snap-copy-events-'));
-    app = await createTestApp({
-      UPLOAD_DIR: join(root, 'standard'),
-      SECURE_UPLOAD_DIR: join(root, 'secure'),
-    });
-    await app.listen(0, '127.0.0.1');
+    root = await createTestDirectory('events');
+    app = await createTransferTestApp(root);
     server = app.getHttpServer();
     url = (await app.getUrl()).replace('http:', 'ws:') + '/events';
-    const { body } = await request(server).post('/receive').send({ mode }).expect(201);
+    const body = await startReceiving(server, mode);
     writer = body.writeToken;
     id = body.uuid;
   });
@@ -39,17 +31,8 @@ describe.each(['standard', 'secure'])('%s receive events', mode => {
     vi.restoreAllMocks();
     clients.forEach(client => client.terminate());
     clients.clear();
-    await app?.close();
-    expect(dirname(root)).toBe(temp);
-    expect(basename(root)).toMatch(/^snap-copy-events-/);
-    await rm(root, { recursive: true, force: true });
+    await closeTestApp(app, root);
   });
-
-  function upload() {
-    const filename = prefix ? randomBytes(48).toString('base64url') : 'file.txt';
-    return request(server).post(prefix + '/upload/' + id)
-      .auth(writer, { type: 'bearer' }).attach('file', randomBytes(80), filename);
-  }
 
   function issue(token = writer, scopeMode = mode) {
     return request(server).post('/event-tickets').auth(token, { type: 'bearer' })
@@ -105,7 +88,7 @@ describe.each(['standard', 'secure'])('%s receive events', mode => {
     const { epoch } = ack;
     expect(ack).toEqual({ v: 1, type: 'subscribed', epoch: expect.any(String), sub: 'pc', rev: 0 });
     const changed = read(client);
-    await upload().expect(200);
+    await uploadToReceiver(server, prefix, id, writer).expect(200);
     expect(await changed).toEqual({ v: 1, type: 'receive.changed', epoch, sub: 'pc', rev: 1 });
 
     const sender = await connect();
@@ -131,7 +114,7 @@ describe.each(['standard', 'secure'])('%s receive events', mode => {
     expect(await subscribe(client, ticket)).toMatchObject({ type: 'subscribed' });
     client.send(JSON.stringify({ v: 1, type: 'unsubscribe', sub: 'pc' }));
     expect(await subscribe(client, ticket)).toMatchObject({ code: 'DENIED' });
-    await upload().expect(200);
+    await uploadToReceiver(server, prefix, id, writer).expect(200);
     expect(await subscribe(client, (await issue()).body.ticket)).toMatchObject({ type: 'subscribed', rev: 1 });
   });
 

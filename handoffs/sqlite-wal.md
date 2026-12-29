@@ -2,10 +2,19 @@
 
 [API handoffs](README.md) · [Secure manifest](secure-manifest.md) · [Storage decision](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/handoffs/sqlite-wal.md) · [Ops rollout](https://github.com/ricardosaracino/snap-copy-ops/blob/main/handoffs/sqlite-wal.md) · [Roadmap](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/ROADMAP.md#sqlite-wal)
 
-**Proposed migration for Standard, Secure and Reverse Copy.** Use the transfer UUID to
-identify the group and a separate file UUID for each published file. The new schema and
-[file API](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/HTTP.md#file-uuids) remove `slug`. The current
-[filesystem implementation](../README.md#storage-and-cleanup) still serves v2 clients.
+**Implementation status for API 2.1.1** — [File storage and cleanup](../README.md#storage-and-cleanup)
+use SQLite WAL for transfer access, Reverse Copy identifiers, compact Secure manifests, file slugs,
+original and preview sizes and expiry. Only originals, thumbnails and staged uploads use the upload
+roots. [Schema 2](../src/database/schema.ts) requires a clean installation. Local development uses
+`./database/snapcopy.db` and production keeps the database outside the application. Use
+[the installation instructions](../README.md#local-development) for the current version.
+File UUIDs identify originals and previews on disk. Clients keep using `slug` for downloads,
+previews and deletion. [Transfer receipts](transfer-receipts.md) and [burn after download](burn-after-download.md)
+remain separate proposals.
+
+**Proposed file API.** The following plan would expose the existing file UUIDs to clients
+and remove `slug` from the schema and [file API](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/HTTP.md#file-uuids).
+It requires a coordinated client update.
 
 ## Storage ownership
 
@@ -15,6 +24,9 @@ identify the group and a separate file UUID for each published file. The new sch
 | `files`        | Internal ID, transfer foreign key, unique file UUID, filename, original and preview sizes, publication time and fixed expiry  |
 | Upload roots   | Originals, previews and temporary upload bytes. Retain path validation, separate mode roots and private permissions.          |
 | Process memory | Active uploads, pending byte reservations, operation queues, receive sessions, sockets and unused tickets                     |
+
+Preserve the [v2.1 transfer flow](../README.md#reverse-copy), sender permissions and encryption
+format. Keep SQL in the shared NestJS persistence provider for both modes.
 
 Use UTC epoch milliseconds internally and retain ISO 8601 HTTP values. Keep integer keys
 private to SQLite. Store no raw write tokens, passphrases, unwrapped keys or decrypted Secure
@@ -111,8 +123,8 @@ foreign keys on every connection. The UUID constraint already supplies its uniqu
    build. Use `db:init` only on a verified fresh volume. On subsequent starts require the expected
    database identity and a compatible schema. A missing database must never trigger an empty reset.
 3. Set WAL outside a transaction. Apply and verify the settings below on every connection. Start
-   with automatic checkpoints. Run versioned migrations under a single writer, advancing the
-   schema version in the same transaction as each migration. Refuse readiness on failure.
+   with automatic checkpoints. Install the schema and its version in the same transaction
+   under a single writer. Reconcile the database and storage roots before accepting requests.
 4. Keep synchronous waits off the NestJS request thread. Bound the work queue and lock wait.
    Keep transactions short. Never hold a transaction during streaming, rendering or socket I/O.
    Drain work and close the provider on shutdown.
@@ -169,10 +181,14 @@ WHERE expires_at <= ?;
 
 ## Cutover and recovery
 
+API 2.1.1 starts with an empty database and empty upload roots. Follow the
+[clean installation instructions](../README.md#local-development) for that release.
+The offline import below belongs to the proposed client transition only.
+
 - With traffic stopped and both storage roots backed up, import valid existing transfers using
   the existing access and manifest validators. Preserve mode, UUID, token digest, exact deadline
-  and receive marker. For legacy files use [fileExpiryMs](../src/common/upload-retention.ts)
-  with the original modification time and pre-migration retention. Do not restart a clock at import.
+  and receive marker. For legacy files calculate expiry from the original
+  modification time and pre-migration retention. Do not restart a clock at import.
 - For a database with the previous file schema, check for duplicate `(transfer_id, filename)`
   pairs and invalid UUIDs before upgrading. Stop on conflicts. Rebuild the table transactionally
   using the target definition. Copy IDs, UUIDs, exact names, sizes and timestamps explicitly,
@@ -201,7 +217,12 @@ WHERE expires_at <= ?;
 
 ## Acceptance
 
-Run `npm run check` when implementing the API and the shared
+For the current API, initialize an empty temporary database and reopen populated storage
+twice. Verify that missing or incompatible storage stops startup. Check both transfer
+modes, manifest reservations, sender renewals, fixed file deadlines and Reverse Copy
+write restrictions across restarts.
+
+For the proposed file UUID transition, run `npm run check` and the shared
 [DB checks](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/TESTING.md#sqlite-wal-recovery) against real temporary
 databases. Include a pre-migration link in each mode, same UUID across modes, renewal during
 cleanup, replacement at expiry, concurrent uploads, restart with and without a manifest,

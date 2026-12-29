@@ -1,11 +1,15 @@
+import type { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import { MailtrapClient } from 'mailtrap';
+import { join } from 'node:path';
 import { AppModule } from '../src/app.module.js';
 import { configureHttp } from '../src/configure-http.js';
+import { databasePath } from './database.js';
+import { removeTestDirectory } from './temp-directory.js';
 
-interface TestSettings {
+export interface TestSettings {
   UPLOAD_DIR: string;
   SECURE_UPLOAD_DIR?: string;
   UPLOAD_RETENTION_MINUTES?: number;
@@ -21,7 +25,7 @@ interface TestSettings {
 export async function createTestApp(settings: TestSettings, send?: MailtrapClient['send']) {
   const module = await Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(ConfigService)
-    .useValue(new ConfigService(settings))
+    .useValue(new ConfigService({ ...settings, DATABASE_PATH: databasePath }))
     .overrideProvider(MailtrapClient)
     .useValue({ send })
     .compile();
@@ -29,4 +33,22 @@ export async function createTestApp(settings: TestSettings, send?: MailtrapClien
   configureHttp(app);
   await app.init();
   return app;
+}
+
+export async function createTransferTestApp(root: string, settings: Partial<TestSettings> = {}) {
+  const app = await createTestApp({
+    UPLOAD_DIR: join(root, 'standard'),
+    SECURE_UPLOAD_DIR: join(root, 'secure'),
+    ...settings,
+  });
+  await app.listen(0, '127.0.0.1');
+  return app;
+}
+
+export async function closeTestApp(app: INestApplication | undefined, root: string) {
+  try {
+    await app?.close();
+  } finally {
+    await removeTestDirectory(root);
+  }
 }

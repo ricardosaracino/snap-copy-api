@@ -1,18 +1,18 @@
 import { NotFoundException } from '@nestjs/common';
 import { join } from 'node:path';
 import {
+  largeThumbnailRoute,
+  type TransferMode,
+  transferPrefixes,
+  transferRoutes,
+} from '../transfer/transfer-routes.js';
+import {
   FILE_CONCURRENCY,
   forEachConcurrent,
   isRealPath,
   listedFile,
   readDirectory,
 } from './file-system.js';
-import {
-  largeThumbnailRoute,
-  type TransferMode,
-  transferPrefixes,
-  transferRoutes,
-} from '../transfer/transfer-routes.js';
 
 export const previewNames = {
   small: 'thumbnail.webp',
@@ -64,8 +64,8 @@ export function thumbnailUrls(
 
 export async function previewUrls(
   directory: string,
-  uuid: string,
-  slugs: readonly string[],
+  transferUuid: string,
+  files: readonly { uuid: string; slug: string }[],
   mode: TransferMode,
 ): Promise<Map<string, ThumbnailUrls>> {
 
@@ -88,13 +88,13 @@ export async function previewUrls(
 
   const secure = mode === 'secure';
 
-  const available = slugs.filter((slug) => folders.has(slug));
+  const available = files.filter(({ uuid }) => folders.has(uuid));
 
   await forEachConcurrent(
     available,
-    async (slug) => {
+    async ({ uuid, slug }) => {
 
-      const folder = join(directory, slug);
+      const folder = join(directory, uuid);
 
       if (!(await isRealPath(folder))) {
         return;
@@ -105,7 +105,7 @@ export async function previewUrls(
         secure ? undefined : listedFile(join(folder, previewNames.large)),
       ]);
 
-      urls.set(slug, thumbnailUrls(mode, uuid, slug, small?.size, large?.size));
+      urls.set(slug, thumbnailUrls(mode, transferUuid, slug, small?.size, large?.size));
     },
     secure ? FILE_CONCURRENCY : FILE_CONCURRENCY / 2,
   );

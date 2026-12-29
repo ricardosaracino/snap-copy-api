@@ -2,15 +2,15 @@ import { Injectable } from '@nestjs/common';
 import { fileTypeFromFile } from 'file-type';
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { rename, writeFile } from 'node:fs/promises';
+import { rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import sharp, { type Sharp } from 'sharp';
 import {
   ensureDirectory,
   fileSystemError,
-  PRIVATE_FILE_MODE,
   removeDirectory,
+  writeNewFile,
 } from '../common/file-system.js';
 import { previewNames, previewSizes, type ThumbnailVariant } from '../common/preview-paths.js';
 import { VideoFrameService } from './video-frame.service.js';
@@ -79,7 +79,7 @@ export class ThumbnailService {
       for (const variant of ['small', 'large'] as const) {
         const temporary = join(directory, `${randomUUID()}.tmp`);
 
-        await writeFile(temporary, data[variant], { flag: 'wx', mode: PRIVATE_FILE_MODE });
+        await writeNewFile(temporary, data[variant]);
         await rename(temporary, join(directory, previewNames[variant]));
       }
 

@@ -52,6 +52,7 @@ lerna-debug.log*
 /secure-uploads/
 
 # Runtime data
+/database/
 pids
 *.pid
 *.seed

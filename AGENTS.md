@@ -20,6 +20,19 @@
   in the final response what changed and that it needs manual review. If you cannot update it,
   report what still needs to change and why.
 
+## Storage changes
+
+- Always assume a clean installation. Transfer data is short-lived and disposable.
+  Skip backups, migrations, legacy readers and data conversion unless explicitly requested.
+- A request to reset or reinstall local storage covers the database and all transfer files.
+  Stop the API and verify the configured local paths. Empty both Standard and Secure upload
+  directories, including thumbnails and temporary uploads. Remove the SQLite database, its
+  `.identity` file and any matching `-wal`, `-shm` and `-journal` files.
+- Run `npm run build` followed by `npm run db:init` once. Verify the current schema, empty
+  `transfers` and `files` tables and empty upload directories before accepting new uploads.
+  Restart the API and check `GET /environment`. Never change the schema version by hand.
+- Preserve recovery on ordinary restarts. Never automatically wipe data on API startup.
+
 ## Standard and Secure transfers
 
 - The API owns all request validation, transfer rules and configurable limits. Define each rule

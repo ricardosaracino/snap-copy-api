@@ -1,8 +1,8 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import {
+  hasSingleTransferIdSegment,
+  jsonBodyFor,
   requireEmptyBody,
-  requireManifestBody,
-  requireReceiveBody,
 } from './common/request-body.js';
 import { requireSecureTransport } from './common/secure-transport.js';
 import { EventsAdapter } from './events/events.adapter.js';
@@ -21,7 +21,12 @@ export function configureHttp(app: NestExpressApplication): void {
 
   app.use(environment, transferResponseHeaders, requireEmptyBody);
 
-  app.use([receive, tickets], transferResponseHeaders, requireSecureTransport, requireReceiveBody);
+  app.use(
+    [receive, tickets],
+    transferResponseHeaders,
+    requireSecureTransport,
+    jsonBodyFor('POST', (path) => path === '/'),
+  );
 
   app.use(
     [transfer, upload, download, thumbnail, transferPrefixes.secure],
@@ -36,5 +41,5 @@ export function configureHttp(app: NestExpressApplication): void {
     app.use(prefix + upload, requireUploadBody);
   }
 
-  app.use(transferPrefixes.secure + manifest, requireManifestBody);
+  app.use(transferPrefixes.secure + manifest, jsonBodyFor('PUT', hasSingleTransferIdSegment));
 }

@@ -1,3 +1,9 @@
+## Release 2.1.1
+
+- Files keep their original expiry time when storage settings change.
+- You can keep a transfer active with your sender token even when upload storage is full.
+- If a replacement upload fails before it finishes, the previous file and previews stay available.
+
 ## Release 2.1.0
 
 - Scan a private QR code on your computer with your phone and choose files to send.

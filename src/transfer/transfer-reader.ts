@@ -2,22 +2,12 @@ import { NotFoundException } from '@nestjs/common';
 import { join } from 'node:path';
 import { listTransferFiles } from '../common/file-list.js';
 import { readRegularFile, requireFile, streamRegularFile } from '../common/file-system.js';
-import {
-  previewNames,
-  previewUrls,
-  readPreview,
-  type ThumbnailVariant,
-} from '../common/preview-paths.js';
+import { previewNames, readPreview, type ThumbnailVariant } from '../common/preview-paths.js';
+import { displayFilename } from '../common/storage-name.js';
 import { checkFileExpiry } from '../common/upload-retention.js';
-import type { TransferManager } from './transfer-manager.js';
-import type { TransferMode } from './transfer-routes.js';
-
-export interface FileRules {
-  mode: TransferMode;
-  minimumBytes: number;
-  decode: (slug: string) => string | undefined;
-  validate: (slug: string) => string;
-}
+import type { FileRules, TransferManager } from './transfer-manager.js';
+import { filePaths } from './transfer-paths.js';
+import type { Transfer } from './transfer-storage.js';
 
 export class TransferReader {
 
@@ -29,34 +19,47 @@ export class TransferReader {
 
   async listFiles(uuid: string, authorization?: string) {
 
-    const { decode, minimumBytes, mode } = this.rules;
+    const { mode, metadata } = this.manager.storage;
 
-    return this.manager.run(uuid, authorization, (transfer, normalizedUuid) =>
-      listTransferFiles(transfer.directory, this.manager.storage.retention, {
-        decode,
-        minimumBytes,
-        previews: (slugs) => previewUrls(transfer.thumbs, normalizedUuid, slugs, mode),
-      }),
-    );
+    return this.manager.run(uuid, authorization, async (transfer) => {
+
+      const files = await metadata.files(mode, transfer.uuid);
+
+      return listTransferFiles(transfer, mode, files, this.rules.minimumBytes);
+    });
+  }
+
+  private async original(transfer: Transfer, slug: string) {
+
+    const { mode, metadata } = this.manager.storage;
+
+    const file = await metadata.available(mode, transfer.uuid, slug);
+
+    if (file.size < this.rules.minimumBytes) {
+      throw new NotFoundException('File not found');
+    }
+
+    return file;
   }
 
   async download(uuid: string, slug: string, authorization?: string) {
 
-    const filename = this.rules.validate(slug);
+    this.rules.validate(slug);
 
     return this.manager.run(uuid, authorization, async (transfer) => {
 
-      const original = await streamRegularFile(
-        join(transfer.directory, slug),
-        this.rules.minimumBytes,
-      );
+      const file = await this.original(transfer, slug);
 
-      checkFileExpiry(original, this.manager.storage.retention, original.stream);
+      const path = join(transfer.directory, file.uuid);
+
+      const original = await streamRegularFile(path, file.size, file.size);
+
+      checkFileExpiry(file.expiresAt, original.stream);
 
       return {
-        filename: this.rules.mode === 'standard' ? filename : undefined,
-        size: original.size,
-        stream: original.stream,
+        ...original,
+        filename:
+          this.manager.storage.mode === 'standard' ? displayFilename(file.filename) : undefined,
       };
     });
   }
@@ -70,32 +73,35 @@ export class TransferReader {
 
     this.rules.validate(slug);
 
-    const { minimumBytes, mode } = this.rules;
-
-    const { retention } = this.manager.storage;
+    const secure = this.manager.storage.mode === 'secure';
 
     return this.manager.run(uuid, authorization, (transfer) =>
       readPreview(async () => {
 
-        if (mode === 'secure' && variant !== 'small') {
+        if (secure && variant !== 'small') {
           throw new NotFoundException();
         }
 
-        const original = await requireFile(join(transfer.directory, slug), Infinity, minimumBytes);
+        const file = await this.original(transfer, slug);
+
+        const { path: original, folder } = filePaths(transfer, file.uuid);
+
+        await requireFile(original, file.size, file.size);
 
         // Avoid opening expired previews and catch an expiry during the read.
-        checkFileExpiry(original, retention);
+        checkFileExpiry(file.expiresAt);
 
-        const path = join(transfer.thumbs, slug, previewNames[variant]);
+        const path = join(folder, previewNames[variant]);
 
-        const preview =
-          mode === 'secure' ? await streamRegularFile(path, 1) : await readRegularFile(path);
+        const preview = secure
+          ? await streamRegularFile(path, Infinity, 1)
+          : await readRegularFile(path);
 
-        if (!preview || (Buffer.isBuffer(preview) && !preview.length)) {
+        if (Buffer.isBuffer(preview) && !preview.length) {
           return undefined;
         }
 
-        checkFileExpiry(original, retention, Buffer.isBuffer(preview) ? undefined : preview.stream);
+        checkFileExpiry(file.expiresAt, Buffer.isBuffer(preview) ? undefined : preview.stream);
 
         return preview;
       }),

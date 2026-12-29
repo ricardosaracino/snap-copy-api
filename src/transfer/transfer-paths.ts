@@ -1,10 +1,6 @@
 import type { ConfigService } from '@nestjs/config';
 import { isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
-import { encodeStorageName, requireGroupId } from '../common/storage-name.js';
-
-export const ACCESS_FILE = 'access.json';
-
-export const MANIFEST_FILE = 'manifest.json';
+import { requireGroupId } from '../common/storage-name.js';
 
 function containsPath(parent: string, child: string) {
 
@@ -13,7 +9,7 @@ function containsPath(parent: string, child: string) {
   return !isAbsolute(path) && path.split(sep)[0] !== '..';
 }
 
-function overlaps(first: string, second: string) {
+export function overlaps(first: string, second: string) {
 
   return containsPath(first, second) || containsPath(second, first);
 }
@@ -51,19 +47,27 @@ export function storageRoots(config: ConfigService) {
   return { standard, secure, web };
 }
 
+export const stagingDirectory = '.incoming';
+
+export const previewDirectory = '.thumbs';
+
 export function paths(root: string, uuid: string) {
 
-  const group = encodeStorageName(requireGroupId(uuid));
-
-  const directory = join(root, group);
+  const group = requireGroupId(uuid);
 
   return {
-    directory,
-    record: join(directory, ACCESS_FILE),
-    thumbs: join(root, '.thumbs', group),
-    staging: join(root, '.incoming'),
-    manifest: join(directory, MANIFEST_FILE),
+    directory: join(root, group),
+    thumbs: join(root, previewDirectory, group),
+    staging: join(root, stagingDirectory),
   };
 }
 
 export type TransferPaths = ReturnType<typeof paths>;
+
+export function filePaths(transfer: TransferPaths, fileUuid: string) {
+
+  return {
+    path: join(transfer.directory, fileUuid),
+    folder: join(transfer.thumbs, fileUuid),
+  };
+}

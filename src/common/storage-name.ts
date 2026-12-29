@@ -19,15 +19,15 @@ export function requireGroupId(value: string): string {
   return id.data;
 }
 
-// Each group and filename must fit one path component after unpadded Base64URL encoding.
+// Preserve the v2 URL slug limit independently of the UUID storage layout.
 export const MAX_ENCODED_LENGTH = 255;
 
 const MAX_NAME_BYTES = Math.floor((MAX_ENCODED_LENGTH * 3) / 4);
 
-export function encodeStorageName(name: string): string {
+export function encodeFilename(name: string): string {
 
   if (!name) {
-    throw new BadRequestException('Invalid Base64URL storage name');
+    throw new BadRequestException('Invalid filename');
   }
 
   const bytes = Buffer.from(name);
@@ -39,7 +39,7 @@ export function encodeStorageName(name: string): string {
   return bytes.toString('base64url');
 }
 
-export function decodeStorageBytes(slug: string, minimumLength = 1): Buffer | undefined {
+export function decodeSlugBytes(slug: string, minimumLength = 1): Buffer | undefined {
 
   if (slug.length < minimumLength || slug.length > MAX_ENCODED_LENGTH) {
     return undefined;
@@ -51,35 +51,21 @@ export function decodeStorageBytes(slug: string, minimumLength = 1): Buffer | un
   return bytes.toString('base64url') === slug ? bytes : undefined;
 }
 
-export function decodeStorageName(slug: string): string | undefined {
-
-  const bytes = decodeStorageBytes(slug);
-
-  return bytes && isUtf8(bytes) ? bytes.toString('utf8') : undefined;
-}
-
 export function displayFilename(filename: string): string {
 
-  // Recognize both path separators on every host. Storage always uses the original slug.
+  // Recognize both path separators on every host. The slug identifies the full original name.
   const name = win32.basename(filename);
 
   return name && name !== '.' && name !== '..' ? name : 'download';
 }
 
-export function decodeDisplayFilename(slug: string): string | undefined {
-
-  const decoded = decodeStorageName(slug);
-
-  return decoded === undefined ? undefined : displayFilename(decoded);
-}
-
 export function decodeFilename(slug: string): string {
 
-  const filename = decodeDisplayFilename(slug);
+  const bytes = decodeSlugBytes(slug);
 
-  if (filename === undefined) {
+  if (!bytes || !isUtf8(bytes)) {
     throw new BadRequestException('Invalid Base64URL slug');
   }
 
-  return filename;
+  return bytes.toString('utf8');
 }

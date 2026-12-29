@@ -2,19 +2,20 @@ import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { link, lstat, mkdir, readdir, readFile, rename, rm, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
-import { manifestFixture } from '../../test/manifest.js';
+import { expireFile, testStore, withDatabase } from '../../test/database.js';
+import { manifestBytes, manifestFixture } from '../../test/manifest.js';
+import { createTestDirectory, removeTestDirectory } from '../../test/temp-directory.js';
 import { paths } from '../transfer/transfer-paths.js';
 import type { TransferStorage } from '../transfer/transfer-storage.js';
 import { TransferService } from '../transfer/transfer.service.js';
 import { SecureService } from './secure.service.js';
 
-const temp = await realpath(tmpdir());
+const metadataStore = testStore();
+
 const hour = 3_600_000;
-const manifestSize = Buffer.byteLength(JSON.stringify(manifestFixture));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs/promises')>();
@@ -26,7 +27,6 @@ describe('Secure Transfer storage', () => {
   let standard: string;
   let root: string;
   let storage: TransferStorage;
-  let accessSize: number;
   let manager: TransferService['secure'];
   let service: SecureService;
   let uuid: string;
@@ -37,7 +37,7 @@ describe('Secure Transfer storage', () => {
     return new TransferService(new ConfigService({
       UPLOAD_DIR: standard, SECURE_UPLOAD_DIR: root, UPLOAD_RETENTION_MINUTES: 1,
       ...options,
-    }));
+    }), metadataStore());
   }
 
   async function restart(options?: Record<string, string>) {
@@ -52,6 +52,14 @@ describe('Secure Transfer storage', () => {
     return manager.upload(uuid, authorization, store => store(name, 'original', source));
   }
 
+  async function startUpload() {
+    const source = new PassThrough();
+    const writing = upload(source);
+    source.write(Buffer.alloc(42));
+    await once(source, 'resume');
+    return { source, writing };
+  }
+
   function saveWithPreview() {
     return manager.upload(uuid, authorization, async store => {
       await store(name, 'original', Readable.from([Buffer.alloc(59)]));
@@ -60,23 +68,20 @@ describe('Secure Transfer storage', () => {
   }
 
   beforeEach(async () => {
-    base = await mkdtemp(join(temp, 'snap-copy-secure-unit-'));
+    base = await createTestDirectory('secure-unit');
     root = join(base, 'secure');
     standard = join(base, 'standard');
     uuid = randomUUID();
     name = randomBytes(55).toString('base64url');
     await restart();
     const result = await manager.create(uuid);
-    accessSize = (await readFile(paths(root, uuid).record)).length;
     authorization = 'Bearer ' + result.writeToken;
     await service.publishManifest(uuid, authorization, manifestFixture);
   });
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    expect(dirname(base)).toBe(temp);
-    expect(basename(base)).toMatch(/^snap-copy-secure-unit-/);
-    await rm(base, { recursive: true, force: true });
+    await removeTestDirectory(base);
   });
 
   it.each(['ENOENT', 'ENOTDIR'])('returns 404 on %s when moving a staged upload', async code => {
@@ -101,14 +106,14 @@ describe('Secure Transfer storage', () => {
   it('leaves sender access unchanged when a file deletion fails on disk', async () => {
     await upload(Readable.from([Buffer.alloc(41)]));
     const transfer = storage.transfers.get(uuid)!;
-    const previous = await readFile(transfer.record, 'utf8');
+    const previous = await metadataStore().transfer('secure', uuid);
     const deadline = transfer.expiresAt;
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
     const error = Object.assign(new Error('busy'), { code: 'EBUSY' });
     vi.mocked(unlink).mockRejectedValueOnce(error);
     await expect(manager.delete(uuid, authorization, name)).rejects.toBe(error);
     expect(transfer.expiresAt).toBe(deadline);
-    expect(await readFile(transfer.record, 'utf8')).toBe(previous);
+    expect(await metadataStore().transfer('secure', uuid)).toEqual(previous);
     await manager.delete(uuid, authorization, name);
     expect(transfer.expiresAt).toBe(Date.now() + hour);
   });
@@ -123,9 +128,8 @@ describe('Secure Transfer storage', () => {
   });
 
   it('keeps uploads independent of damaged manifests without serving or replacing them', async () => {
-    const layout = paths(root, uuid);
     for (const content of ['{', JSON.stringify({ ...manifestFixture, filename: 'private' })]) {
-      await writeFile(layout.manifest, content);
+      withDatabase(db => db.prepare('UPDATE transfers SET manifest_json = ? WHERE uuid = ?').run(content, uuid));
       await expect(service.manifest(uuid)).rejects.toMatchObject({ status: 404 });
       await expect(upload(Readable.from([Buffer.alloc(41)]))).resolves.toMatchObject({ slug: name });
       await expect(service.publishManifest(uuid, authorization, manifestFixture)).rejects.toMatchObject({ status: 404 });
@@ -137,7 +141,7 @@ describe('Secure Transfer storage', () => {
     const { writeToken } = await manager.create(id);
     const auth = 'Bearer ' + writeToken;
     const transfer = storage.transfers.get(id)!;
-    transfer.bytes = 1024 ** 3 - manifestSize + 1;
+    transfer.bytes = 1024 ** 3 - manifestBytes + 1;
     const used = storage.budget.used;
     await expect(service.publishManifest(id, auth, manifestFixture)).rejects.toMatchObject({ status: 413 });
     await expect(service.manifest(id)).rejects.toMatchObject({ status: 404 });
@@ -146,14 +150,16 @@ describe('Secure Transfer storage', () => {
     expect(await service.publishManifest(id, auth, manifestFixture)).toBe(true);
     expect(await service.publishManifest(id, auth, manifestFixture)).toBe(false);
     expect(transfer.bytes).toBe(1024 ** 3);
-    expect(storage.budget.used).toBe(used + manifestSize);
+    expect(storage.budget.used).toBe(used + manifestBytes);
   });
 
-  it('releases both access and manifest space when transfer creation fails', async () => {
+  it('releases the manifest reservation when transfer creation fails', async () => {
     const used = storage.budget.used;
     const error = Object.assign(new Error('busy'), { code: 'EBUSY' });
-    vi.mocked(rename).mockRejectedValueOnce(error);
-    await expect(manager.create(randomUUID())).rejects.toBe(error);
+    vi.spyOn(metadataStore(), 'create').mockRejectedValueOnce(error);
+    const id = randomUUID();
+    await expect(manager.create(id)).rejects.toBe(error);
+    await expect(lstat(join(root, id))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(storage.budget.reserved).toBe(0);
     expect(storage.budget.used).toBe(used);
   });
@@ -163,17 +169,17 @@ describe('Secure Transfer storage', () => {
     const { writeToken } = await manager.create(id);
     const auth = 'Bearer ' + writeToken;
     const used = storage.budget.used;
-    expect(storage.budget.reserved).toBe(manifestSize);
+    expect(storage.budget.reserved).toBe(manifestBytes);
     const error = Object.assign(new Error('busy'), { code: 'EBUSY' });
-    vi.mocked(rename).mockRejectedValueOnce(error);
+    vi.spyOn(metadataStore(), 'commit').mockRejectedValueOnce(error);
     await expect(service.publishManifest(id, auth, manifestFixture)).rejects.toBe(error);
     expect(storage.budget.used).toBe(used);
-    expect(storage.budget.reserved).toBe(manifestSize);
-    expect(await readdir(paths(root, id).staging)).toEqual([]);
+    expect(storage.budget.reserved).toBe(manifestBytes);
+    expect((await metadataStore().transfer('secure', id)).manifestJson).toBeNull();
     expect(await service.publishManifest(id, auth, manifestFixture)).toBe(true);
     expect(await service.publishManifest(id, auth, manifestFixture)).toBe(false);
     expect(storage.budget.reserved).toBe(0);
-    expect(storage.budget.used).toBe(used + manifestSize);
+    expect(storage.budget.used).toBe(used + manifestBytes);
   });
 
   it.each(['UPLOAD_DIR', 'SECURE_UPLOAD_DIR'])('keeps %s separate from the web root', key => {
@@ -213,14 +219,14 @@ describe('Secure Transfer storage', () => {
   });
 
   it('checks quota for each chunk and releases failed writes', async () => {
-    await restart({ MAX_STORAGE_BYTES: String(accessSize + manifestSize + 50) });
+    await restart({ MAX_STORAGE_BYTES: String(manifestBytes + 50) });
     await expect(upload(Readable.from([Buffer.alloc(41), Buffer.alloc(10)]))).rejects.toMatchObject({ status: 413 });
-    expect(storage.budget.used).toBe(accessSize + manifestSize);
+    expect(storage.budget.used).toBe(manifestBytes);
     expect(await readdir(paths(root, uuid).staging)).toEqual([]);
     await upload(Readable.from([Buffer.alloc(50)]));
-    expect(storage.budget.used).toBe(accessSize + manifestSize + 50);
+    expect(storage.budget.used).toBe(manifestBytes + 50);
     await manager.delete(uuid, authorization, name);
-    expect(storage.budget.used).toBe(accessSize + manifestSize);
+    expect(storage.budget.used).toBe(manifestBytes);
   });
 
   it.each([true, false])('discards interrupted uploads with a stream error of %s', async (error) => {
@@ -231,7 +237,7 @@ describe('Secure Transfer storage', () => {
     expect(await manager.reader.listFiles(uuid)).toEqual([]);
     source.destroy(error ? new Error('connection lost') : undefined);
     await expect(writing).rejects.toMatchObject({ status: 400 });
-    expect(storage.budget.used).toBe(accessSize + manifestSize);
+    expect(storage.budget.used).toBe(manifestBytes);
     expect(await readdir(paths(root, uuid).staging)).toEqual([]);
     expect(source.listenerCount('close')).toBe(0);
   });
@@ -253,11 +259,8 @@ describe('Secure Transfer storage', () => {
     const error = Object.assign(new Error('busy'), { code: 'EBUSY' });
     vi.mocked(unlink).mockRejectedValueOnce(error);
     await expect(upload(Readable.from(['short']))).rejects.toBe(error);
-    expect(storage.budget.used).toBe(accessSize + manifestSize + 5);
-    const source = new PassThrough();
-    const writing = upload(source);
-    source.write(Buffer.alloc(42));
-    await once(source, 'resume');
+    expect(storage.budget.used).toBe(manifestBytes + 5);
+    const { source, writing } = await startUpload();
     vi.mocked(unlink).mockRejectedValueOnce(error);
     const log = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     await manager.cleanup();
@@ -266,14 +269,11 @@ describe('Secure Transfer storage', () => {
     source.end();
     await writing;
     expect(await readdir(paths(root, uuid).staging)).toEqual([]);
-    expect(storage.budget.used).toBe(accessSize + manifestSize + 42);
+    expect(storage.budget.used).toBe(manifestBytes + 42);
   });
 
   it('protects an active stream when staging files and their folder reach the age limit', async () => {
-    const source = new PassThrough();
-    const writing = upload(source);
-    source.write(Buffer.alloc(42));
-    await once(source, 'resume');
+    const { source, writing } = await startUpload();
     const { staging } = paths(root, uuid);
     await vi.waitFor(async () => expect(await readdir(staging)).toHaveLength(1));
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
@@ -284,12 +284,13 @@ describe('Secure Transfer storage', () => {
     source.end();
     await writing;
     expect(await readdir(staging)).toEqual([]);
-    expect(storage.budget.used).toBe(accessSize + manifestSize + 42);
+    expect(storage.budget.used).toBe(manifestBytes + 42);
     clock.mockRestore();
   });
 
   it('charges abandoned files that could not be removed on startup until cleanup succeeds', async () => {
     const { staging } = paths(root, uuid);
+    await mkdir(staging);
     const abandoned = join(staging, 'abandoned');
     await writeFile(abandoned, 'abandoned');
     await mkdir(join(staging, 'old-upload'));
@@ -299,10 +300,10 @@ describe('Secure Transfer storage', () => {
     await restart();
     expect(errorLog).toHaveBeenCalledOnce();
     expect(await readdir(staging)).toEqual(['abandoned']);
-    expect(storage.budget.used).toBe(accessSize + manifestSize + 9);
+    expect(storage.budget.used).toBe(manifestBytes + 9);
     await manager.cleanup();
     expect(await readdir(staging)).toEqual([]);
-    expect(storage.budget.used).toBe(accessSize + manifestSize);
+    expect(storage.budget.used).toBe(manifestBytes);
   });
 
   it('keeps revoked data charged and blocks UUID reuse across a failed startup cleanup', async () => {
@@ -314,11 +315,13 @@ describe('Secure Transfer storage', () => {
     vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     await restart();
     expect(storage.budget.used).toBe(41);
+    expect(await metadataStore().files('secure', uuid)).toHaveLength(1);
     await expect(manager.create(uuid)).rejects.toMatchObject({ status: 409 });
     await manager.cleanup();
+    expect(await metadataStore().files('secure', uuid)).toEqual([]);
     expect(storage.budget.used).toBe(0);
     await manager.create(uuid);
-    expect(storage.budget.used).toBe(accessSize);
+    expect(storage.budget.used).toBe(0);
   });
 
   it('retries revoked directory cleanup, including charges for its thumbnail', async () => {
@@ -326,7 +329,7 @@ describe('Secure Transfer storage', () => {
     const error = Object.assign(new Error('busy'), { code: 'EBUSY' });
     vi.mocked(rm).mockRejectedValueOnce(error);
     await expect(manager.delete(uuid, authorization)).rejects.toBe(error);
-    expect(storage.budget.used).toBe(accessSize + manifestSize + 100);
+    expect(storage.budget.used).toBe(manifestBytes + 100);
     await expect(manager.reader.listFiles(uuid)).rejects.toMatchObject({ status: 404 });
     await expect(service.manifest(uuid)).rejects.toMatchObject({ status: 404 });
     await manager.cleanup();
@@ -341,7 +344,7 @@ describe('Secure Transfer storage', () => {
     const error = Object.assign(new Error('busy'), { code: 'EBUSY' });
     vi.mocked(rm).mockRejectedValueOnce(error);
     await expect(manager.delete(uuid, authorization)).rejects.toBe(error);
-    expect(await readdir(thumbs)).toEqual([name]);
+    expect(await readdir(thumbs)).toEqual([(await metadataStore().available('secure', uuid, name)).uuid]);
     await restart();
     await expect(readdir(thumbs)).rejects.toMatchObject({ code: 'ENOENT' });
     expect((await readdir(root)).some(entry => entry.startsWith('.removed-'))).toBe(false);
@@ -357,43 +360,39 @@ describe('Secure Transfer storage', () => {
     await upload(Readable.from([Buffer.alloc(53)]));
     const now = Math.floor(Date.now() / 1000) * 1000;
     vi.spyOn(Date, 'now').mockReturnValue(now);
+    const file = await metadataStore().available('secure', uuid, old);
+    expireFile(file.id, now);
     const cutoff = now - 60_000;
     const expired = new Date(cutoff);
     await utimes(transfer.directory, expired, expired);
-    const folder = join(transfer.thumbs, old);
+    const folder = join(transfer.thumbs, file.uuid);
     await utimes(folder, expired, expired);
-    const original = join(transfer.directory, old);
-    for (const path of [original, transfer.manifest, transfer.record]) {
-      await utimes(path, expired, expired);
-    }
+    const original = join(transfer.directory, file.uuid);
+    await utimes(original, expired, expired);
 
     await manager.cleanup();
     await manager.cleanup();
 
-    expect((await readdir(transfer.directory)).sort()).toEqual(['access.json', 'manifest.json', name].sort());
+    expect((await readdir(transfer.directory)).sort()).toEqual([(await metadataStore().available('secure', uuid, name)).uuid].sort());
     expect(await service.manifest(uuid)).toEqual(manifestFixture);
     expect((await manager.reader.listFiles(uuid)).map(file => file.slug)).toEqual([name]);
     await expect(manager.reader.download(uuid, old)).rejects.toMatchObject({ status: 404 });
     await expect(readdir(folder)).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(transfer.count).toBe(1);
-    expect(transfer.bytes).toBe(manifestSize + 53);
-    expect(storage.budget.used).toBe(accessSize + transfer.bytes);
+    expect(storage.transfers.get(uuid)?.count).toBe(1);
+    expect(transfer.bytes).toBe(manifestBytes + 53);
+    expect(storage.budget.used).toBe(transfer.bytes);
     await manager.delete(uuid, authorization, name);
-    expect(storage.budget.used).toBe(accessSize + manifestSize);
+    expect(storage.budget.used).toBe(manifestBytes);
   });
 
-  it('keeps access and manifest until their folder expires, including across restart', async () => {
+  it('removes expired access and manifest on restart regardless of directory timestamps', async () => {
     const transfer = storage.transfers.get(uuid)!;
     const fresh = new Date(transfer.expiresAt);
     await utimes(transfer.directory, fresh, fresh);
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(transfer.expiresAt);
+    vi.spyOn(Date, 'now').mockReturnValue(transfer.expiresAt);
     await restart();
-    await manager.cleanup();
     await expect(service.manifest(uuid)).rejects.toMatchObject({ status: 404 });
-    expect(await readdir(transfer.directory)).toEqual(['access.json', 'manifest.json']);
-    expect(storage.budget.used).toBe(accessSize + manifestSize);
-
-    clock.mockReturnValue(transfer.expiresAt + 60_000);
+    await expect(metadataStore().transfer('secure', uuid)).rejects.toMatchObject({ status: 404 });
     await manager.cleanup();
     await expect(readdir(transfer.directory)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(storage.transfers.size).toBe(0);
@@ -401,26 +400,27 @@ describe('Secure Transfer storage', () => {
     await manager.create(uuid);
   });
 
-  it('sweeps expired staging, preview and unknown folders without removing the root', async () => {
+  it('sweeps old staging and unknown folders without expiring live previews', async () => {
     await saveWithPreview();
     const transfer = storage.transfers.get(uuid)!;
     const abandoned = join(root, 'unregistered', 'old');
     await mkdir(abandoned, { recursive: true });
     await writeFile(join(abandoned, 'fresh'), 'data');
     await writeFile(join(transfer.staging, 'fresh'), 'data');
+    await restart();
     const expired = new Date(Date.now() - 61_000);
     for (const path of [root, abandoned, transfer.staging, dirname(transfer.thumbs)]) {
       await utimes(path, expired, expired);
     }
 
     await manager.cleanup();
-    expect((await readdir(root)).sort()).toEqual([basename(transfer.directory), 'unregistered'].sort());
+    expect((await readdir(root)).sort()).toEqual([basename(transfer.directory), 'unregistered', '.thumbs'].sort());
     expect(await readdir(dirname(abandoned))).toEqual([]);
-    expect(await manager.reader.listFiles(uuid)).toMatchObject([{ slug: name, thumbnailUrl: null }]);
+    expect(await manager.reader.listFiles(uuid)).toMatchObject([{ slug: name, thumbnailUrl: expect.any(String) }]);
     expect(transfer.count).toBe(1);
-    expect(storage.budget.used).toBe(accessSize + manifestSize + 59);
+    expect(storage.budget.used).toBe(manifestBytes + 100);
     await saveWithPreview();
-    expect(storage.budget.used).toBe(accessSize + manifestSize + 100);
+    expect(storage.budget.used).toBe(manifestBytes + 100);
   });
 
   it('keeps failed preview removals charged and retries them on the next sweep', async () => {
@@ -428,17 +428,20 @@ describe('Secure Transfer storage', () => {
     const transfer = storage.transfers.get(uuid)!;
     const expired = new Date(Date.now() - 61_000);
     await utimes(transfer.thumbs, expired, expired);
+    const file = await metadataStore().available('secure', uuid, name);
+    expireFile(file.id, Date.now());
     const error = Object.assign(new Error('busy'), { code: 'EBUSY' });
     vi.mocked(rm).mockRejectedValueOnce(error);
     const log = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     await manager.cleanup();
     expect(log).toHaveBeenCalledOnce();
-    expect(storage.budget.used).toBe(accessSize + manifestSize + 100);
-    expect(await readdir(transfer.thumbs)).toEqual([name]);
+    expect(storage.budget.used).toBe(manifestBytes + 100);
+    expect(await readdir(transfer.thumbs)).toEqual([file.uuid]);
     await manager.cleanup();
-    expect(storage.budget.used).toBe(accessSize + manifestSize + 59);
-    expect(transfer.count).toBe(1);
-    await expect(readdir(transfer.thumbs)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(storage.budget.used).toBe(manifestBytes);
+    expect(transfer.count).toBe(0);
+    expect(await readdir(transfer.thumbs)).toEqual([]);
+    expect(await metadataStore().find('secure', uuid, name)).toBeUndefined();
   });
 
   it('restores a renewed deadline and removes an old group once access expires', async () => {
@@ -447,12 +450,12 @@ describe('Secure Transfer storage', () => {
     const expiresAt = storage.transfers.get(uuid)!.expiresAt;
     await writeFile(join(layout.staging, randomUUID()), 'abandoned');
     await restart();
-    expect(storage.budget.used).toBe(accessSize + manifestSize + 100);
+    expect(storage.budget.used).toBe(manifestBytes + 100);
     expect(await readdir(layout.staging)).toEqual([]);
     expect(storage.transfers.get(uuid)!.expiresAt).toBe(expiresAt);
     const clock = vi.spyOn(Date, 'now').mockReturnValue(expiresAt - 10_000);
     await upload(Readable.from([Buffer.alloc(51)]));
-    expect(storage.budget.used).toBe(accessSize + manifestSize + 51);
+    expect(storage.budget.used).toBe(manifestBytes + 51);
     await expect(manager.reader.thumbnail(uuid, name)).rejects.toMatchObject({ status: 404 });
     const renewed = Date.now() + hour;
     expect(storage.transfers.get(uuid)!.expiresAt).toBe(renewed);
@@ -480,22 +483,19 @@ describe('Secure Transfer storage', () => {
     await manager.create(fresh);
     await restart();
     expect(storage.transfers.size).toBe(11);
-    expect(storage.budget.used).toBe(11 * accessSize + 10 * manifestSize);
+    expect(storage.budget.used).toBe(10 * manifestBytes);
     clock.mockReturnValue(Date.now() + 30_000);
     await manager.cleanup();
     expect([...storage.transfers.keys()]).toEqual([fresh]);
-    expect(storage.budget.used).toBe(accessSize);
+    expect(storage.budget.used).toBe(0);
   });
 
   it('rejects publication after expiry and leaves the stored encryption details unchanged', async () => {
-    const source = new PassThrough();
-    const writing = upload(source);
-    source.write(Buffer.alloc(42));
-    await once(source, 'resume');
+    const { source, writing } = await startUpload();
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + hour + 1);
     source.end();
     await expect(writing).rejects.toMatchObject({ status: 404 });
-    expect(await readFile(paths(root, uuid).manifest, 'utf8')).toBe(JSON.stringify(manifestFixture));
+    expect((await metadataStore().transfer('secure', uuid)).manifestJson).toBe(JSON.stringify(manifestFixture));
     expect(await readdir(paths(root, uuid).staging)).toEqual([]);
   });
 
@@ -508,7 +508,7 @@ describe('Secure Transfer storage', () => {
     await manager.delete(uuid, authorization, name);
     await writing;
     expect(await manager.reader.listFiles(uuid)).toEqual([]);
-    expect(storage.budget.used).toBe(accessSize + manifestSize);
+    expect(storage.budget.used).toBe(manifestBytes);
   });
 
   it('enforces file counts and transfer byte limits without leaking space', async () => {
@@ -518,7 +518,7 @@ describe('Secure Transfer storage', () => {
     transfer.count = 1;
     transfer.bytes = 1024 ** 3;
     await expect(upload(Readable.from([Buffer.alloc(41)]))).rejects.toMatchObject({ status: 413 });
-    expect(storage.budget.used).toBe(accessSize + manifestSize);
+    expect(storage.budget.used).toBe(manifestBytes);
     expect(await readdir(transfer.staging)).toEqual([]);
   });
 
@@ -536,12 +536,14 @@ describe('Secure Transfer storage', () => {
   });
 
   it.each(['private data', '{"private":"data"}'])('keeps invalid stored metadata out of errors (%s)', async data => {
-    const layout = paths(root, uuid);
-    await writeFile(layout.manifest, data);
+    withDatabase(db => db.prepare('UPDATE transfers SET manifest_json = ? WHERE uuid = ?').run(data, uuid));
     await expect(service.manifest(uuid)).rejects.toMatchObject({ status: 404, message: 'Not Found' });
     await expect(service.publishManifest(uuid, authorization, manifestFixture)).rejects.toMatchObject({ status: 404 });
-    expect(await readFile(layout.manifest, 'utf8')).toBe(data);
-    await writeFile(layout.record, data);
+    expect((await metadataStore().transfer('secure', uuid)).manifestJson).toBe(data);
+    withDatabase(db => {
+      db.exec('PRAGMA ignore_check_constraints = ON');
+      db.prepare('UPDATE transfers SET token_digest = ? WHERE uuid = ?').run(data, uuid);
+    });
     await expect(manager.reader.listFiles(uuid)).rejects.toMatchObject({ status: 404, message: 'Not Found' });
   });
 
@@ -549,10 +551,15 @@ describe('Secure Transfer storage', () => {
     const layout = paths(root, uuid);
     const outside = join(base, 'outside');
     await mkdir(outside);
-    await link(layout.record, join(layout.directory, name));
+    await upload(Readable.from([Buffer.alloc(50)]));
+    const { uuid: id } = await metadataStore().available('secure', uuid, name);
+    await rm(join(layout.directory, id));
+    const source = join(base, 'hard-link-source');
+    await writeFile(source, Buffer.alloc(50));
+    await link(source, join(layout.directory, id));
     await expect(manager.reader.download(uuid, name)).rejects.toMatchObject({ status: 404 });
-    await rm(join(layout.directory, name));
-    await writeFile(layout.record, 'invalid metadata');
+    await rm(join(layout.directory, id));
+    withDatabase(db => db.prepare('UPDATE transfers SET token_digest = ? WHERE uuid = ?').run('a'.repeat(64), uuid));
     await expect(upload(Readable.from([Buffer.alloc(42)]))).rejects.toMatchObject({ status: 404 });
     await rename(root, join(base, 'original'));
     await mkdir(join(outside, basename(layout.directory)));

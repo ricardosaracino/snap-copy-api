@@ -1,14 +1,17 @@
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter, once } from 'node:events';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import sharp from 'sharp';
+import { testStore } from '../../test/database.js';
 import { encode, groupId } from '../../test/groups.js';
+import { createTestDirectory, removeTestDirectory } from '../../test/temp-directory.js';
 import { ThumbnailService } from '../thumbnail/thumbnail.service.js';
 import { VideoFrameService } from '../thumbnail/video-frame.service.js';
 import { TransferService } from '../transfer/transfer.service.js';
+
+const metadataStore = testStore();
 
 describe('upload and preview coordination', () => {
   let root: string;
@@ -18,21 +21,21 @@ describe('upload and preview coordination', () => {
   let auth: string;
   const filename = 'photo.png';
   const slug = encode(filename);
-  let path: string;
+  async function originalPath() {
+    return join(root, uuid, (await metadataStore().available('standard', uuid, slug)).uuid);
+  }
 
   beforeEach(async () => {
-    root = await mkdtemp(join(tmpdir(), 'snap-copy-upload-service-'));
+    root = await createTestDirectory('upload-service');
     const config = new ConfigService({ UPLOAD_DIR: root });
     thumbnails = new ThumbnailService(new VideoFrameService(config));
-    uploads = new TransferService(config).standard;
+    uploads = new TransferService(config, metadataStore()).standard;
     auth = 'Bearer ' + (await uploads.create(uuid)).writeToken;
-    path = join(root, encode(uuid), slug);
   });
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    expect(dirname(root)).toBe(resolve(tmpdir()));
-    await rm(root, { recursive: true, force: true });
+    await removeTestDirectory(root);
   });
 
   function png(background: string) {
@@ -83,7 +86,7 @@ describe('upload and preview coordination', () => {
       return null;
     });
     await expect(upload(await png('blue'))).rejects.toMatchObject({ status: 404 });
-    expect(contents.equals(await readFile(path))).toBe(true);
+    expect(contents.equals(await readFile(await originalPath()))).toBe(true);
     expect(preview.equals(await readPreview())).toBe(true);
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
   });
@@ -95,8 +98,8 @@ describe('upload and preview coordination', () => {
       upload(first),
       upload(contents),
     ]);
-    expect(contents.equals(await readFile(path))).toBe(true);
-    const previews = await thumbnails.render(path);
+    expect(contents.equals(await readFile(await originalPath()))).toBe(true);
+    const previews = await thumbnails.render(await originalPath());
     for (const variant of ['small', 'large'] as const) {
       expect(previews![variant].equals(await readPreview(variant))).toBe(true);
     }
@@ -119,7 +122,7 @@ describe('upload and preview coordination', () => {
     const deleting = uploads.delete(uuid, auth, slug);
     rendering.emit('resume');
     await Promise.all([uploading, deleting]);
-    await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readdir(join(root, uuid))).toEqual([]);
     expect(await uploads.reader.listFiles(uuid)).toEqual([]);
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
   });
@@ -135,12 +138,12 @@ describe('upload and preview coordination', () => {
     await expect(
       upload(await png('blue')),
     ).rejects.toBe(failure);
-    expect(contents.equals(await readFile(path))).toBe(true);
+    expect(contents.equals(await readFile(await originalPath()))).toBe(true);
     expect(await uploads.reader.listFiles(uuid)).toEqual(oldListing);
     expect(oldThumbnail.equals(await readPreview())).toBe(true);
     expect(oldLargeThumbnail.equals(await readPreview('large'))).toBe(true);
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
     await uploads.delete(uuid, auth, slug);
-    await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readdir(join(root, uuid))).toEqual([]);
   });
 });

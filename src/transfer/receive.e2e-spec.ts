@@ -1,17 +1,16 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, realpath, rm, utimes } from 'node:fs/promises';
-import { request as httpRequest, type Server } from 'node:http';
-import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import type { Server } from 'node:http';
 import request from 'supertest';
-import { createTestApp } from '../../test/create-test-app.js';
+import { closeTestApp, createTransferTestApp, type TestSettings } from '../../test/create-test-app.js';
+import { expireFile, storedAccess } from '../../test/database.js';
 import { manifestFixture } from '../../test/manifest.js';
+import { endMultipart, filePart, openUpload } from '../../test/multipart.js';
+import { receiveFilename, startReceiving, uploadToReceiver } from '../../test/receive.js';
+import { createTestDirectory } from '../../test/temp-directory.js';
 import { ThumbnailService } from '../thumbnail/thumbnail.service.js';
 import { TransferService } from './transfer.service.js';
-
-const temp = await realpath(tmpdir());
 
 describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
   const prefix = mode === 'secure' ? '/secure' : '';
@@ -25,25 +24,17 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
   let uuid: string;
 
   beforeEach(async () => {
-    root = await mkdtemp(join(temp, 'snap-copy-receive-'));
+    root = await createTestDirectory('receive');
   });
 
   afterEach(async () => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
-    await app?.close();
-    expect(dirname(root)).toBe(temp);
-    expect(basename(root)).toMatch(/^snap-copy-receive-/);
-    await rm(root, { recursive: true, force: true });
+    await closeTestApp(app, root);
   });
 
-  async function init(settings: Partial<Parameters<typeof createTestApp>[0]> = {}) {
-    app = await createTestApp({
-      UPLOAD_DIR: join(root, 'standard'),
-      SECURE_UPLOAD_DIR: join(root, 'secure'),
-      ...settings,
-    });
-    await app.listen(0, '127.0.0.1');
+  async function init(settings: Partial<TestSettings> = {}) {
+    app = await createTransferTestApp(root, settings);
     server = app.getHttpServer();
   }
 
@@ -56,24 +47,15 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
   }
 
   async function create() {
-    const { body } = await request(server).post(receive).send({ mode })
-      .expect('Cache-Control', 'no-store').expect('X-Content-Type-Options', 'nosniff').expect(201);
+    const body = await startReceiving(server, mode);
     uuid = body.uuid;
     writer = body.writeToken;
     url = receive + '/' + uuid;
-    expect(Object.keys(body).sort()).toEqual(['expiresAt', 'serverTime', 'uuid', 'writeToken']);
-    expect(writer).toMatch(/^[a-zA-Z0-9_-]{43}$/);
-    expect(Date.parse(body.expiresAt)).toBeGreaterThan(Date.parse(body.serverTime));
     return body;
   }
 
-  function filename() {
-    return prefix ? randomBytes(48).toString('base64url') : randomUUID() + '.txt';
-  }
-
   function upload(token = writer) {
-    return request(server).post(prefix + '/upload/' + uuid)
-      .auth(token, { type: 'bearer' }).attach('file', randomBytes(80), filename());
+    return uploadToReceiver(server, prefix, uuid, token);
   }
 
   it('rejects invalid receive requests without exposing their contents', async () => {
@@ -110,7 +92,8 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
     await init({ MAX_ACTIVE_TRANSFERS: 1 });
     const created = await create();
     const manager = app.get(TransferService)[mode];
-    expect(manager.storage.budget.used).toBeGreaterThan(0);
+    expect(manager.storage.budget.used).toBe(0);
+    expect((await storedAccess(app, uuid, mode)).receiveId).toBe(uuid);
     expect(Date.parse(created.expiresAt) - Date.parse(created.serverTime)).toBeLessThanOrEqual(600000);
     await request(server).post(receive).send({ mode: other }).expect(503);
     await request(server).put(prefix + '/transfer/' + randomUUID()).expect(503);
@@ -217,22 +200,14 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
     const render = vi.spyOn(app.get(ThumbnailService), 'render');
     const store = app.get(TransferService)[mode].storage;
     const initial = store.budget.used;
-    const client = httpRequest((await app.getUrl()) + prefix + '/upload/' + uuid, {
-      method: 'POST',
-      headers: {
-        'Authorization': 'Bearer ' + writer,
-        'Connection': 'close',
-        'Content-Type': 'multipart/form-data; boundary=boundary',
-      },
-    });
+    const client = openUpload((await app.getUrl()) + prefix + '/upload/' + uuid, 'Bearer ' + writer);
     try {
       const reply = once(client, 'response');
-      client.write('--boundary\r\nContent-Disposition: form-data; name="file"; filename="' +
-        filename() + '"\r\nContent-Type: application/octet-stream\r\n\r\n');
+      client.write(filePart(receiveFilename(prefix)));
       client.write(Buffer.alloc(256 * 1024));
       await vi.waitFor(() => expect(store.budget.used).toBeGreaterThan(initial));
       await stop().expect(200, { readable: false });
-      client.end('\r\n--boundary--\r\n');
+      client.end(endMultipart);
       const [response] = await reply;
       response.resume();
       expect(response.statusCode).toBe(401);
@@ -256,23 +231,31 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
     const before = (await status().expect(200)).body;
     expect(before.readable).toBe(true);
     const manager = app.get(TransferService)[mode];
-    const directory = manager.storage.transfers.get(uuid)!.directory;
-    const expired = new Date(Date.now() - manager.storage.retention - 1000);
-    await utimes(join(directory, body.slug), expired, expired);
+    const { metadata } = manager.storage;
+    const file = await metadata.available(mode, uuid, body.slug);
+    expireFile(file.id, Date.now());
     await manager.cleanup();
     const after = (await status().expect(200)).body;
     expect(after.readable).toBe(false);
     await upload().expect(200);
   });
 
+  it('fails closed on status and stop if SQLite is unavailable', async () => {
+    await init();
+    await create();
+    await app.get(TransferService)[mode].storage.metadata.onApplicationShutdown();
+    await status().expect(503);
+    await stop().expect(503);
+    await request(server).post(receive).send({ mode }).expect(503);
+  });
+
   it('persists the link and restores files read-only after restart', async () => {
     await init();
     await create();
     await upload().expect(200);
-    const path = app.get(TransferService)[mode].storage.transfers.get(uuid)!.record;
-    const data = await readFile(path, 'utf8');
-    expect(JSON.parse(data).receiveId).toBe(uuid);
-    expect(data).not.toContain(writer);
+    const data = await storedAccess(app, uuid, mode);
+    expect(data.receiveId).toBe(uuid);
+    expect(JSON.stringify(data)).not.toContain(writer);
     await app.close();
     await init();
     await status().expect(404);

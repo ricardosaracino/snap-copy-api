@@ -1,24 +1,30 @@
 import { ConflictException, Logger, NotFoundException } from '@nestjs/common';
-import { lstat, readdir, rename, rm, unlink } from 'node:fs/promises';
+import { mkdir, readdir, rename, rmdir, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   directoryExists,
+  ensureDirectory,
+  fileSystemCode,
   forEachConcurrent,
   ignoreMissing,
+  PRIVATE_DIRECTORY_MODE,
   removeDirectory,
   requireDirectory,
 } from '../common/file-system.js';
-import { decodeStorageName, groupId } from '../common/storage-name.js';
+import { groupId } from '../common/storage-name.js';
 import { walkStorage } from '../common/storage-tree.js';
-import { createTransfer, readAccess, type StoredAccess } from '../common/transfer-access.js';
+import { type AccessRecord, createGrant } from '../common/transfer-access.js';
 import { CLEANUP_BATCH_SIZE } from '../common/upload-cleanup.js';
 import { TransferTooLargeException } from '../common/upload-errors.js';
-import { retentionStartMs } from '../common/upload-retention.js';
+import type { FileMetadataStore, FileRecord } from './file-metadata.store.js';
 import type { StagedUpload } from './staged-upload.js';
 import type { TransferLimits } from './transfer-limits.js';
-import { paths, type TransferPaths } from './transfer-paths.js';
+import { paths, previewDirectory, stagingDirectory, type TransferPaths } from './transfer-paths.js';
+import type { TransferMode } from './transfer-routes.js';
 
 export const TRANSFER_CONCURRENCY = 4;
+
+const SCAN_BATCH_SIZE = CLEANUP_BATCH_SIZE / TRANSFER_CONCURRENCY;
 
 export interface ReceiveAccess {
   id: string;
@@ -33,13 +39,29 @@ export interface ReceiveAccess {
   close(): void;
 }
 
-export interface Transfer extends TransferPaths, StoredAccess {
+export interface Transfer extends TransferPaths, AccessRecord {
+  uuid: string;
   receive?: ReceiveAccess;
   manifestReservation: number;
   bytes: number;
   count: number;
   pending: Map<StagedUpload, string>;
   removedPath?: string;
+}
+
+// A stopped Reverse Copy transfer can be removed once no upload is still publishing.
+export function canRemoveTransfer(transfer: Transfer) {
+
+  if (transfer.removedPath) {
+    return true;
+  }
+
+  return Boolean(
+    transfer.receiveId &&
+    !transfer.count &&
+    !transfer.pending.size &&
+    !transfer.receive?.writable(),
+  );
 }
 
 async function cancelStages(stages: Iterable<StagedUpload>) {
@@ -56,14 +78,13 @@ async function cancelStages(stages: Iterable<StagedUpload>) {
 }
 
 // Count file lengths, including unrecognized files, without traversing links.
-async function measureTree(
+async function treeBytes(
   root: string,
   skip?: (path: string) => boolean,
-  batchSize = CLEANUP_BATCH_SIZE / TRANSFER_CONCURRENCY,
+  batchSize = SCAN_BATCH_SIZE,
 ) {
 
   let bytes = 0;
-  let count = 0;
 
   await walkStorage(root, {
     batchSize,
@@ -72,12 +93,11 @@ async function measureTree(
 
       if (info.isFile()) {
         bytes += info.size;
-        count++;
       }
     },
   });
 
-  return { bytes, count };
+  return bytes;
 }
 
 export class TransferStorage {
@@ -88,9 +108,16 @@ export class TransferStorage {
 
   private readonly discarded = new Map<string, { bytes: number; directory: boolean }>();
 
+  private readonly pendingRemovals = new Map<string, TransferPaths>();
+
   private unownedBytes = 0;
 
+  // Startup discovers any paths outside the index. Normal sweeps never list clean roots.
+  hasUnowned = true;
+
   constructor(
+    readonly metadata: FileMetadataStore,
+    readonly mode: TransferMode,
     readonly root: string,
     readonly limits: TransferLimits,
     readonly manifestBytes = 0,
@@ -109,7 +136,7 @@ export class TransferStorage {
 
   async restoreAll() {
 
-    const incoming = join(this.root, '.incoming');
+    const incoming = join(this.root, stagingDirectory);
 
     if (await directoryExists(incoming)) {
       await forEachConcurrent(
@@ -124,43 +151,11 @@ export class TransferStorage {
       );
     }
 
-    const entries = await readdir(this.root, { withFileTypes: true }).catch(ignoreMissing);
+    const groups = await this.metadata.groups(this.mode);
 
     await forEachConcurrent(
-      entries ?? [],
-      async (entry) => {
-
-        if (!entry.isDirectory() || entry.isSymbolicLink()) {
-          return;
-        }
-
-        const abandoned = /^\.(?:creating|removed)-(.+)$/.exec(entry.name);
-
-        if (abandoned && groupId.safeParse(abandoned[1]).success) {
-          await this.discard(join(this.root, entry.name), undefined, true);
-
-          return;
-        }
-
-        const revoked = entry.name.startsWith('.removed-');
-
-        const uuid = decodeStorageName(revoked ? entry.name.slice('.removed-'.length) : entry.name);
-
-        if (!uuid || !groupId.safeParse(uuid).success || uuid !== uuid.toLowerCase()) {
-          return;
-        }
-
-        if (revoked) {
-          const layout = paths(this.root, uuid);
-
-          // A restart can interrupt removal after revocation but before preview cleanup.
-          if (!(await directoryExists(layout.directory))) {
-            await this.discard(layout.thumbs, undefined, true);
-            await this.discard(join(this.root, entry.name), undefined, true);
-          }
-
-          return;
-        }
+      groups,
+      async (uuid) => {
 
         try {
 
@@ -177,30 +172,59 @@ export class TransferStorage {
       },
       TRANSFER_CONCURRENCY,
     );
+
+    await this.finishRemovals();
+  }
+
+  private async discardRevoked(uuid: string, layout: TransferPaths) {
+
+    await this.discard(layout.thumbs, undefined, true);
+
+    await this.discard(this.revokedPath(layout.directory), undefined, true);
+
+    this.pendingRemovals.set(uuid, layout);
+  }
+
+  private async finishRemovals() {
+
+    // Keep the metadata and reserve the transfer UUID until both directory removals succeed.
+    for (const [uuid, layout] of this.pendingRemovals) {
+      if (
+        !this.discarded.has(layout.thumbs) &&
+        !this.discarded.has(this.revokedPath(layout.directory))
+      ) {
+        await this.metadata.clear(this.mode, uuid);
+        this.pendingRemovals.delete(uuid);
+      }
+    }
   }
 
   private async restore(uuid: string) {
 
     const layout = paths(this.root, uuid);
 
-    const record = await readAccess(layout.record);
+    // A restart can interrupt deletion between directory revocation and the database delete.
+    if (!(await directoryExists(layout.directory))) {
+      await this.discardRevoked(uuid, layout);
+
+      return;
+    }
+
+    const record = await this.metadata.transfer(this.mode, uuid);
+
+    const files = await this.metadata.files(this.mode, uuid);
 
     const now = Date.now();
 
-    const expired =
-      record.expiresAt <= now &&
-      retentionStartMs(await lstat(layout.directory)) <= now - this.retention;
+    const expired = record.expiresAt <= now && files.every((file) => file.expiresAt <= now);
 
-    // Restart ends receive access. Only groups with originals still need a transfer slot.
-    const usage = expired ? undefined : await this.measure(layout);
+    const usage = expired ? undefined : await this.measure(layout, record.manifestJson, files);
 
     if (!usage || (record.receiveId && !usage.count)) {
       try {
 
-        const removed = await this.revoke(layout.directory);
-
-        await this.discard(layout.thumbs, undefined, true);
-        await this.discard(removed, undefined, true);
+        await this.revoke(layout.directory);
+        await this.discardRevoked(uuid, layout);
 
         return;
 
@@ -215,11 +239,11 @@ export class TransferStorage {
       }
     }
 
-    const restored = usage ?? (await this.measure(layout));
+    const restored = usage ?? (await this.measure(layout, record.manifestJson, files));
 
     this.limits.acquireTransfer(true);
 
-    this.budget.used += restored.bytes + record.accessBytes;
+    this.budget.used += restored.bytes;
     this.budget.reserved += restored.manifestReservation;
 
     this.register(uuid, layout, record, restored);
@@ -229,7 +253,10 @@ export class TransferStorage {
 
     await requireDirectory(transfer.directory);
 
-    const { bytes, count, manifestReservation } = await this.measure(transfer);
+    const { bytes, count, manifestReservation } = await this.measure(
+      transfer,
+      transfer.manifestJson,
+    );
 
     this.budget.used += bytes - transfer.bytes;
     this.budget.reserved += manifestReservation - transfer.manifestReservation;
@@ -239,50 +266,141 @@ export class TransferStorage {
     transfer.count = count;
   }
 
-  private async measure(layout: TransferPaths) {
+  private async measure(layout: TransferPaths, manifest: string | null, files?: FileRecord[]) {
 
-    // The directory scan already tells us whether a manifest needs a separate size check.
-    let hasManifest = false;
+    let bytes = manifest === null ? 0 : Buffer.byteLength(manifest);
+    let count = 0;
 
-    const originals = await measureTree(layout.directory, (path) => {
+    const manifestReservation = manifest === null ? this.manifestBytes : 0;
 
-      if (path === layout.manifest) {
-        hasManifest = true;
+    const missing = new Map(files?.map((file) => [file.uuid, file]));
 
-        return true;
-      }
+    const indexed = new Set(missing.keys());
 
-      return path === layout.record;
+    const orphans: string[] = [];
+
+    const stalePreviews: string[] = [];
+
+    await walkStorage(layout.directory, {
+      batchSize: SCAN_BATCH_SIZE,
+      skip: (path) => this.discarded.has(path),
+      visit: (path, info) => {
+
+        if (!info.isFile()) {
+          return;
+        }
+
+        if (files && dirname(path) === layout.directory) {
+          const id = basename(path);
+
+          const row = missing.get(id);
+
+          if (!row && groupId.safeParse(id).success) {
+            // A crash can leave a published or replaced UUID without a row.
+            orphans.push(path);
+
+            return;
+          }
+
+          missing.delete(id);
+
+          if (row?.size !== info.size) {
+            this.logger.warn('Untracked or mismatched original in transfer storage');
+          }
+        }
+
+        bytes += info.size;
+
+        count++;
+      },
     });
 
-    const manifest = hasManifest ? await lstat(layout.manifest).catch(ignoreMissing) : undefined;
+    // Discard charges failed removals separately until a retry succeeds.
+    for (const path of orphans) {
+      await this.discard(path);
+    }
+
+    for (const file of missing.values()) {
+      await removeDirectory(join(layout.thumbs, file.uuid));
+      await this.metadata.remove(file.id);
+    }
+
+    const skipPreview = (path: string) => {
+
+      if (files && dirname(path) === layout.thumbs) {
+        const id = basename(path);
+
+        if (!indexed.has(id) && groupId.safeParse(id).success) {
+          stalePreviews.push(path);
+
+          return true;
+        }
+      }
+
+      return this.discarded.has(path);
+    };
 
     const previews = (await directoryExists(layout.thumbs))
-      ? (await measureTree(layout.thumbs)).bytes
+      ? await treeBytes(layout.thumbs, skipPreview)
       : 0;
 
-    return {
-      bytes: originals.bytes + previews + (manifest?.isFile() ? manifest.size : 0),
-      manifestReservation: manifest ? 0 : this.manifestBytes,
-      count: originals.count,
-    };
+    for (const folder of stalePreviews) {
+      await this.discard(folder, undefined, true);
+    }
+
+    return { bytes: bytes + previews, manifestReservation, count };
   }
 
-  // Only scan outside registered groups when no upload is streaming into staging.
-  async recountUnowned() {
-
-    if (!(await directoryExists(this.root))) {
-      return;
-    }
+  // Skip the same managed paths during accounting and sweeping, including pending retries.
+  ownedPaths() {
 
     const owned = new Set(this.discarded.keys());
 
     for (const transfer of this.transfers.values()) {
       owned.add(transfer.removedPath ?? transfer.directory);
       owned.add(transfer.thumbs);
+
+      for (const stage of transfer.pending.keys()) {
+        owned.add(stage.path);
+      }
     }
 
-    const { bytes } = await measureTree(this.root, (path) => owned.has(path), CLEANUP_BATCH_SIZE);
+    return owned;
+  }
+
+  // Only scan outside registered groups when no upload is streaming into staging.
+  async recountUnowned() {
+
+    if (!(await directoryExists(this.root))) {
+      this.hasUnowned = false;
+
+      return;
+    }
+
+    const owned = this.ownedPaths();
+
+    const incoming = join(this.root, stagingDirectory);
+
+    const thumbs = join(this.root, previewDirectory);
+
+    let found = false;
+
+    const skip = (path: string) => {
+
+      if (owned.has(path)) {
+        return true;
+      }
+
+      if (path !== incoming && path !== thumbs) {
+        found = true;
+      }
+
+      return false;
+    };
+
+    const bytes = await treeBytes(this.root, skip, CLEANUP_BATCH_SIZE);
+
+    this.hasUnowned = found;
 
     this.budget.used += bytes - this.unownedBytes;
 
@@ -292,12 +410,13 @@ export class TransferStorage {
   private register(
     uuid: string,
     layout: TransferPaths,
-    record: StoredAccess,
+    record: AccessRecord,
     usage: Pick<Transfer, 'manifestReservation' | 'bytes' | 'count'>,
     receive?: ReceiveAccess,
   ) {
 
     this.transfers.set(uuid, {
+      uuid,
       ...layout,
       ...record,
       ...usage,
@@ -310,11 +429,7 @@ export class TransferStorage {
 
     const layout = paths(this.root, uuid);
 
-    if (
-      this.transfers.has(uuid) ||
-      this.discarded.has(layout.thumbs) ||
-      this.discarded.has(this.revokedPath(layout.directory))
-    ) {
+    if (this.transfers.has(uuid) || this.pendingRemovals.has(uuid)) {
       throw new ConflictException();
     }
 
@@ -322,17 +437,57 @@ export class TransferStorage {
       throw new TransferTooLargeException();
     }
 
+    const { token, digest } = createGrant();
+
     this.limits.acquireTransfer();
 
     try {
 
-      const { record, response } = await createTransfer(this, layout.directory, receive?.id);
+      await ensureDirectory(this.root);
+      this.budget.reserve(0, this.manifestBytes);
+
+      try {
+
+        await mkdir(layout.directory, { mode: PRIVATE_DIRECTORY_MODE });
+
+      } catch (error) {
+
+        this.budget.reserved -= this.manifestBytes;
+
+        if (fileSystemCode(error) === 'EEXIST') {
+          throw new ConflictException();
+        }
+
+        throw error;
+      }
+
+      const createdAt = Date.now();
+
+      const record = {
+        digest,
+        createdAt,
+        expiresAt: createdAt + this.retention,
+        receiveId: receive?.id,
+        manifestJson: null,
+      };
+
+      try {
+
+        await this.metadata.create(this.mode, uuid, record);
+
+      } catch (error) {
+
+        this.budget.reserved -= this.manifestBytes;
+        await rmdir(layout.directory).catch(ignoreMissing);
+
+        throw error;
+      }
 
       const usage = { manifestReservation: this.manifestBytes, bytes: 0, count: 0 };
 
       this.register(uuid, layout, record, usage, receive);
 
-      return response;
+      return { expiresAt: new Date(record.expiresAt).toISOString(), writeToken: token };
 
     } catch (error) {
 
@@ -386,7 +541,7 @@ export class TransferStorage {
 
       await requireDirectory(dirname(path));
 
-      const { bytes } = await measureTree(path);
+      const bytes = await treeBytes(path);
 
       this.discarded.set(path, { bytes, directory });
       this.budget.used += bytes;
@@ -406,9 +561,13 @@ export class TransferStorage {
         this.logger.error('Unable to remove discarded upload');
       }
     }
+
+    await this.finishRemovals();
   }
 
-  async remove(uuid: string, transfer: Transfer) {
+  async remove(transfer: Transfer) {
+
+    const { uuid } = transfer;
 
     await cancelStages(transfer.pending.keys());
 
@@ -420,21 +579,18 @@ export class TransferStorage {
       transfer.receive?.close();
     }
 
-    await this.removeDirectories(transfer.thumbs, transfer.removedPath);
+    await removeDirectory(transfer.thumbs);
+
+    await removeDirectory(transfer.removedPath);
+
+    await this.metadata.clear(this.mode, uuid);
 
     this.transfers.delete(uuid);
 
-    this.budget.used -= transfer.bytes + transfer.accessBytes;
+    this.budget.used -= transfer.bytes;
     this.budget.reserved -= transfer.manifestReservation;
 
     this.limits.releaseTransfer();
-  }
-
-  private async removeDirectories(thumbs: string, removed: string) {
-
-    await removeDirectory(thumbs);
-
-    await rm(removed, { recursive: true, force: true });
   }
 
   private revokedPath(directory: string) {

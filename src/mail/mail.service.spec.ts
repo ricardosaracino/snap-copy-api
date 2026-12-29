@@ -6,7 +6,7 @@ import { inspect } from 'node:util';
 import { MailService } from './mail.service.js';
 
 describe('MailService', () => {
-  let module: TestingModule;
+  let module: TestingModule | undefined;
   let service: MailService;
   const send = vi.fn<MailtrapClient['send']>();
   const log = vi.fn();
@@ -43,6 +43,7 @@ describe('MailService', () => {
 
   afterEach(async () => {
     await module?.close();
+    module = undefined;
     vi.restoreAllMocks();
   });
 
@@ -105,16 +106,16 @@ describe('MailService', () => {
     ]);
   });
 
-  it('does not report success when Mailtrap does not confirm acceptance', async () => {
-    send.mockResolvedValueOnce({
-      success: false,
-      errors: ['private provider detail'],
-    } as unknown as SendResponse);
+  it.each([null, {}, { success: 'true' }, { success: false, errors: ['private provider detail'] }])(
+    'rejects unconfirmed Mailtrap acceptance %j',
+    async response => {
+      send.mockResolvedValueOnce(response as unknown as SendResponse);
 
-    await expect(service.sendSupportEmail(input)).rejects.toThrow(BadGatewayException);
-    expect(send).toHaveBeenCalledTimes(1);
-    expect(log.mock.calls).toEqual([
-      ['Support email delivery failed', { code: undefined }],
-    ]);
-  });
+      await expect(service.sendSupportEmail(input)).rejects.toThrow(BadGatewayException);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(log.mock.calls).toEqual([
+        ['Support email delivery failed', { code: undefined }],
+      ]);
+    },
+  );
 });

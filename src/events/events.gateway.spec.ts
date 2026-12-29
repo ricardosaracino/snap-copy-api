@@ -45,6 +45,20 @@ describe('EventsGateway', () => {
     events.message(client, { v: 1, type: 'subscribe', sub, ticket });
   }
 
+  it('expires an unused ticket without ending the receive session', async () => {
+    events.handleDisconnect(client);
+    const { ticket, expiresAt } = await events.issue('standard', scope.id, 'Bearer mock');
+    expect(Date.parse(expiresAt)).toBe(Date.now() + 30_000);
+    vi.advanceTimersByTime(30_000);
+    expect(vi.getTimerCount()).toBe(0);
+
+    events.handleConnection(client);
+    events.message(client, { v: 1, type: 'subscribe', sub: 'client', ticket });
+    expect(JSON.parse(send.mock.lastCall![0])).toMatchObject({ type: 'error', code: 'DENIED' });
+    await subscribe();
+    expect(JSON.parse(send.mock.lastCall![0])).toMatchObject({ type: 'subscribed', sub: 'client' });
+  });
+
   it('coalesces changes outside publication and ignores unrelated or disconnected clients', async () => {
     await subscribe();
     scope.revision++;
@@ -63,6 +77,17 @@ describe('EventsGateway', () => {
     events.handleDisconnect(client);
     vi.advanceTimersByTime(1);
     expect(send).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('removes only its own heartbeat listener and deadline on disconnect', async () => {
+    const otherListener = vi.fn();
+    client.on('pong', otherListener);
+    await subscribe();
+    vi.advanceTimersByTime(25_000);
+    expect(ping).toHaveBeenCalledOnce();
+    events.handleDisconnect(client);
+    expect(client.listeners('pong')).toEqual([otherListener]);
     expect(vi.getTimerCount()).toBe(0);
   });
 
