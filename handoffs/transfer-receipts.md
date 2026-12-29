@@ -4,9 +4,9 @@
 
 Record opt-in delivery evidence without identifying a recipient.
 
-Requires revision-bound delivery claims and private sender status.
+Requires SQLite WAL recovery checks, revision-bound delivery claims and private sender status.
 
-Related handoffs — [Shared WebSockets](websockets.md)
+Related handoffs — [SQLite WAL](sqlite-wal.md) · [Shared WebSockets](websockets.md)
 
 ## Integration points
 

@@ -527,6 +527,8 @@ The API stores and returns every nonempty `thumbnail` byte for byte. There is no
 
 ## Storage and cleanup
 
+See the [SQLite WAL handoff](handoffs/sqlite-wal.md) for proposed receipt and burn storage. The current API uses filesystem storage.
+
 ### Standard transfers
 
 The app uses canonical, unpadded Base64URL to encode UTF-8 folder and file names. `slug` encodes the whole original filename, including its extension.
