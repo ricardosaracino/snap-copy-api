@@ -11,7 +11,7 @@ NestJS owns grants, validation, limits and event publication. Keep every existin
 | [Shared WebSockets](websockets.md)            | Push reliable invalidations to all clients through one NestJS gateway.   | WS   |
 | [Reverse Copy](reverse-copy.md)               | Reserve a waiting receiver without handing it the sender grant.          | RC   |
 | [Live gallery](live-gallery.md)               | Give every published file a stable revision for live reconciliation.     | LG   |
-| [SQLite WAL](sqlite-wal.md)                   | Move transfer access and file deadlines into SQLite for both modes.      | DB   |
+| [SQLite WAL](sqlite-wal.md)                   | Use file UUIDs for storage and requests. Persist access and expiry.      | DB   |
 | [Secure manifest](secure-manifest.md)         | Store the client-supplied manifest on the Secure transfer row.           | DB   |
 | [Transfer receipts](transfer-receipts.md)     | Record opt-in delivery evidence without identifying a recipient.         | TR   |
 | [Burn after download](burn-after-download.md) | Make a consumed revision inaccessible before acknowledging deletion.     | BA   |

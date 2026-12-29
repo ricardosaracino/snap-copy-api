@@ -4,7 +4,7 @@
 
 ### Added
 
-- Document the [SQLite WAL](handoffs/sqlite-wal.md) plan for transfer access, file expiry and [Secure manifests](handoffs/secure-manifest.md).
+- Document the [SQLite WAL](handoffs/sqlite-wal.md) plan for transfer access, [file UUIDs](handoffs/sqlite-wal.md#file-uuids), expiry and [Secure manifests](handoffs/secure-manifest.md).
 - Add Reverse Copy for Standard and Secure transfers. Create a transfer with `POST /receive`, use its write token for QR uploads and stop writes without removing published files. Limit write access to ten minutes or the configured retention period, whichever is shorter.
 - Issue single-use tickets for live transfer updates over a shared WebSocket. Forward WebSocket upgrades to `/events` and configure allowed origins before enabling the feature.
 - Document proposed API features and their acceptance tests in the [implementation handoffs](handoffs/README.md).

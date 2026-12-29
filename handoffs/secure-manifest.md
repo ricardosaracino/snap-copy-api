@@ -7,6 +7,11 @@
 still produces the manifest and uses it to unlock the transfer locally. Existing clients send and
 receive the same JSON. This handoff changes storage only.
 
+The [file UUID](sqlite-wal.md#file-uuids) identifies a file for requests and storage. Keep its
+encrypted name in `files.filename` for client-side name, original and preview decryption.
+The manifest remains transfer-scoped. Do not add file UUIDs, filenames or a file list to it.
+The file response changes independently of this manifest contract.
+
 ## What the row contains
 
 Use compact UTF-8 JSON text after validation with the existing
