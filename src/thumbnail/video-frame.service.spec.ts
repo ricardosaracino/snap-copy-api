@@ -277,10 +277,10 @@ describe('VideoFrameService', () => {
     expect(spawn).toHaveBeenCalledTimes(2);
   });
 
-  it('stops extraction on a stream error', async () => {
+  it.each(['stdout', 'stderr'] as const)('stops extraction on a %s stream error', async stream => {
     const result = extractMp4();
     await started(1);
-    children[0].stdout.emit('error', new Error('read error'));
+    children[0][stream].emit('error', new Error('read error'));
     expect(children[0].kill).toHaveBeenCalledWith('SIGKILL');
     children[0].close(undefined, null);
     expect(await result).toBeNull();

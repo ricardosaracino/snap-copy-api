@@ -6,3 +6,5 @@ export const manifestFixture = {
   nonce: 'CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJ',
   wrappedTransferKey: 'BWv69VQUnOmGa3ZGn3Uff4O-tWMJ91Xdmk8rA0uPNmN-Y0E72FVupmNeh0yXWHsw',
 } as const;
+
+export const manifestBytes = Buffer.byteLength(JSON.stringify(manifestFixture));

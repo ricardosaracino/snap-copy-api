@@ -7,8 +7,14 @@ import { secureTransport } from '../common/secure-transport.js';
 import { grantToken } from '../common/transfer-access.js';
 import { transferRoutes } from '../transfer/transfer-routes.js';
 
+export const FRAME_EVENT = 'frame';
+
+export const FRAME_VERSION = 1;
+
+export const MAX_BUFFERED = 64 * 1024;
+
 const envelope = {
-  v: z.literal(1),
+  v: z.literal(FRAME_VERSION),
   sub: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
 };
 
@@ -23,25 +29,21 @@ const frame = z.discriminatedUnion('type', [
 
 export type EventFrame = z.infer<typeof frame>;
 
-export const MAX_BUFFERED = 64 * 1024;
-
 function messageParser(data: unknown) {
+
+  let parsed: EventFrame | undefined;
 
   if (typeof data === 'string') {
     try {
 
-      const parsed = frame.safeParse(JSON.parse(data));
-
-      if (parsed.success) {
-        return { event: 'frame', data: parsed.data };
-      }
+      parsed = frame.safeParse(JSON.parse(data)).data;
 
     } catch {
-      // Do not log the malformed frame or any ticket it might contain.
+      // Treat malformed JSON like an invalid frame without logging the ticket.
     }
   }
 
-  return { event: 'frame', data: null };
+  return { event: FRAME_EVENT, data: parsed ?? null };
 }
 
 export class EventsAdapter extends WsAdapter {

@@ -1,10 +1,13 @@
 import type { INestApplication } from '@nestjs/common';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { mkdir, readdir, readFile, utimes, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import request from 'supertest';
-import { createTestApp } from '../../test/create-test-app.js';
+import { closeTestApp, createTestApp } from '../../test/create-test-app.js';
+import { storedId } from '../../test/database.js';
 import { encode, groupId, otherId, sender, uploadStandard } from '../../test/groups.js';
+import { createTestDirectory } from '../../test/temp-directory.js';
+import { TransferService } from '../transfer/transfer.service.js';
 
 function listItem(slug: string, size: number) {
   return {
@@ -23,7 +26,7 @@ describe('Standard downloads (e2e)', () => {
   let uploadDirectory: string;
 
   beforeEach(async () => {
-    directory = await mkdtemp(join(tmpdir(), 'snap-copy-download-test-'));
+    directory = await createTestDirectory('download-test');
     uploadDirectory = join(directory, 'uploads');
     app = await createTestApp({ UPLOAD_DIR: uploadDirectory, UPLOAD_RETENTION_MINUTES: 15 });
   });
@@ -40,13 +43,14 @@ describe('Standard downloads (e2e)', () => {
     expect(response.body).toEqual({ files: [listItem(slug, size)] });
   }
 
-  it('calculates expiry from the stored publication time and configured retention', async () => {
+  it('keeps the indexed deadline when the modification time changes', async () => {
     const uuid = groupId;
+    const published = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(published);
     const slug = await upload(uuid, 'file.txt', Buffer.from('contents'));
-    const encodedUuid = encode(uuid);
-    const path = join(uploadDirectory, encodedUuid, slug);
+    const path = join(uploadDirectory, uuid, await storedId(app, uuid, slug));
     await utimes(path, new Date(), new Date(Date.now() - 60_000));
-    const { mtimeMs } = await stat(path);
+    vi.restoreAllMocks();
 
     const response = await request(app.getHttpServer())
       .get(`/download/${uuid}`)
@@ -54,30 +58,29 @@ describe('Standard downloads (e2e)', () => {
 
     expect(response.body.files[0]).toEqual({
       ...listItem(slug, 8),
-      expiresAt: new Date(Math.ceil(mtimeMs) + 15 * 60_000).toISOString(),
+      expiresAt: new Date(published + 15 * 60_000).toISOString(),
     });
   });
 
   it('lists regular files belonging to the supplied identifier', async () => {
     const uuid = groupId;
-    const encodedUuid = encode(uuid);
     const slugs = await Promise.all([
       upload(uuid, 'z-last.txt', Buffer.from('last')),
       upload(uuid, 'a-first.txt', Buffer.from('first')),
     ]);
     await upload(otherId, 'other.txt', Buffer.from('other'));
-    await mkdir(join(uploadDirectory, encodedUuid, 'Zm9sZGVy'));
+    await mkdir(join(uploadDirectory, uuid, 'Zm9sZGVy'));
     await writeFile(
-      join(uploadDirectory, encodedUuid, 'legacy.txt'),
+      join(uploadDirectory, uuid, 'legacy.txt'),
       'ignored',
     );
     await writeFile(
-      join(uploadDirectory, encodedUuid, '_w'),
+      join(uploadDirectory, uuid, '_w'),
       'invalid UTF-8 filename',
     );
 
     const response = await request(app.getHttpServer())
-      .get(`/download/${encodeURIComponent(uuid)}`)
+      .get(`/download/${uuid}`)
       .expect(200);
     expect(response.body).toEqual({
       files: expect.arrayContaining([
@@ -96,7 +99,6 @@ describe('Standard downloads (e2e)', () => {
   });
 
   it('distinguishes an empty transfer from a missing transfer', async () => {
-    const encodedUuid = encode(groupId);
     await sender(app, groupId);
     await request(app.getHttpServer())
       .get(`/download/${groupId}`)
@@ -104,7 +106,7 @@ describe('Standard downloads (e2e)', () => {
     await request(app.getHttpServer())
       .get(`/download/${otherId}`)
       .expect(404);
-    expect(await readdir(uploadDirectory)).toEqual([encodedUuid]);
+    expect(await readdir(uploadDirectory)).toEqual([groupId]);
   });
 
   it('streams the original binary bytes with the original attachment name and length', async () => {
@@ -133,7 +135,7 @@ describe('Standard downloads (e2e)', () => {
     const uuid = groupId;
     const originalFilename = 'résumé 📄.txt';
     const contents = Buffer.from('a Unicode document: résumé 📄');
-    const endpoint = `/download/${encodeURIComponent(uuid)}`;
+    const endpoint = `/download/${uuid}`;
     const slug = await upload(
       uuid,
       originalFilename,
@@ -206,10 +208,7 @@ describe('Standard downloads (e2e)', () => {
   });
 
   it('returns 404 for a missing file or an encoded name belonging to a directory', async () => {
-    const encodedUuid = Buffer.from(groupId, 'utf8').toString(
-      'base64url',
-    );
-    await mkdir(join(uploadDirectory, encodedUuid, 'Zm9sZGVy'), {
+    await mkdir(join(uploadDirectory, groupId, 'Zm9sZGVy'), {
       recursive: true,
     });
     await request(app.getHttpServer())
@@ -237,7 +236,6 @@ describe('Standard downloads (e2e)', () => {
     'lists and downloads the same basename for %j while preserving the slug',
     async (name) => {
       const uuid = groupId;
-      const encodedUuid = encode(uuid);
       const slug = encode(name);
       const endpoint = `/download/${uuid}`;
       await sender(app, uuid);
@@ -251,7 +249,9 @@ describe('Standard downloads (e2e)', () => {
         .expect(404);
 
       const contents = Buffer.from('encoded entry contents');
-      await writeFile(join(uploadDirectory, encodedUuid, slug), contents);
+      await app.get(TransferService).standard.upload(uuid, await sender(app, uuid), store =>
+        store(name, 'original', Readable.from([contents])),
+      );
       const listing = await request(app.getHttpServer()).get(endpoint).expect(200);
       expect(listing.body.files).toEqual([
         { ...listItem(slug, contents.length), filename: 'outside.txt' },
@@ -291,8 +291,6 @@ describe('Standard downloads (e2e)', () => {
   );
 
   afterEach(async () => {
-    await app.close();
-    expect(dirname(directory)).toBe(resolve(tmpdir()));
-    await rm(directory, { recursive: true, force: true });
+    await closeTestApp(app, directory);
   });
 });

@@ -1,5 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
-import { decodeStorageBytes, MAX_ENCODED_LENGTH } from '../common/storage-name.js';
+import { decodeSlugBytes, MAX_ENCODED_LENGTH } from '../common/storage-name.js';
 import { FilenameTooLongException } from '../common/upload-errors.js';
 
 const STREAM_HEADER_BYTES = 24;
@@ -20,18 +20,13 @@ export function encryptedFileLimit(fileBytes: number) {
 
 // The UI encodes the nonce and authenticated filename as one unpadded Base64URL slug.
 // It is binary rather than UTF-8 and must never be encoded a second time.
-export function secureName(slug: string): string | undefined {
-
-  return decodeStorageBytes(slug, MIN_ENCRYPTED_NAME_LENGTH) ? slug : undefined;
-}
-
 export function requireSecureName(slug: string) {
 
   if (slug.length > MAX_ENCODED_LENGTH) {
     throw new FilenameTooLongException('Invalid encrypted filename');
   }
 
-  if (!secureName(slug)) {
+  if (!decodeSlugBytes(slug, MIN_ENCRYPTED_NAME_LENGTH)) {
     throw new BadRequestException('Invalid encrypted filename');
   }
 

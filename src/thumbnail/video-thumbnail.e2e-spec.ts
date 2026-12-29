@@ -1,12 +1,13 @@
 import { type INestApplication, Logger } from '@nestjs/common';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import sharp from 'sharp';
 import request from 'supertest';
-import { createTestApp } from '../../test/create-test-app.js';
+import { closeTestApp, createTestApp } from '../../test/create-test-app.js';
 import { encode, groupId, listStandard, sender, uploadStandard } from '../../test/groups.js';
+import { getStandardPreview } from '../../test/preview.js';
+import { createTestDirectory } from '../../test/temp-directory.js';
 import { VideoFrameService } from './video-frame.service.js';
 
 const executable = process.env['FFMPEG_PATH']?.trim() || 'ffmpeg';
@@ -32,15 +33,13 @@ describe('Video thumbnails (e2e)', () => {
   ];
 
   beforeEach(async () => {
-    root = await mkdtemp(join(tmpdir(), 'snap-copy-video-e2e-'));
+    root = await createTestDirectory('video-e2e');
   });
 
   afterEach(async () => {
-    await app?.close();
+    await closeTestApp(app, root);
     app = undefined;
     vi.restoreAllMocks();
-    expect(dirname(root)).toBe(resolve(tmpdir()));
-    await rm(root, { recursive: true, force: true });
   });
 
   async function start(ffmpegPath: string) {
@@ -67,18 +66,7 @@ describe('Video thumbnails (e2e)', () => {
   }
 
   async function preview(url: string, width: number, height: number) {
-    const response = await request(app!.getHttpServer())
-      .get(url)
-      .expect(200)
-      .expect('Content-Type', 'image/webp')
-      .expect('Content-Disposition', 'inline')
-      .expect('Cache-Control', 'no-store');
-    const data = response.body as Buffer;
-    expect(await sharp(data).metadata()).toMatchObject({
-      format: 'webp',
-      width,
-      height,
-    });
+    const data = await getStandardPreview(app!, url, width, height);
     return sharp(data).removeAlpha().raw().toBuffer();
   }
 

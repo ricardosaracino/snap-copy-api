@@ -1,20 +1,19 @@
 import { Logger } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
-import { request as httpRequest, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { readdir, readFile } from 'node:fs/promises';
+import type { Server } from 'node:http';
+import { join } from 'node:path';
 import request from 'supertest';
-import { createTestApp } from '../../test/create-test-app.js';
-import { encode } from '../../test/groups.js';
+import { closeTestApp, createTransferTestApp } from '../../test/create-test-app.js';
+import { storedAccess, storedId, withDatabase } from '../../test/database.js';
 import { manifestFixture } from '../../test/manifest.js';
+import { filePart, openUpload } from '../../test/multipart.js';
+import { createTestDirectory } from '../../test/temp-directory.js';
 import { CleanupService } from '../cleanup.service.js';
 import { TRANSFER_JSON_BYTES } from '../transfer/transfer-limits.js';
 import { paths } from '../transfer/transfer-paths.js';
 
-const temp = await realpath(tmpdir());
 const binary = 'application/octet-stream';
 const hour = 3_600_000;
 
@@ -22,7 +21,6 @@ describe('Secure Transfer HTTP contract', () => {
   let app: NestExpressApplication;
   let root: string;
   let secure: string;
-  let standard: string;
   let server: Server;
   let uuid: string;
   let slug: string;
@@ -34,14 +32,12 @@ describe('Secure Transfer HTTP contract', () => {
   let manifest: string;
 
   async function start() {
-    app = await createTestApp({ UPLOAD_DIR: standard, SECURE_UPLOAD_DIR: secure });
-    await app.listen(0, '127.0.0.1');
+    app = await createTransferTestApp(root);
     server = app.getHttpServer();
   }
 
   beforeEach(async () => {
-    root = await mkdtemp(join(temp, 'snap-copy-secure-http-'));
-    standard = join(root, 'standard');
+    root = await createTestDirectory('secure-http');
     secure = join(root, 'secure');
     uuid = randomUUID();
     slug = randomBytes(56).toString('base64url');
@@ -56,10 +52,7 @@ describe('Secure Transfer HTTP contract', () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    await app?.close();
-    expect(dirname(root)).toBe(temp);
-    expect(basename(root)).toMatch(/^snap-copy-secure-http-/);
-    await rm(root, { recursive: true, force: true });
+    await closeTestApp(app, root);
   });
 
   async function create(id = uuid) {
@@ -85,18 +78,18 @@ describe('Secure Transfer HTTP contract', () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(startTime);
     const auth = await create();
     const layout = paths(secure, uuid);
-    const access = JSON.parse(await readFile(layout.record, 'utf8'));
-    expect(await readdir(layout.directory)).toEqual(['access.json']);
+    const access = await storedAccess(app, uuid, 'secure');
+    expect(await readdir(layout.directory)).toEqual([]);
     await post('Bearer invalid').expect(401);
     await publish(auth, {}).expect(400);
     const original = randomBytes(50);
     const preview = randomBytes(41);
     clock.mockReturnValue(startTime + 10_000);
     await post(auth, original).attach('thumbnail', preview, slug).expect(200);
-    expect(JSON.parse(await readFile(layout.record, 'utf8'))).toEqual({
-      digest: access.digest, expiresAt: startTime + 10_000 + hour,
+    expect(await storedAccess(app, uuid, 'secure')).toEqual({
+      ...access, expiresAt: startTime + 10_000 + hour,
     });
-    expect((await readdir(layout.directory)).sort()).toEqual(['access.json', slug].sort());
+    expect((await readdir(layout.directory)).sort()).toEqual([await storedId(app, uuid, slug, 'secure')]);
     await request(server).get(manifest).expect(404);
 
     await app.close();
@@ -115,8 +108,8 @@ describe('Secure Transfer HTTP contract', () => {
       .expect('Transfer-Expires-At', expiresAt).expect(200, manifestFixture);
     expect(details.headers['x-expires-at']).toBeUndefined();
     await request(server).get(listing).expect(200, before.body);
-    expect(JSON.parse(await readFile(layout.record, 'utf8'))).toEqual({
-      digest: access.digest, expiresAt: renewed,
+    expect(await storedAccess(app, uuid, 'secure')).toEqual({
+      ...access, manifestJson: JSON.stringify(manifestFixture), expiresAt: renewed,
     });
   });
 
@@ -124,8 +117,7 @@ describe('Secure Transfer HTTP contract', () => {
     const startTime = Date.now();
     const clock = vi.spyOn(Date, 'now').mockReturnValue(startTime);
     const auth = await create();
-    const { record } = paths(secure, uuid);
-    const read = async () => JSON.parse(await readFile(record, 'utf8')).expiresAt;
+    const read = async () => (await storedAccess(app, uuid, 'secure')).expiresAt;
     clock.mockReturnValue(startTime + 10_000);
     await request(server).get(manifest).set('Authorization', auth).expect(404);
     await publish(auth, {}).expect(400);
@@ -138,6 +130,29 @@ describe('Secure Transfer HTTP contract', () => {
     const renewed = startTime + 20_000 + hour;
     await publish(auth).expect(204).expect('Transfer-Expires-At', new Date(renewed).toISOString());
     expect(await read()).toBe(renewed);
+  });
+
+  it('rolls back the deadline and retains the reservation on a manifest database failure', async () => {
+    const auth = await create();
+    const original = await storedAccess(app, uuid, 'secure');
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
+    withDatabase(db => db.exec(`
+      CREATE TRIGGER reject_manifest BEFORE UPDATE OF manifest_json ON transfers
+      BEGIN SELECT RAISE(ABORT, 'private manifest failure'); END
+    `));
+    try {
+      const failure = await publish(auth).expect(503);
+      expect(failure.text).not.toContain('private manifest failure');
+      await request(server).get(manifest).expect(404);
+      expect(await storedAccess(app, uuid, 'secure')).toEqual(original);
+    } finally {
+      withDatabase(db => db.exec('DROP TRIGGER reject_manifest'));
+    }
+    await publish(auth).expect(201);
+    await publish(auth).expect(204);
+    expect(await readdir(paths(secure, uuid).directory)).toEqual([]);
+    await request(server).delete(transfer).set('Authorization', auth).expect(204);
+    await expect(storedAccess(app, uuid, 'secure')).rejects.toMatchObject({ status: 404 });
   });
 
   it('accepts the manifest and first file concurrently', async () => {
@@ -153,7 +168,7 @@ describe('Secure Transfer HTTP contract', () => {
     const original = randomBytes(41);
     const preview = randomBytes(101);
     const layout = paths(secure, uuid);
-    const folder = encode(uuid);
+    const folder = uuid;
     expect(layout.directory).toBe(join(secure, folder));
     await request(server).get(manifest).expect(404);
     await publish(auth).expect(201);
@@ -168,15 +183,16 @@ describe('Secure Transfer HTTP contract', () => {
     await request(server).get(listing).expect(200, { files: [] });
     const saved = await post(auth, original).attach('thumbnail', preview, slug).expect(200);
     expect((await readdir(secure)).sort()).toEqual(['.incoming', '.thumbs', folder].sort());
-    expect((await readdir(layout.directory)).sort()).toEqual(['access.json', 'manifest.json', slug].sort());
-    expect(original.equals(await readFile(join(layout.directory, slug)))).toBe(true);
-    expect(preview.equals(await readFile(join(layout.thumbs, slug, 'thumbnail.webp')))).toBe(true);
+    const id = await storedId(app, uuid, slug, 'secure');
+    expect((await readdir(layout.directory)).sort()).toEqual([id]);
+    expect(original.equals(await readFile(join(layout.directory, id)))).toBe(true);
+    expect(preview.equals(await readFile(join(layout.thumbs, id, 'thumbnail.webp')))).toBe(true);
     expect(await readdir(layout.staging)).toEqual([]);
-    const record = await readFile(layout.record, 'utf8');
-    expect(record).not.toContain(auth.slice(7));
-    expect(Object.keys(JSON.parse(record)).sort()).toEqual(['digest', 'expiresAt']);
-    const { mtimeMs } = await stat(join(layout.directory, slug));
-    const expiresAt = new Date(Math.ceil(mtimeMs) + hour).toISOString();
+    const record = await storedAccess(app, uuid, 'secure');
+    expect(JSON.stringify(record)).not.toContain(auth.slice(7));
+    expect(record.digest).toMatch(/^[a-f0-9]{64}$/);
+    const expiresAt = saved.body.expiresAt;
+    expect(Date.parse(expiresAt)).toBeGreaterThan(Date.now());
     expect(saved.body).toEqual({
       slug, filename: slug, size: 41, expiresAt,
       thumbnailUrl: thumbnail, thumbnailLargeUrl: null,
@@ -196,7 +212,7 @@ describe('Secure Transfer HTTP contract', () => {
     await request(server).get(download).expect(404);
     await request(server).get(thumbnail).expect(404);
     await request(server).get(listing).expect(200, { files: [] });
-    expect(JSON.parse(await readFile(layout.manifest, 'utf8'))).toEqual(manifestFixture);
+    expect((await storedAccess(app, uuid, 'secure')).manifestJson).toBe(JSON.stringify(manifestFixture));
     expect(await readdir(layout.thumbs)).toEqual([]);
     await request(server).delete('/secure/' + uuid).set('Authorization', auth).expect(404);
     await request(server).get(manifest).expect(200, manifestFixture);
@@ -328,15 +344,13 @@ describe('Secure Transfer HTTP contract', () => {
     const deadline = Date.parse(initial.headers['transfer-expires-at']);
     await app.close();
     await start();
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(deadline);
+    vi.spyOn(Date, 'now').mockReturnValue(deadline);
     for (const url of [listing, download, manifest]) {
       await request(server).get(url).expect(404);
     }
     await post(auth).expect(404);
-    const { directory, record } = paths(secure, uuid);
-    expect(JSON.parse(await readFile(record, 'utf8')).expiresAt).toBe(deadline);
-    const { mtimeMs } = await stat(directory);
-    clock.mockReturnValue(Math.max(deadline, Math.ceil(mtimeMs) + hour));
+    const { directory } = paths(secure, uuid);
+    expect((await storedAccess(app, uuid, 'secure')).expiresAt).toBe(deadline);
     await app.get(CleanupService).cleanup();
     await expect(readdir(directory)).rejects.toMatchObject({ code: 'ENOENT' });
   });
@@ -345,15 +359,10 @@ describe('Secure Transfer HTTP contract', () => {
     const auth = await create();
     await publish(auth).expect(201);
     const layout = paths(secure, uuid);
-    const { port } = server.address() as AddressInfo;
-    const client = httpRequest({
-      host: '127.0.0.1', port, path: upload, method: 'POST', agent: false,
-      headers: { Authorization: auth, 'Content-Type': 'multipart/form-data; boundary=boundary' },
-    });
+    const client = openUpload((await app.getUrl()) + upload, auth);
     client.on('error', () => undefined);
     try {
-      client.write('--boundary\r\nContent-Disposition: form-data; name="file"; filename="' +
-        slug + '"\r\nContent-Type: application/octet-stream\r\n\r\n');
+      client.write(filePart(slug));
       client.write(randomBytes(4096));
       await vi.waitFor(async () => expect(await readdir(layout.staging)).toHaveLength(1));
       await request(server).get(download).expect(404);

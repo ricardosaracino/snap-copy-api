@@ -2,7 +2,7 @@ openapi: 3.0.3
 
 info:
   title: Snap Copy API
-  version: 2.1.0
+  version: 2.1.1
   description: |
     Share Standard or client-encrypted Secure files, receive uploads from another device
     with Reverse Copy and send support requests.
@@ -13,7 +13,7 @@ info:
     Reads work with the link alone. Only successful sender reads and writes renew access
     for one hour from success or the configured retention period if longer. Failures leave
     access unchanged. Uploads must finish publication before the transfer expires.
-    If there is no room to renew access, the previous deadline remains in effect.
+    Sender renewal remains available when the upload budget is full.
     Both modes check the upload media type before authentication. They return 415 for
     unsupported content types and encoded uploads. Only uploads and Secure manifest writes
     accept a request body on the standard and secure file routes.
@@ -39,9 +39,11 @@ info:
     Default limits are 100,000,000 bytes per original plus encryption overhead for Secure,
     1,000 originals and 1 GiB per transfer including previews and the Secure manifest.
     The two modes share 16 simultaneous uploads, 10,000 transfer slots and 10 GiB for all
-    files, including in-progress uploads, previews and access records. Limits are configurable.
+    files, including in-progress uploads, previews and Secure manifests. Limits are configurable.
     Lowering an upload limit leaves existing files and previews readable. Before rejecting
     an upload for a transfer's file count or size, the API reclaims its expired files.
+    Each file keeps its original expiry across restarts and retention changes.
+    Expired files are unavailable immediately, even before the next cleanup.
     Anonymous reads and invalid tokens never renew access. Pass slug unchanged.
     Preview URLs use lowercase UUIDs. Add the API base path to relative thumbnail URLs.
     Use a same-origin API or proxy.
@@ -213,6 +215,8 @@ paths:
           $ref: '#/components/responses/ReceiveUnavailable'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
     delete:
       tags: [Reverse Copy]
       operationId: stopReceiving
@@ -241,6 +245,8 @@ paths:
           $ref: '#/components/responses/ReceiveUnavailable'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
   /environment:
     get:
@@ -282,6 +288,8 @@ paths:
           $ref: '#/components/responses/TransferMissing'
         '500':
           $ref: '#/components/responses/StatusCheckFailed'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
     put:
       tags: [Files]
@@ -327,6 +335,8 @@ paths:
           $ref: '#/components/responses/TransferMissing'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
   /secure/transfer/{uuid}:
     head:
@@ -345,6 +355,8 @@ paths:
           $ref: '#/components/responses/TransferMissing'
         '500':
           $ref: '#/components/responses/StatusCheckFailed'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
     put:
       tags: [Secure Transfer]
@@ -394,6 +406,8 @@ paths:
           $ref: '#/components/responses/TransferMissing'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
   /secure/manifest/{uuid}:
     parameters:
@@ -447,6 +461,8 @@ paths:
           $ref: '#/components/responses/JsonRequired'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
     get:
       tags: [Secure Transfer]
       security:
@@ -456,7 +472,7 @@ paths:
       summary: Fetch encryption details to unlock the transfer before listing files
       responses:
         '200':
-          description: The encryption details stored in manifest.json.
+          description: The validated Secure encryption manifest.
           headers:
             Transfer-Expires-At:
               $ref: '#/components/headers/TransferExpiresAt'
@@ -476,6 +492,8 @@ paths:
           $ref: '#/components/responses/TransferMissing'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
   /secure/upload/{uuid}:
     post:
@@ -554,7 +572,7 @@ paths:
       description: |
         Fetch and unlock the manifest first. The server lists unexpired files in upload completion order,
         oldest first, using the encrypted filename to break ties. Decrypt names locally.
-        Omit encrypted originals shorter than 41 bytes. Return a null preview URL if the
+        Omit missing originals, encrypted originals shorter than 41 bytes and files whose size has changed. Return a null preview URL if the
         preview is missing or empty.
         Each file expires one retention period after upload completion.
         Renewing sender access does not change these timestamps.
@@ -582,6 +600,8 @@ paths:
           $ref: '#/components/responses/TransferMissing'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
   /secure/download/{uuid}/{slug}:
     get:
@@ -605,6 +625,8 @@ paths:
           $ref: '#/components/responses/FileNotFound'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
   /secure/thumbnail/{uuid}/{slug}:
     get:
@@ -628,6 +650,8 @@ paths:
           $ref: '#/components/responses/ThumbnailNotFound'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
   /secure/upload/{uuid}/{slug}:
     delete:
@@ -650,6 +674,8 @@ paths:
           $ref: '#/components/responses/FileNotFound'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
   /mail:
     post:
@@ -811,7 +837,7 @@ paths:
 
         Returns 204 with no response body only after the file is removed.
         An expired or missing file, including a repeated deletion, returns 404.
-        A slug identifying a directory also returns 404.
+        A missing original or a directory in its place also returns 404.
 
       parameters:
         - $ref: '#/components/parameters/Uuid'
@@ -832,6 +858,8 @@ paths:
 
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
   /download/{uuid}:
     get:
@@ -848,11 +876,11 @@ paths:
         uses the replacement's completion time for both ordering and expiry.
         expiresAt is the upload completion time plus the configured retention
         period (60 minutes by default).
-        Cleanup runs once a minute. Only regular files with a single link and
-        canonical UTF-8 Base64URL names are included. An active transfer with no files
+        Cleanup runs once a minute. Only indexed regular files with a single link and
+        the expected stored size are included. An active transfer with no files
         returns an empty files array with status 200. A missing, expired or linked transfer returns 404.
         Anonymous listings do not create directories or render previews.
-        size is the current original file size, including zero for empty files.
+        size is the size at upload completion, including zero for empty files.
         filename matches the download attachment name. Use slug unchanged
         for requests even if two entries have the same display name.
         Files removed before their metadata is read are omitted from the list.
@@ -904,6 +932,8 @@ paths:
 
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
   /download/{uuid}/{slug}:
     get:
@@ -962,6 +992,8 @@ paths:
 
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
   /thumbnail/{uuid}/{slug}:
     get:
@@ -1003,6 +1035,8 @@ paths:
 
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
   /thumbnail/large/{uuid}/{slug}:
     get:
@@ -1045,6 +1079,8 @@ paths:
 
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
 
 components:
   securitySchemes:
@@ -1334,7 +1370,7 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: Current original file size in bytes; zero for an empty file.
+          description: Stored original size in bytes, including zero for an empty file.
           example: 16384
         expiresAt:
           type: string
@@ -1553,7 +1589,7 @@ components:
           schema:
             $ref: '#/components/schemas/ApiError'
     TransferUnavailable:
-      description: The active transfer or simultaneous upload limit was reached.
+      description: The active transfer or simultaneous upload limit was reached, or transfer metadata is temporarily unavailable.
       content:
         application/json:
           schema:

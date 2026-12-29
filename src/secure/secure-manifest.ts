@@ -1,6 +1,5 @@
 import { NotFoundException } from '@nestjs/common';
 import { z } from 'zod';
-import { readStoredJson } from '../common/file-system.js';
 import { TRANSFER_JSON_BYTES } from '../transfer/transfer-limits.js';
 
 const format = {
@@ -31,20 +30,17 @@ export const storedManifestBytes = Buffer.byteLength(
   }),
 );
 
-export async function readManifest(path: string) {
+export function requireManifest(json: string | null) {
 
-  const data = await readStoredJson(path, TRANSFER_JSON_BYTES, secureManifest);
+  if (json && Buffer.byteLength(json) <= TRANSFER_JSON_BYTES) {
+    try {
 
-  return data?.value;
-}
+      return secureManifest.parse(JSON.parse(json));
 
-export async function requireManifest(path: string) {
-
-  const manifest = await readManifest(path);
-
-  if (!manifest) {
-    throw new NotFoundException();
+    } catch {
+      // Do not expose stored values or parser diagnostics.
+    }
   }
 
-  return manifest;
+  throw new NotFoundException();
 }

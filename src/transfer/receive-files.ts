@@ -1,7 +1,11 @@
 import { BadRequestException, HttpException, PayloadTooLargeException } from '@nestjs/common';
 import type { NextFunction, Request, Response } from 'express';
 import multer from 'multer';
-import { hasSingleTransferIdSegment, requireEmptyBody } from '../common/request-body.js';
+import {
+  hasSingleTransferIdSegment,
+  rejectRequest,
+  requireEmptyBody,
+} from '../common/request-body.js';
 import type { UploadLimit } from './transfer-limits.js';
 import type { StorePart } from './transfer-manager.js';
 
@@ -16,29 +20,14 @@ export function requireUploadBody(req: Request, res: Response, next: NextFunctio
   }
 
   if (!hasSingleTransferIdSegment(req.path)) {
-    return sendUploadRouteNotFound(res);
+    return rejectRequest(res, 404, 'Upload route not found', 'Not Found');
   }
 
-  if (!isUncompressedMultipartRequest(req)) {
-    return sendUnsupportedUploadMediaType(res);
+  if (!req.is('multipart/form-data') || req.headers['content-encoding']) {
+    return rejectRequest(res, 415, 'Expected uncompressed multipart/form-data');
   }
 
   next();
-}
-
-function isUncompressedMultipartRequest(req: Request): boolean {
-
-  return Boolean(req.is('multipart/form-data')) && !req.headers['content-encoding'];
-}
-
-function sendUploadRouteNotFound(res: Response): void {
-
-  res.status(404).json({ statusCode: 404, message: 'Upload route not found', error: 'Not Found' });
-}
-
-function sendUnsupportedUploadMediaType(res: Response): void {
-
-  res.status(415).json({ statusCode: 415, message: 'Expected uncompressed multipart/form-data' });
 }
 
 function multipartUpload(

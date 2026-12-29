@@ -1,10 +1,6 @@
 import { Body, Controller, HttpCode, Post } from '@nestjs/common';
 import { MailService } from './mail.service.js';
-import {
-  type SendSupportEmail,
-  type SendSupportEmailResponse,
-  sendSupportEmailSchema,
-} from './send-support-email.schema.js';
+import { type SendSupportEmail, sendSupportEmailSchema } from './send-support-email.schema.js';
 
 @Controller('mail')
 export class MailController {
@@ -14,12 +10,10 @@ export class MailController {
 
   @Post()
   @HttpCode(200)
-  async sendSupportEmail(
-    @Body({ schema: sendSupportEmailSchema }) input: SendSupportEmail,
-  ): Promise<SendSupportEmailResponse> {
+  async sendSupportEmail(@Body({ schema: sendSupportEmailSchema }) input: SendSupportEmail) {
 
     await this.mail.sendSupportEmail(input);
 
-    return { sent: true };
+    return { sent: true } as const;
   }
 }

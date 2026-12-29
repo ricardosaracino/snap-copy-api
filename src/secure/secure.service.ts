@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import type { TransferManager } from '../transfer/transfer-manager.js';
 import { TransferService } from '../transfer/transfer.service.js';
-import { readManifest, requireManifest, secureManifest } from './secure-manifest.js';
+import { requireManifest, secureManifest } from './secure-manifest.js';
 
 @Injectable()
 export class SecureService {
@@ -15,7 +15,7 @@ export class SecureService {
 
   publishManifest(uuid: string, authorization: string | undefined, data: unknown) {
 
-    return this.manager.run(uuid, authorization ?? '', async (transfer) => {
+    return this.manager.write(uuid, authorization, (transfer) => {
 
       const manifest = secureManifest.safeParse(data);
 
@@ -25,24 +25,22 @@ export class SecureService {
 
       const serialized = JSON.stringify(manifest.data);
 
-      const current = await readManifest(transfer.manifest);
+      if (transfer.manifestJson !== null) {
+        const current = requireManifest(transfer.manifestJson);
 
-      if (current) {
         if (JSON.stringify(current) !== serialized) {
           throw new ConflictException();
         }
-
-        return false;
       }
 
-      await this.manager.publishManifest(transfer, Buffer.from(serialized));
-
-      return true;
+      return this.manager.publishManifest(transfer, serialized);
     });
   }
 
   manifest(uuid: string, authorization?: string) {
 
-    return this.manager.run(uuid, authorization, (transfer) => requireManifest(transfer.manifest));
+    return this.manager.run(uuid, authorization, (transfer) =>
+      requireManifest(transfer.manifestJson),
+    );
   }
 }

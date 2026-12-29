@@ -46,7 +46,7 @@ class StorageBudget {
     return this.limit - this.used - this.reserved;
   }
 
-  // Adjust the space held for a manifest in the same step as charging its write or access record.
+  // Adjust the space held for a manifest in the same step as charging its write.
   reserve(bytes: number, reservationDelta = 0) {
 
     if (bytes + reservationDelta > this.available) {

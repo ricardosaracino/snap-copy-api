@@ -47,6 +47,53 @@ interface WaitingExtraction {
   timer: ReturnType<typeof setTimeout>;
 }
 
+function startDecoder(executable: string, path: string, format: string, second: number) {
+
+  return spawn(
+    executable,
+    [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-nostdin',
+      '-threads',
+      '1',
+      '-filter_threads',
+      '1',
+      '-protocol_whitelist',
+      'file,pipe',
+      '-f',
+      format,
+      ...(format === 'mov' ? ['-enable_drefs', '0', '-use_absolute_path', '0'] : []),
+      '-ss',
+      String(second),
+      '-i',
+      resolve(path),
+      '-map',
+      '0:V:0',
+      '-an',
+      '-sn',
+      '-dn',
+      '-frames:v',
+      '1',
+      '-vf',
+      FRAME_FILTER,
+      '-threads',
+      '1',
+      '-c:v',
+      'png',
+      '-f',
+      'image2pipe',
+      'pipe:1',
+    ],
+    {
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+}
+
 @Injectable()
 export class VideoFrameService implements OnModuleDestroy {
 
@@ -62,7 +109,7 @@ export class VideoFrameService implements OnModuleDestroy {
 
   private readonly waiting: WaitingExtraction[] = [];
 
-  private readonly running = new Set<() => Promise<void>>();
+  private readonly running = new Map<() => void, Promise<FrameResult>>();
 
   constructor(config: ConfigService) {
 
@@ -110,25 +157,29 @@ export class VideoFrameService implements OnModuleDestroy {
       entry.ready(false);
     }
 
-    await Promise.all(Array.from(this.running, (shutdown) => shutdown()));
+    for (const shutdown of this.running.keys()) {
+      shutdown();
+    }
+
+    await Promise.all(this.running.values());
   }
 
-  private acquire(): Promise<boolean> {
+  private async acquire(): Promise<boolean> {
 
     if (this.stopping) {
-      return Promise.resolve(false);
+      return false;
     }
 
     if (this.active < MAX_CONCURRENT) {
       this.active++;
 
-      return Promise.resolve(true);
+      return true;
     }
 
     if (this.waiting.length >= MAX_QUEUED) {
       this.warn('queue_full');
 
-      return Promise.resolve(false);
+      return false;
     }
 
     return new Promise((ready) => {
@@ -161,7 +212,7 @@ export class VideoFrameService implements OnModuleDestroy {
     }
   }
 
-  private frame(
+  private async frame(
     path: string,
     format: string,
     second: number,
@@ -169,103 +220,46 @@ export class VideoFrameService implements OnModuleDestroy {
   ): Promise<FrameResult> {
 
     if (this.stopping) {
-      return Promise.resolve({ kind: 'failed', reason: 'shutdown' });
+      return { kind: 'failed', reason: 'shutdown' };
     }
 
     const remaining = deadline - Date.now();
 
     if (remaining <= 0) {
-      return Promise.resolve({ kind: 'failed', reason: 'timeout' });
+      return { kind: 'failed', reason: 'timeout' };
     }
 
-    return new Promise((done) => {
+    let child: ReturnType<typeof startDecoder>;
 
-      let child: ReturnType<typeof spawn>;
+    try {
 
-      try {
+      child = startDecoder(this.executable, path, format, second);
 
-        child = spawn(
-          this.executable,
-          [
-            '-hide_banner',
-            '-loglevel',
-            'error',
-            '-nostdin',
-            '-threads',
-            '1',
-            '-filter_threads',
-            '1',
-            '-protocol_whitelist',
-            'file,pipe',
-            '-f',
-            format,
-            ...(format === 'mov' ? ['-enable_drefs', '0', '-use_absolute_path', '0'] : []),
-            '-ss',
-            String(second),
-            '-i',
-            resolve(path),
-            '-map',
-            '0:V:0',
-            '-an',
-            '-sn',
-            '-dn',
-            '-frames:v',
-            '1',
-            '-vf',
-            FRAME_FILTER,
-            '-threads',
-            '1',
-            '-c:v',
-            'png',
-            '-f',
-            'image2pipe',
-            'pipe:1',
-          ],
-          {
-            windowsHide: true,
-            shell: false,
-            stdio: ['ignore', 'pipe', 'pipe'],
-          },
-        );
+    } catch {
 
-      } catch {
+      return { kind: 'failed', reason: 'unavailable' };
+    }
 
-        done({ kind: 'failed', reason: 'unavailable' });
+    let failure: FailureReason | undefined;
 
-        return;
+    const stop = (reason: FailureReason) => {
+
+      if (!failure) {
+        failure = reason;
+        child.kill('SIGKILL');
       }
+    };
 
-      let failure: FailureReason | undefined;
+    const result = new Promise<FrameResult>((done) => {
+
       let frameBytes = 0;
       let diagnosticBytes = 0;
 
       const chunks: Buffer[] = [];
 
-      const stop = (reason: FailureReason) => {
-
-        if (failure) {
-          return;
-        }
-
-        failure = reason;
-
-        child.kill('SIGKILL');
-      };
-
-      // Only shutdown needs a separate wait for the child to close.
-      const shutdown = () =>
-        new Promise<void>((closed) => {
-
-          child.once('close', () => closed());
-
-          stop('shutdown');
-        });
-
-      this.running.add(shutdown);
-
       const timer = setTimeout(() => stop('timeout'), remaining);
 
-      child.stdout!.on('data', (chunk: Buffer) => {
+      child.stdout.on('data', (chunk: Buffer) => {
 
         if (failure) {
           return;
@@ -280,7 +274,7 @@ export class VideoFrameService implements OnModuleDestroy {
         }
       });
 
-      child.stderr!.on('data', (chunk: Buffer) => {
+      child.stderr.on('data', (chunk: Buffer) => {
 
         diagnosticBytes += chunk.length;
 
@@ -289,9 +283,9 @@ export class VideoFrameService implements OnModuleDestroy {
         }
       });
 
-      child.stdout!.on('error', () => stop('stream'));
-
-      child.stderr!.on('error', () => stop('stream'));
+      for (const stream of [child.stdout, child.stderr]) {
+        stream.on('error', () => stop('stream'));
+      }
 
       child.once('error', () => {
 
@@ -301,8 +295,6 @@ export class VideoFrameService implements OnModuleDestroy {
       child.once('close', (code) => {
 
         clearTimeout(timer);
-
-        this.running.delete(shutdown);
 
         if (failure) {
           done({ kind: 'failed', reason: failure });
@@ -317,6 +309,20 @@ export class VideoFrameService implements OnModuleDestroy {
         }
       });
     });
+
+    // Shutdown waits for the same close event as the upload before releasing the slot.
+    const shutdown = () => stop('shutdown');
+
+    this.running.set(shutdown, result);
+
+    try {
+
+      return await result;
+
+    } finally {
+
+      this.running.delete(shutdown);
+    }
   }
 
   private warn(reason: FailureReason): void {

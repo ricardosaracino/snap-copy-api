@@ -33,7 +33,7 @@ export async function uploadStandard(
 ) {
   const slug = encode(filename);
   const response = await request(app.getHttpServer())
-    .post(`/upload/${encodeURIComponent(uuid)}`)
+    .post(`/upload/${uuid}`)
     .set('Authorization', await sender(app, uuid))
     .attach('file', contents, contentType ? { filename, contentType } : filename)
     .expect(200);

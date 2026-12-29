@@ -1,23 +1,20 @@
 import { join } from 'node:path';
-import { forEachConcurrent, listedFile, readDirectory } from './file-system.js';
+import type { FileRecord } from '../transfer/file-metadata.store.js';
+import type { TransferMode } from '../transfer/transfer-routes.js';
+import type { Transfer } from '../transfer/transfer-storage.js';
+import { forEachConcurrent, listedFile } from './file-system.js';
 import type { FileResponse } from './file.dto.js';
-import type { ThumbnailUrls } from './preview-paths.js';
-import { fileExpiryMs } from './upload-retention.js';
+import { previewUrls, type ThumbnailUrls } from './preview-paths.js';
+import { displayFilename } from './storage-name.js';
 
-interface StoredFile extends Pick<FileResponse, 'slug' | 'filename' | 'size'> {
-  expiresAt: number;
-}
-
-interface ListingOptions {
-  decode: (slug: string) => string | undefined;
-  previews: (slugs: string[]) => Promise<Map<string, ThumbnailUrls>>;
-  minimumBytes: number;
-}
+type StoredFile = Pick<FileRecord, 'slug' | 'filename' | 'size' | 'expiresAt'>;
 
 export function fileResponse(file: StoredFile, preview?: ThumbnailUrls): FileResponse {
 
   return {
-    ...file,
+    slug: file.slug,
+    filename: displayFilename(file.filename),
+    size: file.size,
     expiresAt: new Date(file.expiresAt).toISOString(),
     thumbnailUrl: preview?.small ?? null,
     thumbnailLargeUrl: preview?.large ?? null,
@@ -25,41 +22,28 @@ export function fileResponse(file: StoredFile, preview?: ThumbnailUrls): FileRes
 }
 
 export async function listTransferFiles(
-  directory: string,
-  retentionMs: number,
-  { decode, previews, minimumBytes }: ListingOptions,
+  { directory, thumbs, uuid }: Transfer,
+  mode: TransferMode,
+  entries: FileRecord[],
+  minimumBytes: number,
 ): Promise<FileResponse[]> {
 
-  const entries = await readDirectory(directory);
-
-  const files: StoredFile[] = [];
+  const files: FileRecord[] = [];
 
   const started = Date.now();
 
-  await forEachConcurrent(entries, async (entry) => {
+  await forEachConcurrent(entries, async (file) => {
 
-    if (!entry.isFile()) {
+    const { uuid: fileUuid, size, expiresAt } = file;
+
+    if (expiresAt <= started || size < minimumBytes) {
       return;
     }
 
-    const slug = entry.name;
+    const metadata = await listedFile(join(directory, fileUuid));
 
-    const filename = decode(slug);
-
-    if (filename === undefined) {
-      return;
-    }
-
-    const metadata = await listedFile(join(directory, slug));
-
-    if (!metadata || metadata.size < minimumBytes) {
-      return;
-    }
-
-    const expiresAt = fileExpiryMs(metadata, retentionMs);
-
-    if (expiresAt > started) {
-      files.push({ slug, filename, size: metadata.size, expiresAt });
+    if (metadata?.size === size) {
+      files.push(file);
     }
   });
 
@@ -69,8 +53,8 @@ export async function listTransferFiles(
 
   files.sort((a, b) => {
 
-    if (a.expiresAt !== b.expiresAt) {
-      return a.expiresAt - b.expiresAt;
+    if (a.createdAt !== b.createdAt) {
+      return a.createdAt - b.createdAt;
     }
 
     if (a.slug === b.slug) {
@@ -80,18 +64,12 @@ export async function listTransferFiles(
     return a.slug < b.slug ? -1 : 1;
   });
 
-  const urls = await previews(files.map((file) => file.slug));
+  const urls = await previewUrls(thumbs, uuid, files, mode);
 
   // A file can expire while the preview directory is being checked.
   const now = Date.now();
 
-  const result: FileResponse[] = [];
-
-  for (const file of files) {
-    if (file.expiresAt > now) {
-      result.push(fileResponse(file, urls.get(file.slug)));
-    }
-  }
-
-  return result;
+  return files
+    .filter((file) => file.expiresAt > now)
+    .map((file) => fileResponse(file, urls.get(file.slug)));
 }

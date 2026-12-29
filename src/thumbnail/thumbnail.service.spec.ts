@@ -1,18 +1,22 @@
 import { NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { fileTypeFromFile } from 'file-type';
+import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { link, mkdir, readdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import sharp from 'sharp';
+import { seedFile, testStore } from '../../test/database.js';
 import { encode, groupId } from '../../test/groups.js';
+import { createTestDirectory, removeTestDirectory } from '../../test/temp-directory.js';
 import { removeDirectory } from '../common/file-system.js';
 import { previewUrls } from '../common/preview-paths.js';
 import { paths } from '../transfer/transfer-paths.js';
 import { TransferService } from '../transfer/transfer.service.js';
 import { ThumbnailService } from './thumbnail.service.js';
 import { VideoFrameService } from './video-frame.service.js';
+
+const metadataStore = testStore();
 
 vi.mock('file-type', { spy: true });
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -29,18 +33,39 @@ describe('ThumbnailService', () => {
   let thumbnails: ThumbnailService;
   let manager: TransferService['standard'];
 
+  const fileId = randomUUID();
+  const filename = 'photo.png';
+  const slug = encode(filename);
+  let folder: string;
+
+  function urls() {
+    return previewUrls(paths(root, groupId).thumbs, groupId, [{ uuid: fileId, slug }], 'standard');
+  }
+
+  async function expectOnlyLargePreview() {
+    const previews = await urls();
+    expect(previews.get(slug)).toEqual({ small: null, large: `/thumbnail/large/${groupId}/${slug}` });
+    await expect(manager.reader.thumbnail(groupId, slug)).rejects.toThrow('Thumbnail not found');
+    await expect(manager.reader.thumbnail(groupId, slug, 'large')).resolves.toEqual(Buffer.from('large'));
+  }
+
+  async function original() {
+    await writeFile(join(paths(root, groupId).directory, fileId), 'original');
+    seedFile('standard', groupId, fileId, slug, 8, Date.now(), Date.now() + 60_000);
+  }
+
   beforeEach(async () => {
-    root = await mkdtemp(join(tmpdir(), 'snap-copy-thumbnail-service-'));
+    root = await createTestDirectory('thumbnail-service');
+    folder = join(root, '.thumbs', groupId, fileId);
     const config = new ConfigService({ UPLOAD_DIR: root });
     thumbnails = new ThumbnailService(new VideoFrameService(config));
-    manager = new TransferService(config).standard;
+    manager = new TransferService(config, metadataStore()).standard;
     await manager.create(groupId);
   });
 
   afterEach(async () => {
     vi.resetAllMocks();
-    expect(dirname(root)).toBe(resolve(tmpdir()));
-    await rm(root, { recursive: true, force: true });
+    await removeTestDirectory(root);
   });
 
   it.each(['png', 'jpeg', 'webp', 'gif'] as const)(
@@ -180,11 +205,9 @@ describe('ThumbnailService', () => {
   });
 
   it('creates private directories and files for both preview sizes', async () => {
-    const name = encode('photo.png');
-    const folder = join(root, '.thumbs', encode(groupId), name);
     const small = Buffer.from('small');
     const large = Buffer.from('large');
-    await thumbnails.publish(join(paths(root, groupId).thumbs, name), { small, large });
+    await thumbnails.publish(folder, { small, large });
     expect(mkdir).toHaveBeenCalledWith(folder, { recursive: true, mode: 0o700 });
     for (const bytes of [small, large]) {
       expect(writeFile).toHaveBeenCalledWith(expect.any(String), bytes, { flag: 'wx', mode: 0o600 });
@@ -194,29 +217,21 @@ describe('ThumbnailService', () => {
   });
 
   it('ignores unfinished preview files and requires an existing original', async () => {
-    const uuid = groupId;
-    const slug = encode('photo.png');
-    const directory = join(
-      root,
-      '.thumbs',
-      encode(uuid),
-      slug,
-    );
-    await mkdir(directory, { recursive: true });
-    await writeFile(join(directory, 'incomplete.tmp'), 'incomplete');
-    const urls = await previewUrls(paths(root, uuid).thumbs, uuid, [slug], 'standard');
-    expect(urls.get(slug)).toEqual({ small: null, large: null });
-    await thumbnails.publish(join(paths(root, uuid).thumbs, slug), {
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, 'incomplete.tmp'), 'incomplete');
+    const previews = await urls();
+    expect(previews.get(slug)).toEqual({ small: null, large: null });
+    await thumbnails.publish(folder, {
       small: Buffer.from('small preview'),
       large: Buffer.from('large preview'),
     });
     for (const variant of ['small', 'large'] as const) {
-      await expect(manager.reader.thumbnail(uuid, slug, variant)).rejects.toThrow(
+      await expect(manager.reader.thumbnail(groupId, slug, variant)).rejects.toThrow(
         'Thumbnail not found',
       );
     }
     expect(
-      (await readdir(directory)).filter((name) => name.endsWith('.tmp')),
+      (await readdir(folder)).filter((name) => name.endsWith('.tmp')),
     ).toEqual(['incomplete.tmp']);
   });
 
@@ -224,92 +239,70 @@ describe('ThumbnailService', () => {
     ['small', 'thumbnail.webp'],
     ['large', 'thumbnail-large.webp'],
   ] as const)(
-    'does not expose a directory at the %s preview path as a thumbnail',
+    'does not expose a folder at the %s preview path as a thumbnail',
     async (variant, previewFilename) => {
-      const uuid = groupId;
-      const slug = encode('photo.png');
-      const encodedUuid = encode(uuid);
-      await writeFile(join(root, encodedUuid, slug), 'original');
+      await original();
       await mkdir(
-        join(root, '.thumbs', encodedUuid, slug, previewFilename),
+        join(folder, previewFilename),
         { recursive: true },
       );
-      const urls = await previewUrls(paths(root, uuid).thumbs, uuid, [slug], 'standard');
-      expect(urls.get(slug)?.[variant]).toBeNull();
-      await expect(manager.reader.thumbnail(uuid, slug, variant)).rejects.toThrow(
+      const previews = await urls();
+      expect(previews.get(slug)?.[variant]).toBeNull();
+      await expect(manager.reader.thumbnail(groupId, slug, variant)).rejects.toThrow(
         'Thumbnail not found',
       );
     },
   );
 
   it('ignores an empty preview and keeps its nonempty sibling', async () => {
-    const name = encode('photo.png');
-    await writeFile(join(paths(root, groupId).directory, name), 'original');
-    await thumbnails.publish(join(paths(root, groupId).thumbs, name), { small: Buffer.alloc(0), large: Buffer.from('large') });
-    const urls = await previewUrls(paths(root, groupId).thumbs, groupId, [name], 'standard');
-    expect(urls.get(name)).toEqual({ small: null, large: `/thumbnail/large/${groupId}/${name}` });
-    await expect(manager.reader.thumbnail(groupId, name)).rejects.toThrow('Thumbnail not found');
-    await expect(manager.reader.thumbnail(groupId, name, 'large')).resolves.toEqual(Buffer.from('large'));
+    await original();
+    await thumbnails.publish(folder, {
+      small: Buffer.alloc(0),
+      large: Buffer.from('large'),
+    });
+    await expectOnlyLargePreview();
   });
 
   it('omits a hard-linked preview while keeping its independent sibling available', async () => {
-    const uuid = groupId;
-    const name = encode('photo.png');
-    const group = encode(uuid);
-    const folder = join(root, '.thumbs', group, name);
-    await writeFile(join(root, group, name), 'original');
+    await original();
     await mkdir(folder, { recursive: true });
     const other = join(root, 'other');
     await writeFile(other, 'private');
     await link(other, join(folder, 'thumbnail.webp'));
     await writeFile(join(folder, 'thumbnail-large.webp'), 'large');
-    const urls = await previewUrls(paths(root, uuid).thumbs, uuid, [name], 'standard');
-    expect(urls.get(name)).toEqual({ small: null, large: `/thumbnail/large/${groupId}/${name}` });
-    await expect(manager.reader.thumbnail(uuid, name)).rejects.toThrow('Thumbnail not found');
-    await expect(manager.reader.thumbnail(uuid, name, 'large')).resolves.toEqual(Buffer.from('large'));
+    await expectOnlyLargePreview();
   });
 
   it('never reads, publishes or removes previews through a linked preview root', async () => {
-    const uuid = groupId;
-    const group = encode(uuid);
-    const name = encode('photo.png');
     const target = join(root, 'other');
-    const preview = join(target, group, name, 'thumbnail.webp');
-    await writeFile(join(root, group, name), 'original');
-    await mkdir(join(target, group, name), { recursive: true });
+    const preview = join(target, groupId, fileId, 'thumbnail.webp');
+    await original();
+    await mkdir(join(target, groupId, fileId), { recursive: true });
     await writeFile(preview, 'keep');
     await symlink(target, join(root, '.thumbs'), 'junction');
 
-    expect(await previewUrls(paths(root, uuid).thumbs, uuid, [name], 'standard')).toEqual(new Map());
-    await expect(manager.reader.thumbnail(uuid, name)).rejects.toThrow(NotFoundException);
-    await expect(thumbnails.publish(join(paths(root, uuid).thumbs, name), {
+    expect(await urls()).toEqual(new Map());
+    await expect(manager.reader.thumbnail(groupId, slug)).rejects.toThrow(NotFoundException);
+    await expect(thumbnails.publish(folder, {
       small: Buffer.from('small'),
       large: Buffer.from('large'),
     })).rejects.toThrow(NotFoundException);
-    await expect(removeDirectory(join(paths(root, uuid).thumbs, name))).rejects.toThrow(NotFoundException);
+    await expect(removeDirectory(folder)).rejects.toThrow(NotFoundException);
     expect(await readFile(preview, 'utf8')).toBe('keep');
   });
 
   it('removes the small preview and temporary files when publishing the large preview fails', async () => {
-    const uuid = groupId;
-    const slug = encode('photo.png');
-    const directory = join(
-      root,
-      '.thumbs',
-      encode(uuid),
-      slug,
-    );
-    // A directory at the large preview path makes its final rename fail.
-    await mkdir(join(directory, 'thumbnail-large.webp'), { recursive: true });
+    // A folder at the large preview path makes its final rename fail.
+    await mkdir(join(folder, 'thumbnail-large.webp'), { recursive: true });
 
     await expect(
-      thumbnails.publish(join(paths(root, uuid).thumbs, slug), {
+      thumbnails.publish(folder, {
         small: Buffer.from('small preview'),
         large: Buffer.from('large preview'),
       }),
     ).rejects.toHaveProperty('code');
 
-    expect(await previewUrls(paths(root, uuid).thumbs, uuid, [slug], 'standard')).toEqual(new Map());
-    await expect(readdir(directory)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await urls()).toEqual(new Map());
+    await expect(readdir(folder)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

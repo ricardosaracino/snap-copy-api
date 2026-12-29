@@ -1,10 +1,12 @@
 import { z } from 'zod';
 
+export const emailAddress = z.string().trim().pipe(z.email());
+
 export const mailEnvironmentSchema = z.looseObject({
   MAILTRAP_API_TOKEN: z.string().trim().min(1),
 
-  MAIL_FROM: z.string().trim().pipe(z.email()),
-  MAIL_TO: z.string().trim().pipe(z.email()),
+  MAIL_FROM: emailAddress,
+  MAIL_TO: emailAddress,
 
   MAIL_SUBJECT: z
     .string()

@@ -2,6 +2,14 @@
 
 [API handoffs](README.md) · [Storage decision](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/handoffs/sqlite-wal.md) · [Ops handoff](https://github.com/ricardosaracino/snap-copy-ops/blob/main/handoffs/sqlite-wal.md) · [Roadmap](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/ROADMAP.md#sqlite-wal)
 
+**Implementation status for API 2.1.1** — [File storage and cleanup](../README.md#storage-and-cleanup)
+use SQLite WAL for transfer access, Reverse Copy identifiers, compact Secure manifests, file slugs,
+original and preview sizes and expiry. Only originals, thumbnails and staged uploads use the upload
+roots. [Schema 2](../src/database/schema.ts) requires a clean installation. Local development uses
+`./database/snapcopy.db` and production keeps the database outside the application. Use
+[the installation instructions](../README.md#local-development) for the current version.
+The remaining sections describe future work for receipts and burn after download.
+
 **Proposed prerequisite for [transfer receipts](transfer-receipts.md) and [burn after download](burn-after-download.md).** Build the storage layer first. Keep both features disabled until their own API and client checks pass.
 
 The invariant is simple. Once the server acknowledges a burn, no restart, replacement or cleanup failure can make that file revision readable again.
@@ -9,8 +17,8 @@ The invariant is simple. Once the server acknowledges a burn, no restart, replac
 ## Start from the current API
 
 - Preserve the [v2.1 transfer flow](../README.md#reverse-copy), existing HTTP response shapes, Standard and Secure routes, and sender permissions. A restart still ends Reverse Copy writes, restores published files as read-only and drops unused event tickets.
-- Keep originals, previews, staging and `manifest.json` on local disk. Keep `access.json` authoritative for existing sender access and transfer deadlines during this phase. Do not import ordinary transfers as protected files or change the encryption format.
-- Introduce one shared NestJS persistence provider for both modes. Keep a single API process. Reuse [path checks](../src/transfer/transfer-paths.ts), [operation ordering](../src/transfer/transfer-manager.ts), [read authorization](../src/transfer/transfer-reader.ts), [restoration](../src/transfer/transfer-storage.ts) and [cleanup](../src/cleanup.service.ts). Keep SQL out of controllers.
+- Keep originals, previews and staging on local disk. Keep SQLite authoritative for sender access, manifests and deadlines. Preserve the encryption format and keep ordinary transfers separate from protected files.
+- Reuse the shared NestJS persistence provider for both modes. Keep a single API process. Reuse [path checks](../src/transfer/transfer-paths.ts), [operation ordering](../src/transfer/transfer-manager.ts), [read authorization](../src/transfer/transfer-reader.ts), [restoration](../src/transfer/transfer-storage.ts) and [cleanup](../src/cleanup.service.ts). Keep SQL out of controllers.
 
 ## 1. Open the database before serving traffic
 
@@ -18,7 +26,7 @@ The invariant is simple. Once the server acknowledges a burn, no restart, replac
 2. Choose one supported Node binding for all deployments and tests. Check the embedded engine with `SELECT sqlite_version()`. Require the [WAL-reset fix](https://sqlite.org/wal.html) in 3.51.3 or later, or a verified patched build. Report the engine and schema version privately at startup. A separate CLI version is insufficient.
 3. Allow creation only through an explicit first-install path on a verified new volume. Record the database identity outside replaceable builds. On normal opens require the expected existing file and identity. Missing state, a newer schema, failed migration or unavailable WAL keeps the API unready. Do not silently create an empty replacement.
 4. Set WAL outside a transaction. Apply the connection settings below on every open, before migration or use. Read each setting back and reject mismatches. Keep automatic checkpoints enabled initially.
-5. Apply ordered, versioned migrations once under a single writer. Record the schema version in the same transaction as each migration. Reconcile database and disk state before accepting requests. Close the connection after in-flight work drains on shutdown.
+5. Install the schema and its version in the same transaction under a single writer. Reconcile database and disk state before accepting requests. Close the connection after in-flight work drains on shutdown.
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -66,10 +74,10 @@ Retain the consumption guard until no affected bytes can be served, even if the 
 
 Use real temporary on-disk databases with independent connections and synthetic Standard and Secure transfers. Run `npm run check` when implementing the change. Record the engine, migration version and results for [case DB](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/TESTING.md#sqlite-wal-recovery).
 
-- Bootstrap, upgrade a populated database twice, interrupt a migration and reject an unsupported schema. Verify a missing database cannot become a fresh empty deployment.
+- Bootstrap an empty database, reopen populated storage twice and reject an unsupported schema. Verify a missing database cannot become a fresh empty deployment.
 - Race two readers. Interrupt before commit, after commit before the HTTP reply and after commit before file removal. Before commit, expect no success or consumption. After commit, verify the same confirmation response, one receipt and no reopened read path for a burn.
 - Replace a same-name file before a stale confirmation. Verify the new original and its previews survive deferred cleanup. Cover failed decryption, expired claims, disk full, read-only storage and lock contention.
-- Exercise ordinary transfers that predate SQLite, including Secure manifests, deadlines, storage limits and Reverse Copy restart behaviour. Confirm that no new public settings leak.
-- Deliver migrations, runtime checks, failure signals and a tested recovery procedure to Ops before enabling receipts. Implement burn only after receipt verification passes.
+- Exercise ordinary transfers across restarts, including Secure manifests, deadlines, storage limits and Reverse Copy restart behaviour. Confirm that no new public settings leak.
+- Deliver installation instructions, runtime checks, failure signals and a tested recovery procedure to Ops before enabling receipts. Implement burn only after receipt verification passes.
 
 [SQLite WAL](https://sqlite.org/wal.html) · [Connection settings](https://sqlite.org/pragma.html) · [Transactions](https://sqlite.org/lang_transaction.html)

@@ -13,7 +13,25 @@ import { createGrant, grantDigest } from '../common/transfer-access.js';
 import { ReceiveService } from '../transfer/receive.service.js';
 import { type TransferMode, transferRoutes } from '../transfer/transfer-routes.js';
 import type { ReceiveAccess } from '../transfer/transfer-storage.js';
-import { type EventFrame, MAX_BUFFERED } from './events.adapter.js';
+import { type EventFrame, FRAME_EVENT, FRAME_VERSION, MAX_BUFFERED } from './events.adapter.js';
+
+const TICKET_LIFETIME_MS = 30_000;
+
+const HEARTBEAT_INTERVAL_MS = 25_000;
+
+const PONG_TIMEOUT_MS = 10_000;
+
+const SUBSCRIBE_TIMEOUT_MS = 5_000;
+
+const MAX_TICKETS = 10_000;
+
+const MAX_CLIENTS = 10_000;
+
+const MAX_IDLE_CLIENTS = 64;
+
+const MAX_SUBSCRIPTIONS = 8;
+
+const MAX_FRAMES_PER_SECOND = 32;
 
 interface Ticket {
   scope: ReceiveAccess;
@@ -43,10 +61,38 @@ type ServerFrame =
 interface Client {
   subscriptions: Map<string, () => void>;
   idle?: NodeJS.Timeout;
-  ping: NodeJS.Timeout;
-  pong?: NodeJS.Timeout;
+  stopHeartbeat: () => void;
   window: number;
   frames: number;
+}
+
+function startHeartbeat(socket: WebSocket) {
+
+  let timeout: NodeJS.Timeout | undefined;
+
+  const onPong = () => clearTimeout(timeout);
+
+  socket.on('pong', onPong);
+
+  const interval = setInterval(() => {
+
+    if (socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    timeout = setTimeout(() => socket.terminate(), PONG_TIMEOUT_MS);
+
+    socket.ping();
+  }, HEARTBEAT_INTERVAL_MS);
+
+  return () => {
+
+    socket.off('pong', onPong);
+
+    clearInterval(interval);
+
+    clearTimeout(timeout);
+  };
 }
 
 function send(socket: WebSocket, frame: ServerFrame) {
@@ -63,7 +109,7 @@ function send(socket: WebSocket, frame: ServerFrame) {
 
   try {
 
-    socket.send(JSON.stringify({ v: 1, ...frame }), (error) => {
+    socket.send(JSON.stringify({ v: FRAME_VERSION, ...frame }), (error) => {
 
       if (error) {
         socket.terminate();
@@ -114,13 +160,13 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
 
     const scope = await this.receive.eventScope(mode, id, authorization);
 
-    if (this.tickets.size >= 10_000) {
+    if (this.tickets.size >= MAX_TICKETS) {
       throw new ServiceUnavailableException();
     }
 
     const { token, digest } = createGrant();
 
-    const expiresAt = Math.min(Date.now() + 30_000, scope.expiresAt);
+    const expiresAt = Math.min(Date.now() + TICKET_LIFETIME_MS, scope.expiresAt);
 
     const timer = setTimeout(() => this.tickets.delete(digest), expiresAt - Date.now());
 
@@ -131,7 +177,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
 
   private consume(token: string) {
 
-    const digest = grantDigest(token).toString('hex');
+    const digest = grantDigest(token);
 
     const ticket = this.tickets.get(digest);
 
@@ -149,7 +195,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
 
   private waitForSubscription(socket: WebSocket, client: Client) {
 
-    if (this.idle >= 64) {
+    if (this.idle >= MAX_IDLE_CLIENTS) {
       socket.terminate();
 
       return;
@@ -157,7 +203,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
 
     this.idle++;
 
-    client.idle = setTimeout(() => socket.terminate(), 5000);
+    client.idle = setTimeout(() => socket.terminate(), SUBSCRIBE_TIMEOUT_MS);
   }
 
   private stopWaiting(client: Client) {
@@ -171,7 +217,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
 
   handleConnection(socket: WebSocket) {
 
-    if (this.clients.size >= 10_000) {
+    if (this.clients.size >= MAX_CLIENTS) {
       socket.terminate();
 
       return;
@@ -181,16 +227,8 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
       subscriptions: new Map(),
       window: Date.now(),
       frames: 0,
-      ping: setInterval(() => {
-
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.ping();
-          client.pong = setTimeout(() => socket.terminate(), 10_000);
-        }
-      }, 25_000),
+      stopHeartbeat: startHeartbeat(socket),
     };
-
-    socket.on('pong', () => clearTimeout(client.pong));
 
     this.clients.set(socket, client);
 
@@ -203,14 +241,13 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
 
     if (client) {
       this.clients.delete(socket);
-      clearInterval(client.ping);
-      clearTimeout(client.pong);
+      client.stopHeartbeat();
       this.stopWaiting(client);
       client.subscriptions.forEach((remove) => remove());
     }
   }
 
-  @SubscribeMessage('frame')
+  @SubscribeMessage(FRAME_EVENT)
   message(@ConnectedSocket() socket: WebSocket, @MessageBody() frame: EventFrame | null) {
 
     const client = this.clients.get(socket);
@@ -226,7 +263,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
       client.frames = 0;
     }
 
-    if (++client.frames > 32) {
+    if (++client.frames > MAX_FRAMES_PER_SECOND) {
       socket.terminate();
 
       return;
@@ -238,13 +275,13 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
 
     const { sub } = frame;
 
-    const subscriptions = client.subscriptions;
+    const { subscriptions } = client;
 
     if (frame.type === 'unsubscribe') {
       subscriptions.get(sub)?.();
     } else if (subscriptions.has(sub)) {
       send(socket, { type: 'error', code: 'DUPLICATE', sub });
-    } else if (subscriptions.size >= 8) {
+    } else if (subscriptions.size >= MAX_SUBSCRIPTIONS) {
       send(socket, { type: 'error', code: 'CAPACITY', sub });
     } else {
       const scope = this.consume(frame.ticket);

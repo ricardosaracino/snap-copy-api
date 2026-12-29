@@ -1,7 +1,7 @@
 import type { Stats } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { isMissing } from './file-system.js';
+import { forEachConcurrent, isMissing } from './file-system.js';
 
 interface StorageWalk {
   batchSize: number;
@@ -55,6 +55,6 @@ export async function walkStorage(root: string, options: StorageWalk) {
   }
 
   while (pending.length) {
-    await Promise.all(pending.splice(-options.batchSize).map(inspect));
+    await forEachConcurrent(pending.splice(-options.batchSize), inspect, options.batchSize);
   }
 }

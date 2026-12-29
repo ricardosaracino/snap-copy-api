@@ -2,16 +2,13 @@ import { Injectable, type OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { join } from 'node:path';
 import { checkRoot } from '../common/file-system.js';
-import {
-  decodeDisplayFilename,
-  decodeFilename,
-  encodeStorageName,
-} from '../common/storage-name.js';
-import { minimumEncryptedBytes, requireSecureName, secureName } from '../secure/secure-files.js';
+import { decodeFilename, encodeFilename } from '../common/storage-name.js';
+import { minimumEncryptedBytes, requireSecureName } from '../secure/secure-files.js';
 import { storedManifestBytes } from '../secure/secure-manifest.js';
+import { FileMetadataStore } from './file-metadata.store.js';
 import { TransferLimits } from './transfer-limits.js';
 import { TransferManager } from './transfer-manager.js';
-import { storageRoots } from './transfer-paths.js';
+import { previewDirectory, stagingDirectory, storageRoots } from './transfer-paths.js';
 import { TransferStorage } from './transfer-storage.js';
 
 @Injectable()
@@ -25,7 +22,10 @@ export class TransferService implements OnModuleInit {
 
   private readonly webRoot: string;
 
-  constructor(config: ConfigService) {
+  constructor(
+    config: ConfigService,
+    private readonly metadata: FileMetadataStore,
+  ) {
 
     this.limits = new TransferLimits(config);
 
@@ -33,25 +33,27 @@ export class TransferService implements OnModuleInit {
 
     this.webRoot = roots.web;
 
-    const standard = new TransferStorage(roots.standard, this.limits);
+    const standard = new TransferStorage(metadata, 'standard', roots.standard, this.limits);
 
     this.standard = new TransferManager(standard, {
-      mode: 'standard',
       fileLimit: this.limits.fileBytes,
       minimumBytes: 0,
-      encode: encodeStorageName,
-      decode: decodeDisplayFilename,
+      encode: encodeFilename,
       validate: decodeFilename,
     });
 
-    const secure = new TransferStorage(roots.secure, this.limits, storedManifestBytes);
+    const secure = new TransferStorage(
+      metadata,
+      'secure',
+      roots.secure,
+      this.limits,
+      storedManifestBytes,
+    );
 
     this.secure = new TransferManager(secure, {
-      mode: 'secure',
       fileLimit: this.limits.encryptedBytes,
       minimumBytes: minimumEncryptedBytes,
       encode: requireSecureName,
-      decode: secureName,
       validate: requireSecureName,
     });
   }
@@ -65,13 +67,24 @@ export class TransferService implements OnModuleInit {
     // Validate all paths before either mode attempts startup cleanup.
     for (const { root } of stores) {
       await checkRoot(root);
-      await checkRoot(join(root, '.thumbs'));
-      await checkRoot(join(root, '.incoming'));
+      await checkRoot(join(root, previewDirectory));
+      await checkRoot(join(root, stagingDirectory));
     }
 
-    for (const store of stores) {
-      await store.restoreAll();
-      await store.recountUnowned();
+    try {
+
+      await this.metadata.initialize();
+
+      for (const store of stores) {
+        await store.restoreAll();
+        await store.recountUnowned();
+      }
+
+    } catch (error) {
+
+      await this.metadata.onApplicationShutdown();
+
+      throw error;
     }
   }
 }

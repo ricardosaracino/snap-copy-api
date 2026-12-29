@@ -1,13 +1,15 @@
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { basename, dirname, join, parse } from 'node:path';
+import { lstat, mkdir, readdir, readFile, rename, rm, stat, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
+import { dirname, join, parse } from 'node:path';
 import { Readable } from 'node:stream';
 import type { MockInstance } from 'vitest';
-import { groupId } from '../../test/groups.js';
+import { expireFile, seedFile, testStore } from '../../test/database.js';
+import { encode, groupId, otherId } from '../../test/groups.js';
 import { manifestFixture } from '../../test/manifest.js';
+import { createTestDirectory, removeTestDirectory } from '../../test/temp-directory.js';
 import { CleanupService } from '../cleanup.service.js';
 import { SecureService } from '../secure/secure.service.js';
 import { ReceiveService } from '../transfer/receive.service.js';
@@ -15,8 +17,10 @@ import { paths } from '../transfer/transfer-paths.js';
 import { TRANSFER_CONCURRENCY } from '../transfer/transfer-storage.js';
 import { TransferService } from '../transfer/transfer.service.js';
 
+const metadataStore = testStore();
+
 function standard(config: ConfigService) {
-  return new TransferService(config).standard;
+  return new TransferService(config, metadataStore()).standard;
 }
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -26,14 +30,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     readdir: vi.fn(actual.readdir),
     rm: vi.fn(actual.rm),
     lstat: vi.fn(actual.lstat),
-    open: vi.fn(actual.open),
+    unlink: vi.fn(actual.unlink),
   };
 });
 
 const filesystem =
   await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
-const tempRoot = await realpath(tmpdir());
-
 describe('upload cleanup', () => {
   const hour = 60 * 60_000;
   let root: string;
@@ -42,7 +44,7 @@ describe('upload cleanup', () => {
   let errorLog: MockInstance<Logger['error']>;
 
   beforeEach(async () => {
-    root = await mkdtemp(join(tempRoot, 'snap-copy-cleanup-'));
+    root = await createTestDirectory('cleanup');
     now = Math.floor(Date.now() / 1000) * 1000;
     vi.spyOn(Date, 'now').mockReturnValue(now);
     errorLog = vi
@@ -56,10 +58,13 @@ describe('upload cleanup', () => {
     vi.resetAllMocks();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
-    expect(dirname(root)).toBe(tempRoot);
-    expect(basename(root)).toMatch(/^snap-copy-cleanup-/);
-    await filesystem.rm(root, { recursive: true, force: true });
+    await removeTestDirectory(root);
   });
+
+  async function expire(slug: string, mode: 'standard' | 'secure' = 'standard', uuid = groupId) {
+    const file = await metadataStore().available(mode, uuid, slug);
+    expireFile(file.id, now);
+  }
 
   async function setAge(path: string, ageMs: number): Promise<void> {
     const modified = new Date(now - ageMs);
@@ -96,16 +101,17 @@ describe('upload cleanup', () => {
   });
 
   it('keeps a renewed sender and its directory while individual files expire', async () => {
-    const group = await directory('group');
-    const access = await file(join('group', 'access.json'), hour + 1);
-    await writeFile(access, JSON.stringify({ digest: 'a'.repeat(64), expiresAt: now + hour }));
-    await setAge(access, hour + 1);
-    await file(join('group', 'old.txt'), hour + 1);
+    const { writeToken } = await cleanup.create(groupId);
+    const group = join(root, groupId);
     await setAge(group, hour + 1);
+    vi.mocked(Date.now).mockReturnValue(now + 1000);
+    await cleanup.reader.listFiles(groupId, 'Bearer ' + writeToken);
     await cleanup.cleanup();
-    expect(await readdir(group)).toEqual(['access.json']);
-    expect(vi.mocked(open).mock.calls.filter(([path]) => path === access)).toHaveLength(1);
-    await setAge(group, hour + 1);
+    expect(await readdir(group)).toEqual([]);
+    vi.mocked(Date.now).mockReturnValue(now + hour);
+    await cleanup.cleanup();
+    expect(await readdir(group)).toEqual([]);
+    now += 1000;
     vi.mocked(Date.now).mockReturnValue(now + hour);
     await cleanup.cleanup();
     expect(await readdir(root)).toEqual([]);
@@ -116,27 +122,28 @@ describe('upload cleanup', () => {
       UPLOAD_DIR: join(root, 'standard'),
       SECURE_UPLOAD_DIR: join(root, 'secure'),
     });
-    const manager = new TransferService(config)[mode];
+    const manager = new TransferService(config, metadataStore())[mode];
     const { writeToken } = await manager.create(groupId);
     const layout = paths(manager.storage.root, groupId);
     const name = mode === 'standard' ? 'note.txt' : Buffer.alloc(48).toString('base64url');
     const { slug } = await manager.upload(groupId, 'Bearer ' + writeToken, store =>
       store(name, 'original', Readable.from([Buffer.alloc(50)])),
     );
-    const folder = join(layout.thumbs, slug);
+    const { uuid: id } = await metadataStore().available(mode, groupId, slug);
+    const folder = join(layout.thumbs, id);
     const checks = (path: string) => vi.mocked(lstat).mock.calls.filter(([target]) => target === path);
-    expect(checks(folder)).toHaveLength(1);
+    expect(checks(folder)).toHaveLength(0);
 
-    // Charge the record's actual byte length, even if the JSON contains extra whitespace.
-    const record = (await readFile(layout.record, 'utf8')) + '\n';
-    await writeFile(layout.record, record);
     vi.mocked(lstat).mockClear();
-    const restored = new TransferService(config);
+    const restored = new TransferService(config, metadataStore());
     await restored.onModuleInit();
-    expect(checks(layout.record)).toHaveLength(1);
-    expect(checks(layout.manifest)).toHaveLength(0);
-    expect(checks(join(layout.directory, slug))).toHaveLength(1);
-    expect(restored.limits.budget.used).toBe(Buffer.byteLength(record) + 50);
+    expect(await readdir(layout.directory)).toEqual([id]);
+    expect(checks(join(layout.directory, id))).toHaveLength(1);
+    expect(restored.limits.budget.used).toBe(50);
+
+    vi.mocked(readdir).mockClear();
+    await restored[mode].cleanup();
+    expect(readdir).not.toHaveBeenCalled();
   });
 
   it('limits parallel removal of abandoned uploads during startup', async () => {
@@ -166,26 +173,95 @@ describe('upload cleanup', () => {
     expect(storage.budget.used).toBe(0);
   });
 
+  it.each(['standard', 'secure'] as const)('limits %s expiry candidates to the requested transfer and deadline', async mode => {
+    const store = metadataStore();
+    const transfers = new TransferService(new ConfigService({
+      UPLOAD_DIR: join(root, 'standard'),
+      SECURE_UPLOAD_DIR: join(root, 'secure'),
+    }), store);
+    const other = mode === 'standard' ? 'secure' : 'standard';
+    await transfers[mode].create(groupId);
+    await transfers[mode].create(otherId);
+    await transfers[other].create(groupId);
+    const slug = encode('x'.repeat(48));
+    const id = seedFile(mode, groupId, randomUUID(), slug, 50, now - hour, now);
+    seedFile(mode, groupId, randomUUID(), encode('y'.repeat(48)), 50, now - hour, now + 1);
+    seedFile(mode, otherId, randomUUID(), slug, 50, now - hour, now);
+    seedFile(other, groupId, randomUUID(), slug, 50, now - hour, now);
+
+    const candidates = [];
+    for await (const batch of store.expired(mode, now, groupId)) {
+      candidates.push(...batch);
+    }
+    expect(candidates).toEqual([{ id, transferUuid: groupId, slug, expiresAt: now }]);
+  });
+
+  it('pages through tied deadlines without skipping or repeating a failed removal', async () => {
+    const store = metadataStore();
+    await cleanup.create(groupId);
+    const expected = new Set<number>();
+    for (let i = 0; i < 130; i++) {
+      expected.add(seedFile('standard', groupId, randomUUID(), encode(String(i)), 0, now - hour, now));
+    }
+    let failed: number | undefined;
+    for await (const batch of store.expired('standard', now)) {
+      for (const file of batch) {
+        expect(expected.delete(file.id)).toBe(true);
+        if (!failed) {
+          failed = file.id;
+        } else {
+          await store.remove(file.id);
+        }
+      }
+    }
+    expect(expected.size).toBe(0);
+    expect(await store.files('standard', groupId)).toMatchObject([{ id: failed }]);
+  });
+
+  it('retries failed unlinks without forgetting the row or scanning managed files', async () => {
+    const auth = 'Bearer ' + (await cleanup.create(groupId)).writeToken;
+    const { slug } = await cleanup.upload(groupId, auth, store =>
+      store('item.txt', 'original', Readable.from(['contents'])));
+    const store = metadataStore();
+    const { id, uuid: fileUuid } = await store.available('standard', groupId, slug);
+    const directory = join(root, groupId);
+    const path = join(directory, fileUuid);
+    await expire(slug);
+    vi.mocked(readdir).mockClear();
+    vi.mocked(unlink).mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EBUSY' }));
+    await cleanup.cleanup();
+    expect(await store.find('standard', groupId, slug)).toMatchObject({ id });
+    expect(await readFile(path, 'utf8')).toBe('contents');
+    await expect(cleanup.reader.download(groupId, slug)).rejects.toMatchObject({ status: 404 });
+    await cleanup.cleanup();
+    expect(vi.mocked(readdir).mock.calls.some(([target]) => target === directory)).toBe(false);
+    expect(await store.find('standard', groupId, slug)).toBeUndefined();
+    await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(cleanup.storage.transfers.get(groupId)?.count).toBe(0);
+  });
+
   it('rechecks an expired original after a replacement is published during the scan', async () => {
     const auth = 'Bearer ' + (await cleanup.create(groupId)).writeToken;
     const upload = (value: string) =>
       cleanup.upload(groupId, auth, store => store('item.txt', 'original', Readable.from([value])));
     const { slug } = await upload('old');
-    const path = join(paths(root, groupId).directory, slug);
-    await setAge(path, hour);
+    const directory = paths(root, groupId).directory;
+    await expire(slug);
 
     let replaced = false;
-    vi.mocked(lstat).mockImplementation(async entry => {
-      const snapshot = await filesystem.lstat(entry);
-      if (entry === path && !replaced) {
+    const store = metadataStore();
+    const query = store.expired.bind(store);
+    vi.spyOn(store, 'expired').mockImplementation(async function* (mode, deadline) {
+      for await (const batch of query(mode, deadline)) {
         replaced = true;
         await upload('replacement');
+        yield batch;
       }
-      return snapshot;
     });
     await cleanup.cleanup();
     expect(replaced).toBe(true);
-    expect(await readFile(path, 'utf8')).toBe('replacement');
+    const replacementId = (await metadataStore().available('standard', groupId, slug)).uuid;
+    expect(await readFile(join(directory, replacementId), 'utf8')).toBe('replacement');
     expect(cleanup.storage.transfers.get(groupId)?.count).toBe(1);
     expect(errorLog).not.toHaveBeenCalled();
   });
@@ -216,8 +292,8 @@ describe('upload cleanup', () => {
     const auth = 'Bearer ' + (await manager.create(groupId)).writeToken;
     const { slug } = await manager.upload(groupId, auth, store =>
       store('item.txt', 'original', Readable.from(['old'])));
-    const path = join(paths(root, groupId).directory, slug);
-    await setAge(path, hour);
+    const directory = paths(root, groupId).directory;
+    await expire(slug);
 
     const events = new EventEmitter();
     const staged = once(events, 'staged');
@@ -227,24 +303,25 @@ describe('upload cleanup', () => {
       await once(events, 'publish');
     });
     await staged;
-    vi.mocked(rm).mockImplementationOnce(async (entry, options) => {
+    vi.mocked(unlink).mockImplementationOnce(async entry => {
       events.emit('publish');
-      await filesystem.rm(entry, options);
+      await filesystem.unlink(entry);
     });
 
     await Promise.all([manager.cleanup(), replacement]);
-    expect(await readFile(path, 'utf8')).toBe('replacement');
+    const replacementId = (await metadataStore().available('standard', groupId, slug)).uuid;
+    expect(await readFile(join(directory, replacementId), 'utf8')).toBe('replacement');
     const transfer = manager.storage.transfers.get(groupId)!;
     expect(transfer.count).toBe(1);
     expect(transfer.bytes).toBe(Buffer.byteLength('replacement'));
-    expect(manager.storage.budget.used).toBe(transfer.accessBytes + transfer.bytes);
+    expect(manager.storage.budget.used).toBe(transfer.bytes);
   });
 
   it.each(['standard', 'secure'] as const)('reports the latest %s receive status during cleanup', async mode => {
     const transfers = new TransferService(new ConfigService({
       UPLOAD_DIR: join(root, 'standard'),
       SECURE_UPLOAD_DIR: join(root, 'secure'),
-    }));
+    }), metadataStore());
     const receive = new ReceiveService(transfers);
     const { uuid, writeToken } = await receive.create(mode);
     const auth = 'Bearer ' + writeToken;
@@ -257,11 +334,11 @@ describe('upload cleanup', () => {
       store(name, 'original', Readable.from([Buffer.alloc(50)])),
     );
     await expect(receive.status(mode, uuid, auth)).resolves.toMatchObject({ readable: true });
-    await setAge(join(paths(manager.storage.root, uuid).directory, slug), hour);
+    await expire(slug, mode, uuid);
     let status: ReturnType<ReceiveService['status']> | undefined;
-    vi.mocked(rm).mockImplementationOnce(async (entry, options) => {
+    vi.mocked(unlink).mockImplementationOnce(async entry => {
       status = receive.status(mode, uuid, auth);
-      await filesystem.rm(entry, options);
+      await filesystem.unlink(entry);
     });
     await manager.cleanup();
     await expect(status).resolves.toMatchObject({ readable: false });
@@ -513,7 +590,7 @@ describe('upload cleanup', () => {
     const transfers = new TransferService(new ConfigService({
       UPLOAD_DIR: await directory('standard'),
       SECURE_UPLOAD_DIR: await directory('secure'),
-    }));
+    }), metadataStore());
     const other = mode === 'standard' ? transfers.secure : transfers.standard;
     const events = new EventEmitter();
     const failed = once(events, 'failed');
@@ -521,9 +598,9 @@ describe('upload cleanup', () => {
     vi.spyOn(other, 'cleanup').mockImplementationOnce(async () => {
       await release;
     });
-    vi.spyOn(transfers[mode].storage, 'recountUnowned').mockImplementationOnce(async () => {
+    vi.spyOn(transfers[mode].storage, 'recountUnowned').mockImplementationOnce(() => {
       events.emit('failed');
-      throw Object.assign(new Error(root), { code: 'EIO', path: root });
+      return Promise.reject(Object.assign(new Error(root), { code: 'EIO', path: root }));
     });
 
     const finished = vi.fn();

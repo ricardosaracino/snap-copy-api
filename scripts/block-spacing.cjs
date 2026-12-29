@@ -121,6 +121,24 @@ function requiredGaps(node, parent, grandparent, text, entries) {
   return gaps;
 }
 
+// Prettier and Oxlint expose different paths to the enclosing decorator.
+function spacing(node, parent, grandparent, decorator, text) {
+
+  const entries = listTypes.includes(node.type) ? moduleEntries(node, decorator) : undefined;
+
+  const items = entries ?? (bodyTypes.includes(node.type) ? node.body : undefined);
+
+  if (!items?.length && !isEmptyBlock(node, text)) {
+    return;
+  }
+
+  return {
+    items,
+    inModule: Boolean(entries),
+    gaps: items.length ? requiredGaps(node, parent, grandparent, text, entries) : new Map([[0, 1]]),
+  };
+}
+
 function firstToken(sourceCode, next, previous) {
 
   // TypeScript places decorators on the declaration, before the export token.
@@ -159,22 +177,21 @@ const rule = {
 
       const grandparent = node.parent?.parent;
 
-      const entries = moduleEntries(
+      const context = spacing(
         node,
+        node.parent,
+        grandparent,
         node.type === 'ArrayExpression' ? grandparent?.parent?.parent : grandparent,
+        sourceCode.text,
       );
 
-      const items = entries ?? node.body;
-
-      if (!items?.length && !isEmptyBlock(node, sourceCode.text)) {
+      if (!context) {
         return;
       }
 
-      const gaps = items.length
-        ? requiredGaps(node, node.parent, grandparent, sourceCode.text, entries)
-        : new Map([[0, 1]]);
+      const { items, gaps, inModule } = context;
 
-      const singleNewlineMessage = entries ? 'metadata' : items.length ? 'imports' : 'emptyBlock';
+      const singleNewlineMessage = inModule ? 'metadata' : items.length ? 'imports' : 'emptyBlock';
 
       for (const [index, newlines] of gaps) {
         const previous = items[index - 1] ?? sourceCode.getFirstToken(node);
@@ -188,7 +205,7 @@ const rule = {
 
         const distance = first.loc.start.line - last.loc.end.line;
 
-        if (distance === newlines || (entries && distance === 0)) {
+        if (distance === newlines || (inModule && distance === 0)) {
           continue;
         }
 
@@ -229,26 +246,24 @@ const printer = {
 
     const { node, parent, grandparent } = path;
 
-    if (isEmptyBlock(node, options.originalText)) {
+    const context = spacing(
+      node,
+      parent,
+      grandparent,
+      node.type === 'ArrayExpression' ? path.getParentNode(3) : grandparent,
+      options.originalText,
+    );
+
+    if (context?.items.length === 0) {
       return ['{', doc.builders.hardline, '}'];
     }
 
     // Keep the existing spacing in documentation snippets apart from empty bodies.
-    if (options.parentParser === 'markdown') {
+    if (!context || options.parentParser === 'markdown') {
       return printers.estree.print(path, options, print, args);
     }
 
-    const entries = listTypes.includes(node.type)
-      ? moduleEntries(node, node.type === 'ArrayExpression' ? path.getParentNode(3) : grandparent)
-      : undefined;
-
-    const items = entries ?? (bodyTypes.includes(node.type) ? node.body : undefined);
-
-    if (!items?.length) {
-      return printers.estree.print(path, options, print, args);
-    }
-
-    const gaps = requiredGaps(node, parent, grandparent, options.originalText, entries);
+    const { items, gaps } = context;
 
     // Prettier preserves blank lines. Mask extra newlines between entries in the parent's
     // spacing input only, keeping source offsets and the text printed for each child intact.

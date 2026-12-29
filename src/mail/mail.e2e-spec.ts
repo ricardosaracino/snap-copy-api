@@ -1,10 +1,8 @@
 import { type INestApplication, Logger } from '@nestjs/common';
 import type { MailtrapClient } from 'mailtrap';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
 import request from 'supertest';
-import { createTestApp } from '../../test/create-test-app.js';
+import { closeTestApp, createTestApp } from '../../test/create-test-app.js';
+import { createTestDirectory } from '../../test/temp-directory.js';
 
 describe('MailController (e2e)', () => {
   let app: INestApplication;
@@ -17,7 +15,7 @@ describe('MailController (e2e)', () => {
   };
 
   beforeAll(async () => {
-    directory = await mkdtemp(join(tmpdir(), 'snap-copy-mail-test-'));
+    directory = await createTestDirectory('mail-test');
     app = await createTestApp({ UPLOAD_DIR: directory }, send);
   });
 
@@ -32,9 +30,7 @@ describe('MailController (e2e)', () => {
   });
 
   afterAll(async () => {
-    await app?.close();
-    expect(dirname(directory)).toBe(resolve(tmpdir()));
-    await rm(directory, { recursive: true, force: true });
+    await closeTestApp(app, directory);
   });
 
   function sentMail() {

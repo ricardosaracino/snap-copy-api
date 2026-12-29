@@ -1,17 +1,20 @@
 import type { INestApplication } from '@nestjs/common';
-import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { link, mkdir, readdir, readFile, symlink, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import request from 'supertest';
-import { createTestApp } from '../../test/create-test-app.js';
+import { closeTestApp, createTestApp } from '../../test/create-test-app.js';
+import { storedAccess, storedId } from '../../test/database.js';
 import { encode, groupId, otherId, sender, uploadStandard } from '../../test/groups.js';
+import { createTestDirectory } from '../../test/temp-directory.js';
+import { TransferService } from '../transfer/transfer.service.js';
 
 describe('Standard uploads (e2e)', () => {
   let app: INestApplication;
   let directory: string;
 
   beforeEach(async () => {
-    directory = await mkdtemp(join(tmpdir(), 'snap-copy-upload-test-'));
+    directory = await createTestDirectory('upload-test');
     app = await createTestApp({ UPLOAD_DIR: directory });
   });
 
@@ -28,9 +31,9 @@ describe('Standard uploads (e2e)', () => {
     await request(server).put(transfer).expect(409);
     const path = '/upload/' + groupId;
     const name = encode('file.txt');
-    const record = await readFile(join(directory, encode(groupId), 'access.json'), 'utf8');
-    expect(record).not.toContain(auth.slice(7));
-    expect(Object.keys(JSON.parse(record)).sort()).toEqual(['digest', 'expiresAt']);
+    const record = await storedAccess(app, groupId);
+    expect(JSON.stringify(record)).not.toContain(auth.slice(7));
+    expect(record.digest).toMatch(/^[a-f0-9]{64}$/);
     await request(server).post(path).attach('file', Buffer.from('no'), 'file.txt').expect(401);
     await request(server).post(path).set('Authorization', wrong)
       .attach('file', Buffer.from('no'), 'file.txt').expect(401);
@@ -69,14 +72,13 @@ describe('Standard uploads (e2e)', () => {
       .delete('/upload/' + uuid + '/' + encode('hello.txt'))
       .set('Authorization', auth)
       .expect(204);
-    expect(await readdir(join(directory, encode(uuid)))).toEqual(['access.json']);
+    expect(await readdir(join(directory, uuid))).toEqual([]);
   });
 
-  it('saves a file under the encoded UUID and overwrites the same filename', async () => {
+  it('uses UUID paths and replaces the original without changing the slug', async () => {
     const endpoint = `/upload/${groupId}`;
-    const encodedUuid = encode(groupId);
     const slug = 'c2FtcGxlLnR4dA';
-    const path = join(directory, encodedUuid, slug);
+    let id = '';
 
     for (const text of ['first contents', 'new']) {
       const saved = await request(app.getHttpServer())
@@ -88,16 +90,19 @@ describe('Standard uploads (e2e)', () => {
         slug, filename: 'sample.txt', size: Buffer.byteLength(text),
         expiresAt: expect.any(String), thumbnailUrl: null, thumbnailLargeUrl: null,
       });
-      expect(await readFile(path, 'utf8')).toBe(text);
+      const next = await storedId(app, groupId, slug);
+      expect(next).toMatch(/^[a-f0-9-]{36}$/);
+      expect(next).not.toBe(id);
+      id = next;
+      expect(await readFile(join(directory, groupId, id), 'utf8')).toBe(text);
     }
-    expect(await readdir(join(directory, encodedUuid))).toEqual(['access.json', slug].sort());
-    expect(await readdir(directory)).toEqual(['.incoming', encodedUuid]);
+    expect(await readdir(join(directory, groupId))).toEqual([id]);
+    expect(await readdir(directory)).toEqual(['.incoming', groupId]);
   });
 
   it.each([groupId, otherId])(
-    'encodes UUID %s and a Unicode filename as single path components',
+    'keeps the Unicode filename out of paths for %s',
     async (uuid) => {
-      const encodedUuid = encode(uuid);
       const originalFilename = 'résumé 📄.txt';
       const slug = Buffer.from(originalFilename, 'utf8').toString(
         'base64url',
@@ -107,18 +112,16 @@ describe('Standard uploads (e2e)', () => {
       const saved = await uploadStandard(app, uuid, originalFilename, contents);
       expect(saved).toBe(slug);
 
-      expect(await readFile(join(directory, encodedUuid, slug))).toEqual(
+      const id = await storedId(app, uuid, slug);
+      expect(await readFile(join(directory, uuid, id))).toEqual(
         contents,
       );
-      expect(await readdir(join(directory, encodedUuid))).toEqual([
-        'access.json',
-        slug,
-      ].sort());
-      expect(await readdir(directory)).toEqual(['.incoming', encodedUuid]);
+      expect(await readdir(join(directory, uuid))).toEqual([id]);
+      expect(await readdir(directory)).toEqual(['.incoming', uuid]);
     },
   );
 
-  it('round trips a standard UUID and the largest Unicode filename that fit on disk', async () => {
+  it('round trips a standard UUID and the largest supported Unicode filename', async () => {
     const filename = 'é'.repeat(95) + 'x';
     const slug = encode(filename);
     expect(slug).toHaveLength(255);
@@ -157,23 +160,22 @@ describe('Standard uploads (e2e)', () => {
       .delete('/upload/' + groupId + '/' + encode(filename))
       .set('Authorization', auth)
       .expect(400);
-    expect(await readdir(directory)).toEqual(['.incoming', encode(groupId)]);
+    expect(await readdir(directory)).toEqual(['.incoming', groupId]);
     expect(await readdir(join(directory, '.incoming'))).toEqual([]);
   });
 
   it('rejects JSON before staging or renewing a standard upload', async () => {
     const auth = await sender(app, groupId);
-    const group = join(directory, encode(groupId));
-    const record = join(group, 'access.json');
-    const previous = await readFile(record, 'utf8');
+    const group = join(directory, groupId);
+    const previous = await storedAccess(app, groupId);
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
     await request(app.getHttpServer())
       .post(`/upload/${groupId}`)
       .set('Authorization', auth)
       .send({})
       .expect(415);
-    expect(await readdir(group)).toEqual(['access.json']);
-    expect(await readFile(record, 'utf8')).toBe(previous);
+    expect(await readdir(group)).toEqual([]);
+    expect(await storedAccess(app, groupId)).toEqual(previous);
     expect(await readdir(directory)).not.toContain('.incoming');
   });
 
@@ -195,7 +197,7 @@ describe('Standard uploads (e2e)', () => {
     const name = encode('file.txt');
     await mkdir(target);
     await writeFile(join(target, name), 'keep');
-    await symlink(target, join(directory, encode(groupId)), 'junction');
+    await symlink(target, join(directory, groupId), 'junction');
 
     const server = app.getHttpServer();
     await request(server).get(`/download/${groupId}`).expect(404);
@@ -212,11 +214,13 @@ describe('Standard uploads (e2e)', () => {
 
   it('refuses to list, read, replace or delete hard-linked originals', async () => {
     const target = join(directory, 'other.txt');
-    const group = join(directory, encode(groupId));
+    const group = join(directory, groupId);
     const name = encode('file.txt');
-    await sender(app, groupId);
+    await uploadStandard(app, groupId, 'file.txt', Buffer.from('test'));
+    const id = await storedId(app, groupId, name);
+    await unlink(join(group, id));
     await writeFile(target, 'keep');
-    await link(target, join(group, name));
+    await link(target, join(group, id));
 
     const server = app.getHttpServer();
     await request(server).get(`/download/${groupId}`).expect(200, { files: [] });
@@ -228,7 +232,7 @@ describe('Standard uploads (e2e)', () => {
       .expect(404);
     await request(server).delete(`/upload/${groupId}/` + name).set('Authorization', await sender(app, groupId)).expect(404);
     expect(await readFile(target, 'utf8')).toBe('keep');
-    expect(await readFile(join(group, name), 'utf8')).toBe('keep');
+    expect(await readFile(join(group, id), 'utf8')).toBe('keep');
   });
 
   it('rejects a linked staging directory before storing a multipart file', async () => {
@@ -241,7 +245,7 @@ describe('Standard uploads (e2e)', () => {
       .attach('file', Buffer.from('new'), 'file.txt')
       .expect(404);
     expect(await readdir(target)).toEqual([]);
-    expect(await readdir(directory)).toEqual(['.incoming', encode(groupId), 'other']);
+    expect(await readdir(directory)).toEqual(['.incoming', groupId, 'other']);
   });
 
   describe('DELETE /upload/:uuid/:slug', () => {
@@ -294,13 +298,13 @@ describe('Standard uploads (e2e)', () => {
         .expect(404, notFound);
       expect(
         await readFile(
-          join(directory, encode(uuid), retainedSlug),
+          join(directory, uuid, await storedId(app, uuid, retainedSlug)),
           'utf8',
         ),
       ).toBe('keep');
       expect(
         await readFile(
-          join(directory, encode(otherId), slug),
+          join(directory, otherId, await storedId(app, otherId, slug)),
           'utf8',
         ),
       ).toBe('other group');
@@ -314,7 +318,7 @@ describe('Standard uploads (e2e)', () => {
         .delete(`/upload/${uuid}/${slug}`)
         .set('Authorization', await sender(app, uuid))
         .expect(204);
-      expect(await readdir(join(directory, encode(uuid)))).toEqual(['access.json']);
+      expect(await readdir(join(directory, uuid))).toEqual([]);
       await request(app.getHttpServer())
         .get(`/download/${uuid}`)
         .expect(200, { files: [] });
@@ -374,10 +378,10 @@ describe('Standard uploads (e2e)', () => {
           Buffer.from('Unicode contents'),
         );
         await request(app.getHttpServer())
-          .delete(`/upload/${encodeURIComponent(uuid)}/${slug}`)
+          .delete(`/upload/${uuid}/${slug}`)
           .set('Authorization', await sender(app, uuid))
           .expect(204);
-        expect(await readdir(join(directory, encode(uuid)))).toEqual(['access.json']);
+        expect(await readdir(join(directory, uuid))).toEqual([]);
       },
     );
 
@@ -386,16 +390,18 @@ describe('Standard uploads (e2e)', () => {
       async (name) => {
         const uuid = groupId;
         const slug = encode(name);
-        const bucket = join(directory, encode(uuid));
+        const bucket = join(directory, uuid);
         await sender(app, uuid);
         await writeFile(join(directory, 'outside.txt'), 'keep outside file');
-        await writeFile(join(bucket, slug), 'encoded entry');
+        await app.get(TransferService).standard.upload(uuid, await sender(app, uuid), store =>
+          store(name, 'original', Readable.from(['encoded entry'])),
+        );
 
         await request(app.getHttpServer())
           .delete(`/upload/${uuid}/${slug}`)
           .set('Authorization', await sender(app, uuid))
           .expect(204);
-        expect(await readdir(bucket)).toEqual(['access.json']);
+        expect(await readdir(bucket)).toEqual([]);
         expect(await readFile(join(directory, 'outside.txt'), 'utf8')).toBe(
           'keep outside file',
         );
@@ -405,7 +411,7 @@ describe('Standard uploads (e2e)', () => {
     it('returns 404 for a directory without deleting its contents', async () => {
       const uuid = groupId;
       const slug = encode('folder');
-      const folder = join(directory, encode(uuid), slug);
+      const folder = join(directory, uuid, slug);
       await sender(app, uuid);
       await mkdir(folder, { recursive: true });
       await writeFile(join(folder, 'keep.txt'), 'keep contents');
@@ -441,18 +447,16 @@ describe('Standard uploads (e2e)', () => {
       expect(
         responses.find((response) => response.status === 404)?.body,
       ).toEqual(notFound);
-      expect(await readdir(join(directory, encode(uuid)))).toEqual(['access.json']);
+      expect(await readdir(join(directory, uuid))).toEqual([]);
 
       await upload(uuid, 'sample.txt', Buffer.from('replacement'));
       await request(app.getHttpServer()).delete(endpoint).set('Authorization', await sender(app, uuid)).expect(204);
-      expect(await readdir(join(directory, encode(uuid)))).toEqual(['access.json']);
+      expect(await readdir(join(directory, uuid))).toEqual([]);
     });
   });
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    await app.close();
-    expect(dirname(directory)).toBe(resolve(tmpdir()));
-    await rm(directory, { recursive: true, force: true });
+    await closeTestApp(app, directory);
   });
 });

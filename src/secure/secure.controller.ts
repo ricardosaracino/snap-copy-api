@@ -21,7 +21,7 @@ export class SecureController extends TransferController {
   @Put(transferRoutes.manifest + '/:uuid')
   async publish(
     @Param('uuid') uuid: string,
-    @Headers('authorization') authorization: string,
+    @Headers('authorization') authorization: string | undefined,
     @Body() data: unknown,
     @Res({ passthrough: true }) response: Response,
   ) {
