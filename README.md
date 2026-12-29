@@ -527,7 +527,7 @@ The API stores and returns every nonempty `thumbnail` byte for byte. There is no
 
 ## Storage and cleanup
 
-See the [SQLite WAL handoff](handoffs/sqlite-wal.md) for proposed receipt and burn storage. The current API uses filesystem storage.
+The [SQLite WAL handoff](handoffs/sqlite-wal.md) covers transfer access, file expiry and [Secure manifest storage](handoffs/secure-manifest.md). The following layout describes the current filesystem implementation.
 
 ### Standard transfers
 

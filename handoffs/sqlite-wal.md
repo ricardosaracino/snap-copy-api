@@ -1,24 +1,84 @@
-# SQLite WAL for the Snap Copy API
+# SQLite WAL for existing Snap Copy transfers
 
-[API handoffs](README.md) · [Storage decision](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/handoffs/sqlite-wal.md) · [Ops handoff](https://github.com/ricardosaracino/snap-copy-ops/blob/main/handoffs/sqlite-wal.md) · [Roadmap](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/ROADMAP.md#sqlite-wal)
+[API handoffs](README.md) · [Secure manifest](secure-manifest.md) · [Storage decision](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/handoffs/sqlite-wal.md) · [Ops rollout](https://github.com/ricardosaracino/snap-copy-ops/blob/main/handoffs/sqlite-wal.md) · [Roadmap](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/ROADMAP.md#sqlite-wal)
 
-**Proposed prerequisite for [transfer receipts](transfer-receipts.md) and [burn after download](burn-after-download.md).** Build the storage layer first. Keep both features disabled until their own API and client checks pass.
+**Implementation handoff for the existing v2 API.** Store transfer access, per-file expiry,
+sizes and Secure Copy manifests in one local SQLite database. Preserve Standard, Secure and
+Reverse Copy behaviour, HTTP responses and live notifications. The running implementation
+still uses the [filesystem layout](../README.md#storage-and-cleanup).
 
-The invariant is simple. Once the server acknowledges a burn, no restart, replacement or cleanup failure can make that file revision readable again.
+## Storage ownership
 
-## Start from the current API
+| Location       | Responsibility                                                                                                                |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `transfers`    | Internal primary key, unique `(mode, uuid)`, `token_digest`, `expires_at`, optional `receive_id` and optional `manifest_json` |
+| `files`        | Internal file ID, transfer foreign key, current slug, original and preview sizes, publication time, fixed `expires_at`        |
+| Upload roots   | Originals, previews and temporary upload bytes. Retain path validation, separate mode roots and private permissions.          |
+| Process memory | Active uploads, pending byte reservations, operation queues, receive sessions, sockets and unused tickets                     |
 
-- Preserve the [v2.1 transfer flow](../README.md#reverse-copy), existing HTTP response shapes, Standard and Secure routes, and sender permissions. A restart still ends Reverse Copy writes, restores published files as read-only and drops unused event tickets.
-- Keep originals, previews, staging and `manifest.json` on local disk. Keep `access.json` authoritative for existing sender access and transfer deadlines during this phase. Do not import ordinary transfers as protected files or change the encryption format.
-- Introduce one shared NestJS persistence provider for both modes. Keep a single API process. Reuse [path checks](../src/transfer/transfer-paths.ts), [operation ordering](../src/transfer/transfer-manager.ts), [read authorization](../src/transfer/transfer-reader.ts), [restoration](../src/transfer/transfer-storage.ts) and [cleanup](../src/cleanup.service.ts). Keep SQL out of controllers.
+Use UTC epoch milliseconds internally and retain the existing ISO 8601 HTTP values. Index file and
+transfer deadlines separately. Enforce one current file per transfer and slug. Use a fresh internal
+file ID for replacements. Treat Standard slugs as sensitive because they encode the original name.
+Store no additional plaintext names, raw write tokens, passphrases or unwrapped keys.
 
-## 1. Open the database before serving traffic
+## Database schema
 
-1. Validate the server-only `DATABASE_PATH`. Production uses `/var/lib/snapcopy/v2/database/snapcopy.db` on local storage. Require a private, writable parent outside the application, web and both upload roots. Reject directory overlap, unsafe links or an unexpected file. Never expose the setting in `GET /environment`.
-2. Choose one supported Node binding for all deployments and tests. Check the embedded engine with `SELECT sqlite_version()`. Require the [WAL-reset fix](https://sqlite.org/wal.html) in 3.51.3 or later, or a verified patched build. Report the engine and schema version privately at startup. A separate CLI version is insufficient.
-3. Allow creation only through an explicit first-install path on a verified new volume. Record the database identity outside replaceable builds. On normal opens require the expected existing file and identity. Missing state, a newer schema, failed migration or unavailable WAL keeps the API unready. Do not silently create an empty replacement.
-4. Set WAL outside a transaction. Apply the connection settings below on every open, before migration or use. Read each setting back and reject mismatches. Keep automatic checkpoints enabled initially.
-5. Apply ordered, versioned migrations once under a single writer. Record the schema version in the same transaction as each migration. Reconcile database and disk state before accepting requests. Close the connection after in-flight work drains on shutdown.
+### transfers
+
+| Column          | Type      | Description                                       |
+| --------------- | --------- | ------------------------------------------------- |
+| `id`            | INTEGER   | Internal primary key                              |
+| `uuid`          | TEXT      | Existing normalized transfer UUID                 |
+| `mode`          | TEXT      | Standard or Secure                                |
+| `token_digest`  | TEXT      | Existing `access.json` field `digest`             |
+| `receive_id`    | TEXT NULL | Existing `receiveId` marker for Reverse Copy      |
+| `manifest_json` | TEXT NULL | Single validated v2 manifest for Secure transfers |
+| `created_at`    | INTEGER   | Transfer creation time for new transfers          |
+| `expires_at`    | INTEGER   | Current transfer deadline from `expiresAt`        |
+
+Enforce `UNIQUE(mode, uuid)`. Require a null manifest for Standard transfers. Legacy access
+records lack a creation timestamp. Allow `created_at` to be null for those imports if the
+original time is unknown. Never derive it from a renewed deadline.
+
+### files
+
+| Column                  | Type    | Description                                           |
+| ----------------------- | ------- | ----------------------------------------------------- |
+| `id`                    | INTEGER | Internal primary key identifying a single publication |
+| `transfer_id`           | INTEGER | Foreign key to `transfers.id`                         |
+| `slug`                  | TEXT    | Existing encoded storage name                         |
+| `size_bytes`            | INTEGER | Original file size                                    |
+| `thumbnail_bytes`       | INTEGER | Thumbnail size, zero when absent                      |
+| `thumbnail_large_bytes` | INTEGER | Large thumbnail size, zero when absent                |
+| `created_at`            | INTEGER | Upload completion time                                |
+| `expires_at`            | INTEGER | Fixed file deadline                                   |
+
+Enforce `UNIQUE(transfer_id, slug)`. Record sizes in bytes. Use parameterized queries and
+verify index usage on both expiry paths.
+
+```sql
+CREATE INDEX idx_transfers_expires_at ON transfers(expires_at);
+CREATE INDEX idx_files_expires_at ON files(expires_at);
+CREATE INDEX idx_files_transfer_id ON files(transfer_id);
+```
+
+## Open and verify the database
+
+1. Use one NestJS provider for both transfer modes and one API process. Validate the private
+   `DATABASE_PATH` outside both upload roots, the web root and application directories. Production
+   target is `/var/lib/snapcopy/v2/database/snapcopy.db`. Reuse the
+   [path checks](../src/transfer/transfer-paths.ts). Reject overlap, unsafe links and unexpected
+   files. Keep the setting out of `GET /environment`.
+2. Verify the actual binding using `SELECT sqlite_version()`. Require the
+   [WAL-reset fix](https://sqlite.org/wal.html) in SQLite 3.51.3 or later, or a verified patched
+   build. Use one explicit initialization procedure. On subsequent starts require the expected
+   database identity and a compatible schema. A missing database must never trigger an empty reset.
+3. Set WAL outside a transaction. Apply and verify the settings below on every connection. Start
+   with automatic checkpoints. Run versioned migrations under a single writer, advancing the
+   schema version in the same transaction as each migration. Refuse readiness on failure.
+4. Keep synchronous waits off the NestJS request thread. Bound the work queue and lock wait.
+   Keep transactions short. Never hold a transaction during streaming, rendering or socket I/O.
+   Drain work and close the provider on shutdown.
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -27,49 +87,71 @@ PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 ```
 
-Five seconds is an initial lock wait limit. Keep synchronous database waits off the NestJS request thread, for example by owning a synchronous connection in a dedicated worker. Bound the queue and report overload explicitly. Never hold a transaction open while streaming bytes, writing previews, awaiting a client or dispatching a socket event.
+## Transfer access and manifest
 
-## 2. Define the minimum durable state
+- Replace `access.json` reads and writes in [transfer access](../src/common/transfer-access.ts)
+  with row lookups and conditional updates. Retain the token format, digest comparison,
+  transfer lock and [renewal rules](../README.md#transfer-and-file-deadlines). Only eligible
+  successful authenticated operations renew a live transfer. Status checks, anonymous reads
+  and failed operations cannot extend it.
+- Keep the [Reverse Copy](../README.md#reverse-copy) receive deadline separate from transfer
+  expiry. Persist the receive marker only. A restart ends writes, discards unused tickets,
+  reclaims empty receive transfers and keeps published files readable until expiry.
+- Follow the [Secure manifest handoff](secure-manifest.md). The client supplies the complete v2
+  object. Validate and store one compact JSON value on the Secure transfer. Preserve first write,
+  retry, conflict, reservation and pending-upload behaviour. Retire both JSON files after cutover.
 
-| Proposed record  | Identity and constraints                                                                         | Retention                                                             |
-| ---------------- | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| Transfer policy  | Unique mode and transfer UUID, immutable policy flags, receipt-reader grant digest               | Until transfer expiry or explicit deletion, subject to cleanup safety |
-| File revision    | Fresh immutable revision ID, transfer reference, opaque object reference, fixed expiry and state | While readable or awaiting safe disposal                              |
-| Download claim   | Revision, claim ID, confirmation-token digest, stream state and lease deadline                   | Until release, confirmation or timeout                                |
-| Receipt          | Unique claim and request identity, revision, confirmed time and stored response                  | Until the sender's result deadline                                    |
-| Pending disposal | Unique revision, opaque cleanup target and retry state                                           | Until originals and all preview variants are gone                     |
+## Files and expiry
 
-Add foreign keys, uniqueness for a single active burn claim per revision and indexes for expiry and pending cleanup. Store UTC deadlines consistently. Use an explicit state change to retire an expired claim before inserting its replacement in the same transaction. Keep raw tokens, keys, plaintext names, clipboard content, personal identifiers and file bytes out of the database and logs.
+1. At publication calculate the fixed deadline from the completion timestamp plus the current
+   `UPLOAD_RETENTION_MINUTES`. Persist it once. Transfer renewal, restart and later configuration
+   changes must leave existing file deadlines intact. A replacement gets its own deadline.
+2. Keep the [manager](../src/transfer/transfer-manager.ts) responsible for per-transfer ordering.
+   The [reader](../src/transfer/transfer-reader.ts) checks both deadlines and current file identity.
+   Omit expired entries from listings and reject new original, preview and single-file delete
+   requests with `404` immediately. Preserve already streaming downloads.
+3. Use indexed due rows for the existing [minute sweep](../src/cleanup.service.ts) and reclaim
+   expired bytes before rejecting capacity-limited uploads. Recheck identity under the transfer
+   lock before removal. Delete the correct original and previews. Retain failed cleanup work
+   and its byte charge until removal succeeds.
+4. Preserve all existing file, transfer and storage limits. Count the equivalent compact access
+   record against the shared budget and the manifest against both applicable budgets. Keep
+   original, preview, staged and reserved bytes accounted for without duplication. Track database
+   and WAL disk headroom separately. Rebuild committed totals on restart.
 
-A receive-session event counter can reset. Never use it, the filename, the slug, size or timestamp as a file revision. A replacement must get a different immutable identity even if the displayed name and bytes are identical.
+Bind the current UTC time in milliseconds to the file sweep query. Process expired transfers
+separately. Keep a file row until the original and its previews have been removed successfully.
 
-## 3. Make disk and database recovery explicit
+```sql
+SELECT id, transfer_id, slug
+FROM files
+WHERE expires_at <= ?;
+```
 
-SQLite cannot commit a filesystem rename. Record an intent before publishing an opted-in file. Keep its bytes in a private, revision-specific location that ordinary v2 directory scans cannot serve. Mark it available only after the bytes and previews are ready. Bind the protected transfer to durable on-disk policy identification before making any bytes visible. Missing or conflicting policy state must deny access.
+## Cutover and recovery
 
-On startup, resolve incomplete publications, reclaim abandoned staging, retire expired leases and retry pending disposal. Preserve existing budget accounting for originals, previews and failed removals. Never rebuild protected availability by listing the filesystem alone.
+- With traffic stopped and both storage roots backed up, import valid existing transfers using
+  the existing access and manifest validators. Preserve mode, UUID, token digest, exact deadline
+  and receive marker. For legacy files use [fileExpiryMs](../src/common/upload-retention.ts)
+  with the original modification time and pre-migration retention. Do not restart a clock at import.
+- Distinguish an unpublished Secure manifest from a damaged one. Stop on malformed records,
+  path conflicts or inconsistent counts. Check rows, bytes, reservations, expiry and manifest
+  values against the source. Repeated or interrupted imports must not duplicate records or
+  resurrect deleted transfers. Mark import complete before retiring legacy JSON files.
+- After verification, make SQLite authoritative. Never fall back to stale sidecars or rebuild
+  access from loose files. Keep the rollback copy outside both roots. Follow the
+  [Ops rollback criteria](https://github.com/ricardosaracino/snap-copy-ops/blob/main/handoffs/sqlite-wal.md#5-rollback-criteria).
+- File operations and SQL commits can fail independently. Persist pending work before replacing
+  or deleting bytes. Use distinct staging or retirement paths per operation so recovery cannot
+  unlink a replacement. Keep incomplete files unavailable. Reconcile pending operations, missing
+  files, orphaned previews and abandoned staging in [startup restoration](../src/transfer/transfer-storage.ts)
+  before accepting requests. A deleted transfer must stay inaccessible during cleanup retries.
 
-## 4. Enforce delivery transitions
+## Acceptance
 
-| Operation            | Required behaviour                                                                                                                                                                                                                    |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claim                | Inside a short write transaction, check policy, permission, current revision and expiry. Grant one exclusive live lease for burn. A competing client gets a retryable busy result.                                                    |
-| Read                 | Gate every original route including direct, legacy and range paths. Authorize under the same per-transfer order as mutation. A preview, listing or HEAD never consumes a claim.                                                       |
-| Cancel or disconnect | Release the claim or let it expire within the file deadline. A server stream ending alone cannot confirm a save.                                                                                                                      |
-| Confirm              | Validate the matching token, claim, completed stream, revision and client acknowledgement. Commit the receipt, idempotent response and, for burn, the consumed state and disposal request together. Return success only after commit. |
-| Retry or replace     | Replaying a confirmed request returns the stored result. A stale unconfirmed claim cannot affect a replacement. A failed write must never report success.                                                                             |
-| Notify and remove    | Publish a scoped change after commit. For burn only, block listing, preview and original access immediately. Remove only the consumed revision's files. Retry failures through the existing minute sweep.                             |
-
-Retain the consumption guard until no affected bytes can be served, even if the last receipt expires. After expiry keep only the minimum cleanup state. Sender status queries and socket activity cannot renew the file deadline. Reconcile during startup even when notifications were lost.
-
-## Acceptance and handoff
-
-Use real temporary on-disk databases with independent connections and synthetic Standard and Secure transfers. Run `npm run check` when implementing the change. Record the engine, migration version and results for [case DB](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/TESTING.md#sqlite-wal-recovery).
-
-- Bootstrap, upgrade a populated database twice, interrupt a migration and reject an unsupported schema. Verify a missing database cannot become a fresh empty deployment.
-- Race two readers. Interrupt before commit, after commit before the HTTP reply and after commit before file removal. Before commit, expect no success or consumption. After commit, verify the same confirmation response, one receipt and no reopened read path for a burn.
-- Replace a same-name file before a stale confirmation. Verify the new original and its previews survive deferred cleanup. Cover failed decryption, expired claims, disk full, read-only storage and lock contention.
-- Exercise ordinary transfers that predate SQLite, including Secure manifests, deadlines, storage limits and Reverse Copy restart behaviour. Confirm that no new public settings leak.
-- Deliver migrations, runtime checks, failure signals and a tested recovery procedure to Ops before enabling receipts. Implement burn only after receipt verification passes.
-
-[SQLite WAL](https://sqlite.org/wal.html) · [Connection settings](https://sqlite.org/pragma.html) · [Transactions](https://sqlite.org/lang_transaction.html)
+Run `npm run check` when implementing the API and the shared
+[DB checks](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/TESTING.md#sqlite-wal-recovery) against real temporary
+databases. Include a pre-migration link in each mode, same UUID across modes, renewal during
+cleanup, replacement at expiry, concurrent uploads, restart with and without a manifest,
+interrupted imports, failed unlinks, disk full, lock contention and missing or incompatible
+database files. Verify that current clients continue to work unchanged.
