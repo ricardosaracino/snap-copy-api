@@ -1,18 +1,13 @@
 import { NotFoundException } from '@nestjs/common';
 import { join } from 'node:path';
+import type { FileRecord } from '../transfer/file-metadata.store.js';
 import {
   largeThumbnailRoute,
   type TransferMode,
   transferPrefixes,
   transferRoutes,
 } from '../transfer/transfer-routes.js';
-import {
-  FILE_CONCURRENCY,
-  forEachConcurrent,
-  isRealPath,
-  listedFile,
-  readDirectory,
-} from './file-system.js';
+import { isRealPath, listedFile } from './file-system.js';
 
 export const previewNames = {
   small: 'thumbnail.webp',
@@ -58,57 +53,42 @@ export function thumbnailUrls(
 
   return {
     small: smallBytes ? `${prefix}/${uuid}/${fileUuid}` : null,
-    large: largeBytes ? `${largeThumbnailRoute}/${uuid}/${fileUuid}` : null,
+    large: mode === 'standard' && largeBytes ? `${largeThumbnailRoute}/${uuid}/${fileUuid}` : null,
   };
+}
+
+export function hasPreview(file: FileRecord, variant: ThumbnailVariant, mode: TransferMode) {
+
+  return variant === 'small'
+    ? file.thumbnailBytes > 0
+    : mode === 'standard' && file.thumbnailLargeBytes > 0;
 }
 
 export async function previewUrls(
   directory: string,
   transferUuid: string,
-  files: readonly { uuid: string }[],
+  file: FileRecord,
   mode: TransferMode,
-): Promise<Map<string, ThumbnailUrls>> {
+): Promise<ThumbnailUrls | undefined> {
 
-  const urls = new Map<string, ThumbnailUrls>();
+  const small = hasPreview(file, 'small', mode);
 
-  const entries = await readDirectory(directory);
+  const large = hasPreview(file, 'large', mode);
 
-  if (!entries.length) {
-    return urls;
+  if (!small && !large) {
+    return undefined;
   }
 
-  // Only probe preview directories that exist for the requested originals.
-  const folders = new Set<string>();
+  const folder = join(directory, file.uuid);
 
-  for (const entry of entries) {
-    if (entry.isDirectory()) {
-      folders.add(entry.name);
-    }
+  if (!(await isRealPath(folder))) {
+    return undefined;
   }
 
-  const secure = mode === 'secure';
+  // The caller already limits concurrent files. Check one variant per worker at a time.
+  const smallBytes = small ? (await listedFile(join(folder, previewNames.small)))?.size : undefined;
 
-  const available = files.filter(({ uuid }) => folders.has(uuid));
+  const largeBytes = large ? (await listedFile(join(folder, previewNames.large)))?.size : undefined;
 
-  await forEachConcurrent(
-    available,
-    async ({ uuid }) => {
-
-      const folder = join(directory, uuid);
-
-      if (!(await isRealPath(folder))) {
-        return;
-      }
-
-      const [small, large] = await Promise.all([
-        listedFile(join(folder, previewNames.small)),
-        secure ? undefined : listedFile(join(folder, previewNames.large)),
-      ]);
-
-      urls.set(uuid, thumbnailUrls(mode, transferUuid, uuid, small?.size, large?.size));
-    },
-    secure ? FILE_CONCURRENCY : FILE_CONCURRENCY / 2,
-  );
-
-  return urls;
+  return thumbnailUrls(mode, transferUuid, file.uuid, smallBytes, largeBytes);
 }

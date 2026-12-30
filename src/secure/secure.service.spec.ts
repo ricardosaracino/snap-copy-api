@@ -400,7 +400,7 @@ describe('Secure Transfer storage', () => {
   });
 
   it('sweeps old staging and unknown folders without expiring live previews', async () => {
-    await saveWithPreview();
+    const saved = await saveWithPreview();
     const transfer = storage.transfers.get(uuid)!;
     const abandoned = join(root, 'unregistered', 'old');
     await mkdir(abandoned, { recursive: true });
@@ -415,7 +415,8 @@ describe('Secure Transfer storage', () => {
     await manager.cleanup();
     expect((await readdir(root)).sort()).toEqual([basename(transfer.directory), 'unregistered', '.thumbs'].sort());
     expect(await readdir(dirname(abandoned))).toEqual([]);
-    expect(await manager.reader.listFiles(uuid)).toMatchObject([{ filename: name, thumbnailUrl: expect.any(String) }]);
+    expect(saved.thumbnailUrl).toEqual(expect.any(String));
+    expect(await manager.reader.listFiles(uuid)).toEqual([saved]);
     expect(transfer.count).toBe(1);
     expect(storage.budget.used).toBe(manifestBytes + 100);
     await saveWithPreview();

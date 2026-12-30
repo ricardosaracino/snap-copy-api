@@ -17,13 +17,16 @@
 - Preserve the previous upload if a replacement fails before publication. Reconcile interrupted uploads and missing files on startup.
 - Return the saved file's listing entry from Standard and Secure uploads, including its stored size, fixed expiration and available thumbnail paths. Senders can use the response without requesting a file listing.
 - Skip routine directory scans on clean storage. Reconcile storage at startup, remove up to four abandoned staging entries at a time and retry cleanup of unowned data.
-- Reuse the stored filename and file UUID when building the response. Avoid checking missing preview folders twice during uploads and deletions.
+- Filter and order active file listings in SQLite. Check only published preview paths and verify expiry again after disk access. Avoid scanning either directory during a listing.
+- Write Standard previews directly into a reserved directory before committing the file and roll back both sizes on failure.
 - Pass decoded video frames directly to Sharp and share the large preview size between Sharp and FFmpeg.
 - Skip preview rendering for uploads stopped during streaming. Share a fixed expiry timer across listeners on the same Reverse Copy transfer.
 - Clarify in the [privacy policy](./PRIVACY.md) what transfer links reveal, when files become unavailable, how deletion works and how support messages and diagnostic logs are handled.
 
 ### Fixed
 
+- Preserve an existing staging file if another upload cannot create its temporary path. Release the failed upload's storage allowance and clear stale accounting when unowned storage disappears.
+- Correct the preview URL lifetime in OpenAPI and the README. Hide unregistered preview files in listings and direct requests.
 - Allow successful sender requests to renew access even when the shared upload budget is full.
 - Keep file records and block transfer UUID reuse until startup cleanup removes both originals and previews. Recount changed file sizes before releasing storage.
 - Validate `UPLOAD_RETENTION_MINUTES` like the other transfer limits. Use positive decimal digits such as `60` in place of hexadecimal or scientific notation.
@@ -34,30 +37,32 @@
 
 ### Breaking Changes
 
-- Use the [file UUID](handoffs/file-uuids.md) returned as `uuid` by uploads and listings for downloads, previews and deletion in both modes. Update Web, Android and Windows together. Each replacement gets a fresh UUID and the previous URLs return `404`.
+- Use each file's [UUID](handoffs/file-uuids.md) from the `uuid` field in uploads and listings for downloads, previews and single-file deletion. A replacement gets a new UUID. Requests for the previous file return `404`. Keep the encrypted name in `filename` for Secure decryption. Deploy compatible Web, Android and Windows clients together with the API.
 - Start with empty upload directories and a fresh SQLite database. Use the Git-ignored `./database/snapcopy.db` locally. Set `DATABASE_PATH` to an external absolute path in production. Build the API and run `npm run db:init` once. Schema 3 requires a clean installation with no import from earlier databases or filesystem metadata.
 
 ### Security
 
+- Update the Nest CLI override to minimatch 11.0.25 and refresh its locked dependencies to resolve two development dependency audit findings.
 - Keep transfer identifiers, filenames and raw filesystem errors out of cleanup logs. Retain recognized system error codes for troubleshooting.
 
 ### Technical Changes
 
 - Keep only originals, previews and temporary uploads on disk in the upload roots. Assign each file revision a fresh UUID for the original and its preview directory. Commit file and manifest changes together with the sender renewal.
+- Enforce one current file per exact stored name in each transfer. Reserve UUID paths before writing and retry collisions without overwriting other files. Recheck the row ID, file UUID and deadline before expiry cleanup.
 - Share one replaceable NestJS transfer and file metadata provider across modes. Run Node's SQLite connection on a worker thread with a bounded queue and return HTTP `503` when metadata is unavailable.
 - Share upload staging, path checks and storage accounting across Standard and Secure transfers. Skip active uploads and pending deletions when scanning unowned storage.
-- Reuse SQLite statements and fetch only row IDs, UUIDs and deadlines during expiry scans. Limit space reclamation during upload to the affected transfer and stop after the last partial batch.
+- Omit the redundant transfer UUID from file listings and lookups. Fetch only row IDs, file and transfer UUIDs and deadlines during expiry scans. Limit space reclamation during upload to the affected transfer and stop after the last partial batch.
 - Reuse the FFmpeg process result during shutdown and validate Mailtrap delivery confirmations before reporting success.
 - Share spacing rules between Prettier and Oxlint. Isolate test data between cases and share multipart request helpers, temporary directory cleanup and Reverse Copy setup across the test suites.
-- Reuse upload and listing helpers in HTTP tests. Check OpenAPI error codes against the NestJS exceptions and verify filesystem calls during uploads and restarts.
-- Update the README architecture diagram, multipart size guidance and download examples. Add screenshots of a Standard upload and live Reverse Copy events. Clarify the difference between the current API and the proposed receiver approval flow.
+- Share image fixtures and file response assertions across test suites. Check OpenAPI components and error codes, storage access during listings and restarts, staging collisions and preview rollback.
+- Update the architecture diagram and executable upload and download examples. Refresh both screenshots from local HTTP and WebSocket sessions and separate implemented behavior from proposals in the handoffs.
 - Share bounded JSON parsing across receive requests, event tickets and Secure manifests. Reuse transfer modes, routes and token validation across HTTP and WebSocket handlers.
 - Apply project formatting to source, configuration and documentation.
 - Limit agent work to the API by default. Require explicit permission for each task that involves other repositories or their documentation. Document clean local reinstalls that clear SQLite and both upload directories without migrating temporary transfers.
 - Require agents to keep the README architecture diagram and its explanation in sync with the code and verify that the updated diagram renders.
 - Require agents to suggest one commit message per repository covering all pending changes, including work from earlier tasks.
 - Use concrete NestJS exceptions for upload and transfer limits in both sharing modes.
-- Update the API version to 2.1.1 in the npm package, lockfile and OpenAPI contract.
+- Update the API version to 2.1.2 in the npm package, lockfile and OpenAPI contract.
 
 ## [2.0.0] - Draft
 

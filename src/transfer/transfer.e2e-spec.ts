@@ -7,13 +7,13 @@ import type { Server } from 'node:http';
 import { basename, dirname, join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { buffer } from 'node:stream/consumers';
-import sharp from 'sharp';
 import request from 'supertest';
 import { closeTestApp, createTransferTestApp, type TestSettings } from '../../test/create-test-app.js';
 import { storedAccess, withDatabase } from '../../test/database.js';
-import { fileUuidPattern } from '../../test/groups.js';
+import { missingFileUuid, uuidV4 } from '../../test/groups.js';
 import { manifestBytes, manifestFixture } from '../../test/manifest.js';
 import { endMultipart, filePart, openUpload } from '../../test/multipart.js';
+import { png } from '../../test/preview.js';
 import { createTestDirectory } from '../../test/temp-directory.js';
 import { CleanupService } from '../cleanup.service.js';
 import { minimumEncryptedBytes } from '../secure/secure-files.js';
@@ -33,26 +33,24 @@ async function diskBytes(root: string) {
   return sizes.reduce((sum, size) => sum + size, 0);
 }
 
-function image() {
-  return sharp({ create: { width: 10, height: 10, channels: 3, background: 'blue' } })
-    .png().toBuffer();
-}
-
 describe('Shared transfer rules', () => {
   let root: string;
   let uuid: string;
   let app: NestExpressApplication;
+  let startup: Promise<NestExpressApplication> | undefined;
   let server: Server;
   let transfers: TransferService;
 
   beforeEach(async () => {
     root = await createTestDirectory('transfers');
     uuid = randomUUID();
+    startup = undefined;
   });
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    await closeTestApp(app, root);
+    // A timeout can interrupt startup while the SQLite worker still owns the database.
+    await closeTestApp(startup, root);
   });
 
   const layout = (mode: string) => paths(join(root, mode ? 'secure' : 'standard'), uuid);
@@ -60,7 +58,8 @@ describe('Shared transfer rules', () => {
   const access = (mode: string) => storedAccess(app, uuid, mode ? 'secure' : 'standard');
 
   async function start(settings: Partial<TestSettings> = {}) {
-    app = await createTransferTestApp(root, settings);
+    startup = createTransferTestApp(root, settings);
+    app = await startup;
     server = app.getHttpServer();
     transfers = app.get(TransferService);
   }
@@ -78,10 +77,72 @@ describe('Shared transfer rules', () => {
   async function uploadWithPreview(mode: string, auth: string, filename = mode ? encrypted() : 'photo.png') {
     const response = mode
       ? await upload(mode, auth, randomBytes(41), filename).attach('thumbnail', randomBytes(41), filename).expect(200)
-      : await upload(mode, auth, await image(), filename).expect(200);
-    expect(response.body).toMatchObject({ uuid: expect.stringMatching(fileUuidPattern), filename });
+      : await upload(mode, auth, await png(), filename).expect(200);
+    expect(response.body).toMatchObject({ uuid: expect.stringMatching(uuidV4), filename });
     return response.body.uuid as string;
   }
+
+  it.each(['', secure])('scopes each file UUID to one publication, mode and transfer (%s)', async mode => {
+    await start();
+    const auth = await create(mode);
+    const otherTransfer = randomUUID();
+    const otherAuth = await create(mode, otherTransfer);
+    const otherMode = mode ? '' : secure;
+    const otherModeAuth = await create(otherMode);
+    const filename = mode ? encrypted() : 'photo.png';
+    const bytes = mode ? randomBytes(50) : await png();
+    const preview = randomBytes(41);
+    const send = () => {
+      const pending = upload(mode, auth, bytes, filename);
+      if (mode) {
+        pending.attach('thumbnail', preview, filename);
+      }
+      return pending.expect(200);
+    };
+    const first = (await send()).body;
+    expect(first.uuid).toMatch(uuidV4);
+    expect(first.filename).toBe(filename);
+    const check = async (prefix: string, transfer: string, token: string, id: string, status: number) => {
+      const key = '/' + transfer + '/' + id;
+      await request(server).get(prefix + '/download' + key).expect(status);
+      await request(server).get(prefix + '/thumbnail' + key).expect(status);
+      if (!prefix) {
+        await request(server).get('/thumbnail/large' + key).expect(status);
+      }
+      await request(server).delete(prefix + '/upload' + key).set('Authorization', token).expect(status);
+    };
+    for (const invalid of [
+      missingFileUuid.toUpperCase(),
+      missingFileUuid.replace('-47f3-', '-17f3-'),
+      missingFileUuid.replace('-8d51-', '-cd51-'),
+      mode ? filename : Buffer.from(filename).toString('base64url'),
+    ]) {
+      await check(mode, uuid, auth, invalid, 400);
+    }
+    await check(mode, otherTransfer, otherAuth, first.uuid, 404);
+    await check(otherMode, uuid, otherModeAuth, first.uuid, 404);
+    await request(server).delete(mode + '/upload/' + uuid + '/' + first.uuid)
+      .set('Authorization', otherAuth).expect(401);
+    const list = mode + '/download/' + uuid;
+    await request(server).get(list).expect(200, { files: [first] });
+    const saved = (await send()).body;
+    expect(saved.uuid).toMatch(uuidV4);
+    expect(saved.uuid).not.toBe(first.uuid);
+    expect(saved).toMatchObject({
+      filename, size: bytes.length, expiresAt: expect.any(String),
+      thumbnailUrl: mode + '/thumbnail/' + uuid + '/' + saved.uuid,
+      thumbnailLargeUrl: mode ? null : '/thumbnail/large/' + uuid + '/' + saved.uuid,
+    });
+    await check(mode, uuid, auth, first.uuid, 404);
+    await request(server).get(list).expect(200, { files: [saved] });
+    expect((await request(server).get(list + '/' + saved.uuid).expect(200)).body).toEqual(bytes);
+    const thumbnail = await request(server).get(saved.thumbnailUrl).expect(200);
+    if (mode) {
+      expect(thumbnail.body).toEqual(preview);
+    } else {
+      await request(server).get(saved.thumbnailLargeUrl).expect(200);
+    }
+  });
 
   it('publishes only the effective public settings with no credentials or transfer state', async () => {
     await start({
@@ -286,10 +347,11 @@ describe('Shared transfer rules', () => {
     const noPreview = async (bytes: Buffer) => {
       const list = await request(server).get('/secure/download/' + uuid).expect(200);
       expect(list.body.files).toEqual([expect.objectContaining({ filename: name, thumbnailUrl: null })]);
-      const file = await request(server).get('/secure/download/' + uuid + '/' + list.body.files[0].uuid).expect(200);
+      const fileUuid = list.body.files[0].uuid;
+      const file = await request(server).get('/secure/download/' + uuid + '/' + fileUuid).expect(200);
       expect(bytes.equals(file.body)).toBe(true);
-      await request(server).get('/secure/thumbnail/' + uuid + '/' + list.body.files[0].uuid).expect(404);
-      await expect(stat(join(thumbs, list.body.files[0].uuid))).rejects.toMatchObject({ code: 'ENOENT' });
+      await request(server).get('/secure/thumbnail/' + uuid + '/' + fileUuid).expect(404);
+      await expect(stat(join(thumbs, fileUuid))).rejects.toMatchObject({ code: 'ENOENT' });
       expect(await readdir(staging)).toEqual([]);
       expect(transfers.limits.budget.used).toBe(await diskBytes(root));
     };
@@ -300,11 +362,30 @@ describe('Shared transfer rules', () => {
     const saved = await send(first, large);
     await app.close();
     await start({ MAX_FILE_BYTES: 1 });
-    const restored = await request(server).get('/secure/thumbnail/' + uuid + '/' + saved.body.uuid).expect(200);
+    const restored = await request(server).get(saved.body.thumbnailUrl).expect(200);
     expect(large.equals(restored.body)).toBe(true);
     const replacement = randomBytes(42);
     await send(replacement, Buffer.alloc(0));
     await noPreview(replacement);
+  });
+
+  it.each(['', secure])('hides unpublished previews even at the expected disk paths (%s)', async mode => {
+    await start();
+    const auth = await create(mode);
+    const name = mode ? encrypted() : 'notes.txt';
+    const { body: file } = await upload(mode, auth, Buffer.alloc(50), name).expect(200);
+    expect(file).toMatchObject({ thumbnailUrl: null, thumbnailLargeUrl: null });
+    const folder = join(layout(mode).thumbs, file.uuid);
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, 'thumbnail.webp'), 'unknown');
+    await writeFile(join(folder, 'thumbnail-large.webp'), 'unknown');
+
+    await request(server).get(mode + '/download/' + uuid).expect(200, { files: [file] });
+    const route = '/' + uuid + '/' + file.uuid;
+    await request(server).get(mode + '/thumbnail' + route).expect(404);
+    if (!mode) {
+      await request(server).get('/thumbnail/large' + route).expect(404);
+    }
   });
 
   it('streams a preview that grew on disk and releases only the bytes charged to the transfer', async () => {
@@ -422,7 +503,7 @@ describe('Shared transfer rules', () => {
     const status = mode + '/transfer/' + uuid;
     const post = mode + '/upload/' + uuid;
     const name = mode ? encrypted() : 'missing';
-    const fileUuid = randomUUID();
+    const fileUuid = missingFileUuid;
     clock.mockReturnValue(startTime + 60_000);
     await upload(mode, auth, Buffer.alloc(100), name).expect(413);
     await request(server).post(post).set('Authorization', auth).field('unexpected', 'value').expect(400);
@@ -546,16 +627,16 @@ describe('Shared transfer rules', () => {
       await request(server).put('/secure/manifest/' + uuid).set('Authorization', auth)
         .send(manifestFixture).expect(201);
     }
-    const oldId = await uploadWithPreview(mode, auth);
+    const fileUuid = await uploadWithPreview(mode, auth);
     const { directory, thumbs } = layout(mode);
     const initial = await access(mode);
     clock.mockReturnValue(Date.now() + 60_000);
     await request(server).get(mode + '/download/' + uuid).expect(200, { files: [] });
-    await request(server).delete(mode + '/upload/' + uuid + '/' + oldId)
+    await request(server).delete(mode + '/upload/' + uuid + '/' + fileUuid)
       .set('Authorization', auth).expect(404);
     expect(await access(mode)).toEqual(initial);
     const replacement = await uploadWithPreview(mode, auth, mode ? encrypted() : 'second.png');
-    expect(await readdir(directory)).not.toContain(oldId);
+    expect(await readdir(directory)).not.toContain(fileUuid);
     expect(await readdir(thumbs)).toEqual([replacement]);
     if (mode) {
       await request(server).get('/secure/manifest/' + uuid).expect(200, manifestFixture);
@@ -664,8 +745,7 @@ describe('Shared transfer rules', () => {
     const log = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     await app.get(CleanupService).cleanup();
     expect(log.mock.calls).toEqual([['Unable to reclaim expired upload']]);
-    const modeKey = mode ? 'secure' : 'standard';
-    expect(await app.get(FileMetadataStore).find(modeKey, uuid, id)).toBeDefined();
+    expect(await app.get(FileMetadataStore).find(mode ? 'secure' : 'standard', uuid, id)).toMatchObject({ filename });
     expect((await lstat(link)).isSymbolicLink()).toBe(true);
     expect(contents.equals(await readFile(target))).toBe(true);
   });
@@ -795,22 +875,22 @@ describe('Shared transfer rules', () => {
     expect(longName.body.code).toBe('FILENAME_TOO_LONG');
     const oversized = await upload(mode, auth, Buffer.alloc(limit + 1), name).expect(413);
     expect(oversized.body).toMatchObject({ statusCode: 413, code: 'FILE_TOO_LARGE' });
-    const response = await upload(mode, auth, Buffer.alloc(limit), name).expect(200);
-    const replacement = await upload(mode, auth, Buffer.alloc(limit - 1), name).expect(200);
-    expect(replacement.body.uuid).not.toBe(response.body.uuid);
+    const first = await upload(mode, auth, Buffer.alloc(limit), name).expect(200);
+    const response = await upload(mode, auth, Buffer.alloc(limit - 1), name).expect(200);
+    expect(response.body.uuid).not.toBe(first.body.uuid);
+    await request(server).delete(mode + '/upload/' + uuid + '/' + first.body.uuid)
+      .set('Authorization', auth).expect(404);
+    await request(server).get(mode + '/download/' + uuid + '/' + response.body.uuid).expect(200);
     const tooMany = await upload(mode, auth, Buffer.alloc(limit), next).expect(413);
     expect(tooMany.body.code).toBe('FILE_COUNT_EXCEEDED');
     await request(server).delete(mode + '/upload/' + uuid + '/' + response.body.uuid)
-      .set('Authorization', auth).expect(404);
-    await request(server).get(mode + '/download/' + uuid + '/' + replacement.body.uuid).expect(200);
-    await request(server).delete(mode + '/upload/' + uuid + '/' + replacement.body.uuid)
       .set('Authorization', auth).expect(204);
     await upload(mode, auth, Buffer.alloc(limit), next).expect(200);
     expect(transfers.limits.budget.used).toBe(await diskBytes(root));
   });
 
   it.each(['', secure])('keeps existing originals and previews readable after lowering the upload limit (%s)', async mode => {
-    const photo = await image();
+    const photo = await png();
     await start({ MAX_FILE_BYTES: photo.length });
     const auth = await create(mode);
     const name = mode ? encrypted() : 'photo.png';
@@ -821,7 +901,7 @@ describe('Shared transfer rules', () => {
     }
     const uploaded = await pending.expect(200);
     const fileUuid = uploaded.body.uuid;
-    expect(fileUuid).toMatch(fileUuidPattern);
+    expect(fileUuid).toMatch(uuidV4);
     await app.close();
     await start({ MAX_FILE_BYTES: photo.length - 1 });
     await upload(mode, auth, bytes, name).expect(413);
@@ -838,7 +918,7 @@ describe('Shared transfer rules', () => {
   });
 
   it('includes both generated previews in the Standard transfer size limit', async () => {
-    const photo = await image();
+    const photo = await png();
     await start({ MAX_TRANSFER_BYTES: photo.length });
     const standardAuth = await create('');
     await upload('', standardAuth, photo, 'picture.png').expect(413);
@@ -855,11 +935,11 @@ describe('Shared transfer rules', () => {
     if (first) {
       await publish().expect(201);
     }
-    const encryptedName = encrypted();
-    await upload(secure, secureAuth, Buffer.alloc(44), encryptedName)
-      .attach('thumbnail', Buffer.alloc(41), encryptedName).expect(413);
-    await upload(secure, secureAuth, Buffer.alloc(43), encryptedName)
-      .attach('thumbnail', Buffer.alloc(41), encryptedName).expect(200);
+    const filename = encrypted();
+    await upload(secure, secureAuth, Buffer.alloc(44), filename)
+      .attach('thumbnail', Buffer.alloc(41), filename).expect(413);
+    await upload(secure, secureAuth, Buffer.alloc(43), filename)
+      .attach('thumbnail', Buffer.alloc(41), filename).expect(200);
     await publish().expect(first ? 204 : 201);
     expect(transfers.limits.budget.reserved).toBe(0);
     expect(transfers.limits.budget.used).toBe(await diskBytes(root) + manifestBytes);
@@ -974,13 +1054,12 @@ describe('Shared transfer rules', () => {
     const first = await uploadWithPreview(mode, auth, filename);
     const directory = layout(mode).directory;
     const touched = new Date(now - hour);
-    expect(first).toMatch(fileUuidPattern);
     expect(basename(directory)).toBe(uuid);
     expect(await readdir(directory)).toEqual([first]);
     const previews = join(layout(mode).thumbs, first);
     const stored = withDatabase(db => ({
       transfer: db.prepare('SELECT * FROM transfers WHERE mode = ? AND uuid = ?').get(key, uuid)!,
-      file: db.prepare('SELECT * FROM files WHERE uuid = ?').get(first),
+      file: db.prepare('SELECT * FROM files WHERE uuid = ?').get(first)!,
     }), { readOnly: true });
     expect(stored.transfer).toMatchObject({
       id: expect.any(Number), uuid, mode: key, created_at: now, expires_at: now + hour,
@@ -993,6 +1072,7 @@ describe('Shared transfer rules', () => {
       thumbnail_large_bytes: mode ? 0 : (await stat(join(previews, 'thumbnail-large.webp'))).size,
       size_bytes: (await stat(join(directory, first))).size, created_at: now, expires_at: now + 900_000,
     });
+    const bytes = await readFile(join(directory, first));
     await utimes(join(directory, first), touched, touched);
     await app.close();
     await start({ UPLOAD_RETENTION_MINUTES: 1 });
@@ -1000,9 +1080,11 @@ describe('Shared transfer rules', () => {
     expect(transfers.standard.storage.metadata).toBe(metadata);
     expect(transfers.secure.storage.metadata).toBe(metadata);
     const original = await metadata.available(key, uuid, first);
-    expect(original).toMatchObject({
-      filename, uuid: first, transferUuid: uuid,
-      createdAt: now, expiresAt: now + 900_000, size: (await stat(join(directory, first))).size,
+    expect(original).toEqual({
+      id: stored.file['id'], uuid: first, filename, size: bytes.length,
+      thumbnailBytes: stored.file['thumbnail_bytes'],
+      thumbnailLargeBytes: stored.file['thumbnail_large_bytes'],
+      createdAt: now, expiresAt: now + 900_000,
     });
     clock.mockReturnValue(now + 10_000);
     const second = await uploadWithPreview(mode, auth, mode ? encrypted() : 'newer.png');
@@ -1010,6 +1092,8 @@ describe('Shared transfer rules', () => {
     expect((await request(server).get(list).expect(200)).body.files.map((file: { uuid: string }) => file.uuid))
       .toEqual([first, second]);
     clock.mockReturnValue(now + 70_000);
+    expect(await metadata.files(key, uuid, Date.now())).toEqual([original]);
+    expect(await metadata.files(key, uuid)).toHaveLength(2);
     await request(server).get(list + '/' + second).expect(404);
     await request(server).get(mode + '/thumbnail/' + uuid + '/' + second).expect(404);
     expect(await readdir(directory)).toContain(second);
@@ -1017,7 +1101,7 @@ describe('Shared transfer rules', () => {
     expect(await metadata.find(key, uuid, second)).toBeUndefined();
     expect(await readdir(directory)).not.toContain(second);
     await expect(stat(join(layout(mode).thumbs, second))).rejects.toMatchObject({ code: 'ENOENT' });
-    await request(server).get(list + '/' + first).expect(200);
+    expect((await request(server).get(list + '/' + first).expect(200)).body).toEqual(bytes);
     await request(server).get(mode + '/thumbnail/' + uuid + '/' + first).expect(200);
     expect(transfers.limits.budget.used).toBe(await diskBytes(root));
     await request(server).delete(mode + '/transfer/' + uuid).set('Authorization', auth).expect(204);
@@ -1042,13 +1126,13 @@ describe('Shared transfer rules', () => {
     try {
       const response = mode
         ? await upload(mode, auth, randomBytes(50), filename).attach('thumbnail', randomBytes(41), filename).expect(503)
-        : await upload(mode, auth, await image(), 'photo.png').expect(503);
+        : await upload(mode, auth, await png(), 'photo.png').expect(503);
       expect(response.text).not.toContain('private database failure');
     } finally {
       withDatabase(db => db.exec('DROP TRIGGER reject_file'));
     }
     expect(await access(mode)).toEqual(deadline);
-    expect((await request(server).get(mode + '/download/' + uuid).expect(200)).body.files).toMatchObject([{ uuid: id, filename }]);
+    expect(await app.get(FileMetadataStore).find(mode ? 'secure' : 'standard', uuid, id)).toMatchObject({ filename });
     expect(await readdir(directory)).toEqual([id]);
     expect(await readdir(thumbs)).toEqual([id]);
     expect((await request(server).get(mode + '/download/' + uuid + '/' + id).expect(200)).body).toEqual(original);
@@ -1077,66 +1161,66 @@ describe('Shared transfer rules', () => {
     await upload(mode, auth, Buffer.alloc(50), mode ? encrypted() : 'new').expect(503);
   });
 
-  it.each(['', secure])('retains a later file deadline when transfer access ends (%s)', async mode => {
-    await start();
-    const now = Date.now();
-    const auth = await create(mode);
-    const fileUuid = await uploadWithPreview(mode, auth);
-    const path = join(layout(mode).directory, fileUuid);
-    const deadline = now + 60_000;
-    await app.close();
-    withDatabase(db => db.prepare('UPDATE transfers SET expires_at = ? WHERE uuid = ?').run(deadline, uuid));
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(deadline);
-    await start();
-    await request(server).get(mode + '/download/' + uuid + '/' + fileUuid).expect(404);
-    await app.get(CleanupService).cleanup();
-    const modeKey = mode ? 'secure' : 'standard';
-    expect(await app.get(FileMetadataStore).find(modeKey, uuid, fileUuid)).toBeDefined();
-    expect((await stat(path)).isFile()).toBe(true);
-    clock.mockReturnValue(now + hour + 60_000);
-    await app.get(CleanupService).cleanup();
-    await expect(access(mode)).rejects.toMatchObject({ status: 404 });
-    await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' });
-  });
+  describe('startup recovery', () => {
+    beforeEach(() => start());
 
-  it('reconciles missing originals and keeps unindexed files inaccessible on restart', async () => {
-    await start();
-    const id = await uploadWithPreview('', await create(''));
-    await app.close();
-    const { directory, thumbs } = layout('');
-    await rm(join(directory, id));
-    const unpublished = randomUUID();
-    await writeFile(join(directory, unpublished), 'uncommitted');
-    await mkdir(join(thumbs, unpublished), { recursive: true });
-    await writeFile(join(thumbs, unpublished, 'thumbnail.webp'), 'preview');
-    const orphan = 'unpublished.txt';
-    await writeFile(join(directory, orphan), 'private');
-    await start();
-    expect(await app.get(FileMetadataStore).files('standard', uuid)).toEqual([]);
-    await expect(stat(join(thumbs, id))).rejects.toMatchObject({ code: 'ENOENT' });
-    await request(server).get('/download/' + uuid).expect(200, { files: [] });
-    await request(server).get('/download/' + uuid + '/' + orphan).expect(400);
-    await request(server).get('/download/' + uuid + '/' + unpublished).expect(404);
-    expect(await readdir(directory)).not.toContain(unpublished);
-    expect(await readdir(thumbs)).not.toContain(unpublished);
-    expect(transfers.limits.budget.used).toBe(await diskBytes(root));
-  });
+    it.each(['', secure])('retains a later file deadline when transfer access ends (%s)', async mode => {
+      const now = Date.now();
+      const auth = await create(mode);
+      const fileUuid = await uploadWithPreview(mode, auth);
+      const path = join(layout(mode).directory, fileUuid);
+      const deadline = now + 60_000;
+      await app.close();
+      withDatabase(db => db.prepare('UPDATE transfers SET expires_at = ? WHERE uuid = ?').run(deadline, uuid));
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(deadline);
+      await start();
+      await request(server).get(mode + '/download/' + uuid + '/' + fileUuid).expect(404);
+      await app.get(CleanupService).cleanup();
+      expect(await app.get(FileMetadataStore).find(mode ? 'secure' : 'standard', uuid, fileUuid)).toBeDefined();
+      expect((await stat(path)).isFile()).toBe(true);
+      clock.mockReturnValue(now + hour + 60_000);
+      await app.get(CleanupService).cleanup();
+      await expect(access(mode)).rejects.toMatchObject({ status: 404 });
+      await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
 
-  it('removes abandoned uploads and expired transfer folders in both roots at startup', async () => {
-    await start();
-    for (const mode of ['', secure]) {
-      await uploadWithPreview(mode, await create(mode));
-      await writeFile(join(layout(mode).staging, 'abandoned'), 'unfinished');
-    }
-    await app.close();
-    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_601_000);
-    await start();
-    for (const mode of ['', secure]) {
-      const { staging, directory, thumbs } = layout(mode);
-      expect(await readdir(staging)).toEqual([]);
-      await expect(stat(directory)).rejects.toMatchObject({ code: 'ENOENT' });
-      await expect(stat(thumbs)).rejects.toMatchObject({ code: 'ENOENT' });
-    }
-    expect(transfers.limits.budget.used).toBe(0);
+    it('reconciles missing originals and keeps unindexed files inaccessible on restart', async () => {
+      const id = await uploadWithPreview('', await create(''));
+      await app.close();
+      const { directory, thumbs } = layout('');
+      await rm(join(directory, id));
+      const unpublished = randomUUID();
+      await writeFile(join(directory, unpublished), 'uncommitted');
+      await mkdir(join(thumbs, unpublished), { recursive: true });
+      await writeFile(join(thumbs, unpublished, 'thumbnail.webp'), 'preview');
+      const orphan = 'unpublished.txt';
+      await writeFile(join(directory, orphan), 'private');
+      await start();
+      expect(await app.get(FileMetadataStore).files('standard', uuid)).toEqual([]);
+      await expect(stat(join(thumbs, id))).rejects.toMatchObject({ code: 'ENOENT' });
+      await request(server).get('/download/' + uuid).expect(200, { files: [] });
+      await request(server).get('/download/' + uuid + '/' + unpublished).expect(404);
+      await request(server).get('/download/' + uuid + '/' + orphan).expect(400);
+      expect(await readdir(directory)).not.toContain(unpublished);
+      expect(await readdir(thumbs)).not.toContain(unpublished);
+      expect(transfers.limits.budget.used).toBe(await diskBytes(root));
+    });
+
+    it('removes abandoned uploads and expired transfer folders in both roots at startup', async () => {
+      for (const mode of ['', secure]) {
+        await uploadWithPreview(mode, await create(mode));
+        await writeFile(join(layout(mode).staging, 'abandoned'), 'unfinished');
+      }
+      await app.close();
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_601_000);
+      await start();
+      for (const mode of ['', secure]) {
+        const { staging, directory, thumbs } = layout(mode);
+        expect(await readdir(staging)).toEqual([]);
+        await expect(stat(directory)).rejects.toMatchObject({ code: 'ENOENT' });
+        await expect(stat(thumbs)).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+      expect(transfers.limits.budget.used).toBe(0);
+    });
   });
 });

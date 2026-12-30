@@ -110,16 +110,32 @@ describe('API route contracts', () => {
     ].sort()).toEqual(routes.sort());
   });
 
-  it.each(['', 'Secure'])('uses the same UUID schema for %s file responses and paths', prefix => {
-    const schema = { $ref: '#/components/schemas/FileUuid' };
+  it.each([
+    ['', ''],
+    ['/secure', 'Secure'],
+  ])('uses the same file schema for %s uploads and listings', (path, prefix) => {
+    const file = prefix + 'FileResponse';
+    const listing = prefix + 'ListFilesResponse';
+    const ref = (name: string) => ({ $ref: '#/components/schemas/' + name });
+    const id = ref('FileUuid');
+    const json = (name: string) => ({ content: { 'application/json': { schema: ref(name) } } });
+
+    expect(spec.paths[path + '/upload/{uuid}']['post'].responses['200']).toMatchObject(json(file));
+    expect(spec.paths[path + '/download/{uuid}']['get'].responses['200']).toMatchObject(json(listing));
     expect(spec.components).toMatchObject({
       parameters: {
-        FileUuid: { name: 'fileUuid', in: 'path', required: true, schema },
+        FileUuid: { name: 'fileUuid', in: 'path', required: true, schema: id },
       },
       schemas: {
-        [prefix + 'FileResponse']: {
-          required: expect.arrayContaining(['uuid']),
-          properties: { uuid: schema },
+        [file]: {
+          required: expect.arrayContaining([
+            'uuid', 'filename', 'size', 'expiresAt', 'thumbnailUrl', 'thumbnailLargeUrl',
+          ]),
+          properties: { uuid: id },
+        },
+        [listing]: {
+          required: ['files'],
+          properties: { files: { type: 'array', items: ref(file) } },
         },
       },
     });

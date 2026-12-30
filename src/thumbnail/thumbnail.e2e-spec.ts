@@ -1,11 +1,10 @@
 import type { INestApplication } from '@nestjs/common';
 import { readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import sharp from 'sharp';
 import request from 'supertest';
 import { closeTestApp, createTestApp } from '../../test/create-test-app.js';
-import { groupId, listStandard, otherId, sender, uploadStandard } from '../../test/groups.js';
-import { getStandardPreview } from '../../test/preview.js';
+import { groupId, invalidFileUuids, listItem, listStandard, otherId, sender, uploadStandard } from '../../test/groups.js';
+import { getStandardPreview, png } from '../../test/preview.js';
 import { createTestDirectory } from '../../test/temp-directory.js';
 import { ThumbnailService } from './thumbnail.service.js';
 
@@ -33,16 +32,8 @@ describe('Standard thumbnails (e2e)', () => {
     return listStandard(app, uuid);
   }
 
-  function png(background: string) {
-    return sharp({
-      create: { width: 800, height: 400, channels: 3, background },
-    })
-      .png()
-      .toBuffer();
-  }
-
-  it('serves both stable WebP URLs without caching while preserving original bytes', async () => {
-    const contents = await png('red');
+  it('serves both WebP sizes for the file UUID without caching or changing the original', async () => {
+    const contents = await png('red', 800, 400);
     const saved = await request(app.getHttpServer())
       .post('/upload/' + uuid)
       .set('Authorization', await sender(app, uuid))
@@ -52,23 +43,12 @@ describe('Standard thumbnails (e2e)', () => {
     const renderer = vi.spyOn(app.get(ThumbnailService), 'render');
     const files = await list();
     expect(files).toEqual([saved.body]);
-    expect(files).toEqual([
-      {
-        uuid: fileUuid,
-        filename,
-        size: contents.length,
-        expiresAt: expect.any(String),
-        thumbnailUrl: expect.any(String),
-        thumbnailLargeUrl: expect.any(String),
-      },
-    ]);
+    expect(files).toEqual([{
+      ...listItem(fileUuid, filename, contents.length),
+      thumbnailUrl: `/thumbnail/${uuid}/${fileUuid}`,
+      thumbnailLargeUrl: `/thumbnail/large/${uuid}/${fileUuid}`,
+    }]);
     expect(renderer).not.toHaveBeenCalled();
-    expect(files[0].thumbnailUrl).toBe(
-      `/thumbnail/${uuid}/${fileUuid}`,
-    );
-    expect(files[0].thumbnailLargeUrl).toBe(
-      `/thumbnail/large/${uuid}/${fileUuid}`,
-    );
     for (const [url, width, height] of [
       [files[0].thumbnailUrl!, 256, 128],
       [files[0].thumbnailLargeUrl!, 768, 384],
@@ -114,12 +94,12 @@ describe('Standard thumbnails (e2e)', () => {
   it.each(['thumbnailUrl', 'thumbnailLargeUrl'] as const)(
     'replaces %s on overwrite, clears failed previews, and deletes thumbnails',
     async (field) => {
-      await upload(await png('red'));
+      await upload(await png('red', 800, 400));
       const oldUrl = (await list())[0][field]!;
       const oldPreview = await request(app.getHttpServer())
         .get(oldUrl)
         .expect(200);
-      await upload(await png('blue'));
+      await upload(await png('blue', 800, 400));
       const newUrl = (await list())[0][field]!;
       expect(newUrl).not.toBe(oldUrl);
       await request(app.getHttpServer()).get(oldUrl).expect(404);
@@ -134,7 +114,7 @@ describe('Standard thumbnails (e2e)', () => {
       expect((await list())[0][field]).toBeNull();
       await request(app.getHttpServer()).get(newUrl).expect(404);
 
-      const fileUuid = await upload(await png('green'));
+      const fileUuid = await upload(await png('green', 800, 400));
       const url = (await list())[0][field]!;
       await request(app.getHttpServer())
         .delete(`/upload/${uuid}/${fileUuid}`)
@@ -156,16 +136,7 @@ describe('Standard thumbnails (e2e)', () => {
   it('uses null for nonimages and returns JSON 404 without generating previews on demand', async () => {
     const contents = Buffer.from('a document with a misleading .png extension');
     const fileUuid = await upload(contents);
-    expect(await list()).toEqual([
-      {
-        uuid: fileUuid,
-        filename,
-        size: contents.length,
-        expiresAt: expect.any(String),
-        thumbnailUrl: null,
-        thumbnailLargeUrl: null,
-      },
-    ]);
+    expect(await list()).toEqual([listItem(fileUuid, filename, contents.length)]);
     const renderer = vi.spyOn(app.get(ThumbnailService), 'render');
     for (const prefix of ['/thumbnail', '/thumbnail/large']) {
       await request(app.getHttpServer())
@@ -189,14 +160,14 @@ describe('Standard thumbnails (e2e)', () => {
   ] as const)(
     'returns null for a missing %s without changing or regenerating the other preview',
     async (missingField, previewFilename, retainedField) => {
-      const fileUuid = await upload(await png('red'));
+      await upload(await png('red', 800, 400));
       const [file] = await list();
       await unlink(
         join(
           root,
           '.thumbs',
           uuid,
-          fileUuid,
+          file.uuid,
           previewFilename,
         ),
       );
@@ -211,15 +182,7 @@ describe('Standard thumbnails (e2e)', () => {
     },
   );
 
-  it.each([
-    'photo.png',
-    '_w',
-    'Zh',
-    'A',
-    'cGhvdG8ucG5n==',
-    '../outside',
-    '..\\outside',
-  ])(
+  it.each(invalidFileUuids)(
     'rejects malformed file UUID %j before accessing storage',
     async (fileUuid) => {
       for (const prefix of ['/thumbnail', '/thumbnail/large']) {
@@ -227,7 +190,7 @@ describe('Standard thumbnails (e2e)', () => {
           .get(`${prefix}/${groupId}/${encodeURIComponent(fileUuid)}`)
           .expect(400, {
             statusCode: 400,
-            message: 'Expected a file UUID',
+            message: 'Expected a lowercase file UUID v4',
             error: 'Bad Request',
           });
       }

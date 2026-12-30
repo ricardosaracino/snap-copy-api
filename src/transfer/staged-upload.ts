@@ -17,6 +17,8 @@ export class StagedUpload {
 
   size = 0;
 
+  ownsFile = false;
+
   constructor(
     directory: string,
     source: Readable,
@@ -90,6 +92,12 @@ export class StagedUpload {
       }
 
       const file = createWriteStream(this.path, { flags: 'wx', mode: PRIVATE_FILE_MODE });
+
+      // A failed exclusive open must never give cleanup ownership of someone else's path.
+      file.once('open', () => {
+
+        this.ownsFile = true;
+      });
 
       const done = pipeline(meter, file, { signal: this.controller.signal });
 

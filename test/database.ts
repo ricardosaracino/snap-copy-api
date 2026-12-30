@@ -64,12 +64,13 @@ export function expireFile(id: number, now: number) {
 }
 
 export function seedFile(mode: TransferMode, transferUuid: string, fileUuid: string, filename: string,
-  size: number, createdAt: number, expiresAt: number) {
+  size: number, createdAt: number, expiresAt: number, thumbnailBytes = 0, thumbnailLargeBytes = 0) {
   return withDatabase(db => Number(db.prepare(`
     INSERT INTO files (transfer_id, uuid, filename, size_bytes, thumbnail_bytes,
       thumbnail_large_bytes, created_at, expires_at)
-    VALUES ((SELECT id FROM transfers WHERE mode = ? AND uuid = ?), ?, ?, ?, 0, 0, ?, ?)
-  `).run(mode, transferUuid, fileUuid, filename, size, createdAt, expiresAt).lastInsertRowid));
+    VALUES ((SELECT id FROM transfers WHERE mode = ? AND uuid = ?), ?, ?, ?, ?, ?, ?, ?)
+  `).run(mode, transferUuid, fileUuid, filename, size, thumbnailBytes,
+    thumbnailLargeBytes, createdAt, expiresAt).lastInsertRowid));
 }
 
 export function storedAccess(app: INestApplication, uuid: string, mode: TransferMode = 'standard') {

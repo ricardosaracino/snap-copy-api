@@ -2,7 +2,7 @@ openapi: 3.0.3
 
 info:
   title: Snap Copy API
-  version: 2.1.1
+  version: 2.1.2
   description: |
     Share Standard or client-encrypted Secure files, receive uploads from another device
     with Reverse Copy and send support requests.
@@ -44,7 +44,9 @@ info:
     an upload for a transfer's file count or size, the API reclaims its expired files.
     Each file keeps its original expiry across restarts and retention changes.
     Expired files are unavailable immediately, even before the next cleanup.
-    Anonymous reads and invalid tokens never renew access. Pass the file UUID unchanged.
+    Anonymous reads and invalid tokens never renew access. Use each returned file uuid as
+    fileUuid within its mode and transfer. A replacement gets a new UUID. Requests for
+    a replaced, expired or unrelated UUID return 404. Invalid file UUIDs return 400.
     Preview URLs use lowercase UUIDs. Add the API base path to relative thumbnail URLs.
     Use a same-origin API or proxy.
 
@@ -503,7 +505,8 @@ paths:
       description: |
         Uploads require a valid write token and can proceed without a manifest.
         Use the encrypted filename for both multipart filenames. Keep all bytes
-        and the filename identical on retries. Replacing a name issues a new file UUID.
+        and the filename identical on retries. Each publication replaces the existing
+        file with that exact encrypted name and returns a new file UUID.
         Default limits allow 1,000 originals and 1 GiB including previews and the manifest.
       security:
         - TransferWriter: []
@@ -534,7 +537,7 @@ paths:
                     shared storage limits. An empty or omitted part clears any previous preview.
       responses:
         '200':
-          description: The saved file's listing entry. Use uuid for requests and filename for decryption.
+          description: The saved file's listing entry. Use uuid for requests and the unchanged encrypted filename for decryption.
           headers:
             Transfer-Expires-At:
               $ref: '#/components/headers/TransferExpiresAt'
@@ -572,8 +575,9 @@ paths:
       description: |
         Fetch and unlock the manifest first. The server lists unexpired files in upload completion order,
         oldest first, using the file UUID to break ties. Decrypt names locally.
-        Omit missing originals, encrypted originals shorter than 41 bytes and files whose size has changed. Return a null preview URL if the
-        preview is missing or empty.
+        Omit missing originals, encrypted originals shorter than 41 bytes and files whose size
+        has changed. The preview URL is null for unpublished, missing, empty or linked previews
+        and for directories. A replacement invalidates the previous preview URL.
         Each file expires one retention period after upload completion.
         Renewing sender access does not change these timestamps.
       parameters:
@@ -618,7 +622,7 @@ paths:
         '200':
           $ref: '#/components/responses/EncryptedBytes'
         '400':
-          $ref: '#/components/responses/InvalidTransferRequest'
+          $ref: '#/components/responses/InvalidFileUuid'
         '401':
           $ref: '#/components/responses/InvalidWriter'
         '404':
@@ -643,7 +647,7 @@ paths:
         '200':
           $ref: '#/components/responses/EncryptedBytes'
         '400':
-          $ref: '#/components/responses/InvalidTransferRequest'
+          $ref: '#/components/responses/InvalidFileUuid'
         '401':
           $ref: '#/components/responses/InvalidWriter'
         '404':
@@ -667,7 +671,7 @@ paths:
         '204':
           $ref: '#/components/responses/RemovedFile'
         '400':
-          $ref: '#/components/responses/InvalidTransferRequest'
+          $ref: '#/components/responses/InvalidFileUuid'
         '401':
           $ref: '#/components/responses/InvalidWriter'
         '404':
@@ -756,9 +760,9 @@ paths:
         filename of up to 191 UTF-8 bytes. The default file limit is 100,000,000 bytes.
         Zero-byte files are allowed. Let the HTTP client set the multipart boundary.
 
-        Uploading the same original filename under the same transfer UUID replaces
-        the existing file. The new file UUID identifies the original and its previews.
-        Requests using the previous file UUID return 404.
+        Uploading the same original filename in the same transfer replaces the existing
+        file. Each upload returns a new file UUID and the safe display name in filename.
+        Use the new UUID for the original and previews. Requests using the old UUID return 404.
         JPEG, PNG, WebP, and GIF content gets both 256 by 256 and 768 by 768
         maximum-size WebP previews before success is returned. MP4, MOV, and
         WebM content gets the same previews when optional FFmpeg decoding succeeds.
@@ -886,8 +890,8 @@ paths:
         Files removed before their metadata is read are omitted from the list.
         thumbnailUrl selects the preview up to 256 by 256 pixels. thumbnailLargeUrl
         selects the preview up to 768 by 768 pixels, intended for Android.
-        Each URL is null if its preview is missing, empty, linked or a directory. A replacement
-        receives new preview URLs. The previous URLs return 404.
+        Each URL is null for unpublished, missing, empty or linked previews and for directories.
+        A replacement gets a new file UUID. Use its new URLs. The old URLs return 404.
 
       parameters:
         - $ref: '#/components/parameters/Uuid'
@@ -1131,7 +1135,7 @@ components:
       name: fileUuid
       in: path
       required: true
-      description: File UUID from the upload or listing within this mode and transfer.
+      description: Pass the uuid from the file's upload response or listing entry unchanged.
       schema:
         $ref: '#/components/schemas/FileUuid'
 
@@ -1320,8 +1324,10 @@ components:
     FileUuid:
       type: string
       format: uuid
+      minLength: 36
+      maxLength: 36
       pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
-      description: Server-generated lowercase UUID v4. Each replacement receives a new UUID.
+      description: Lowercase UUID v4 assigned to a single successful upload.
       example: 84151d7a-37e0-47f3-8d51-3e9307236049
 
     UploadFileRequest:
@@ -1368,12 +1374,12 @@ components:
         thumbnailUrl:
           type: string
           nullable: true
-          description: Stable API-origin-relative URL for the current preview up to 256 by 256 pixels; null when unavailable.
+          description: Relative URL for this file UUID and a preview up to 256 by 256 pixels. Null when unavailable.
           example: /thumbnail/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/84151d7a-37e0-47f3-8d51-3e9307236049
         thumbnailLargeUrl:
           type: string
           nullable: true
-          description: Stable API-origin-relative URL for the current preview up to 768 by 768 pixels, intended for Android; null when unavailable.
+          description: Relative URL for this file UUID and an Android preview up to 768 by 768 pixels. Null when unavailable.
           example: /thumbnail/large/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/84151d7a-37e0-47f3-8d51-3e9307236049
 
     ListFilesResponse:
@@ -1384,7 +1390,7 @@ components:
         files:
           type: array
           description: |
-            Unexpired files sorted by upload completion time, oldest first, with file UUID breaking ties.
+            Unexpired files sorted by upload completion time, oldest first, with the file UUID breaking ties.
             An active transfer can have an empty list. The configurable upload count defaults to 1,000 per transfer.
           items:
             $ref: '#/components/schemas/FileResponse'
@@ -1617,14 +1623,14 @@ components:
                 error: Bad Request
 
     InvalidFileUuid:
-      description: The transfer UUID or file UUID is invalid.
+      description: The transfer UUID is invalid or the file identifier is not a lowercase UUID v4.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/ApiError'
           example:
             statusCode: 400
-            message: Expected a file UUID
+            message: Expected a lowercase file UUID v4
             error: Bad Request
 
     FileNotFound:
@@ -1639,7 +1645,7 @@ components:
             error: Not Found
 
     ThumbnailNotFound:
-      description: The original or preview is unavailable.
+      description: The original or preview is missing, unpublished, unsafe, replaced or expired.
       content:
         application/json:
           schema:

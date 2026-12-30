@@ -6,7 +6,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { fileId, groupId } from '../common/storage-name.js';
+import { fileUuidSchema, groupId } from '../common/storage-name.js';
 import { accessRecord, type AccessRecord, type Renewal } from '../common/transfer-access.js';
 import {
   type ExpiredFile,
@@ -27,9 +27,8 @@ function fileRecord(row: FileRow): FileRecord {
 
   return {
     ...row,
-    transferUuid: groupId.parse(row.transferUuid),
     filename: Buffer.from(row.filename).toString('utf8'),
-    uuid: fileId.parse(row.uuid),
+    uuid: fileUuidSchema.parse(row.uuid),
   };
 }
 
@@ -37,6 +36,8 @@ function fileRecord(row: FileRow): FileRecord {
 export class SqliteFileMetadataStore extends FileMetadataStore {
 
   private readonly connection = new Connection();
+
+  private readonly publishing = new Set<string>();
 
   private ready?: Promise<void>;
 
@@ -102,23 +103,55 @@ export class SqliteFileMetadataStore extends FileMetadataStore {
     return transferIds(await this.connection.send({ kind: 'groups', mode }));
   }
 
-  async files(mode: TransferMode, uuid: string) {
+  async files(mode: TransferMode, uuid: string, now?: number) {
 
-    const rows = await this.connection.send({ kind: 'list', mode, uuid });
+    const rows = await this.connection.send({ kind: 'list', mode, uuid, now });
 
     return rows.map(fileRecord);
-  }
-
-  async find(mode: TransferMode, uuid: string, fileUuid: string) {
-
-    const row = await this.connection.send({ kind: 'get', mode, uuid, fileUuid });
-
-    return row && fileRecord(row);
   }
 
   async findByName(mode: TransferMode, uuid: string, filename: string) {
 
     const row = await this.connection.send({ kind: 'byName', mode, uuid, filename });
+
+    return row && fileRecord(row);
+  }
+
+  // The shared provider also covers publications in other transfers that have yet to commit.
+  async claimFileUuid(fileUuid: string) {
+
+    if (this.publishing.has(fileUuid)) {
+      return false;
+    }
+
+    this.publishing.add(fileUuid);
+
+    try {
+
+      if (!(await this.connection.send({ kind: 'uuidExists', fileUuid }))) {
+        return true;
+      }
+
+    } catch (error) {
+
+      this.releaseFileUuid(fileUuid);
+
+      throw error;
+    }
+
+    this.releaseFileUuid(fileUuid);
+
+    return false;
+  }
+
+  releaseFileUuid(fileUuid: string) {
+
+    this.publishing.delete(fileUuid);
+  }
+
+  async find(mode: TransferMode, uuid: string, fileUuid: string) {
+
+    const row = await this.connection.send({ kind: 'get', mode, uuid, fileUuid });
 
     return row && fileRecord(row);
   }
@@ -140,7 +173,11 @@ export class SqliteFileMetadataStore extends FileMetadataStore {
         return;
       }
 
-      yield rows.map((row) => ({ ...row, transferUuid: groupId.parse(row.transferUuid) }));
+      yield rows.map((row) => ({
+        ...row,
+        uuid: fileUuidSchema.parse(row.uuid),
+        transferUuid: groupId.parse(row.transferUuid),
+      }));
       after = last.expiresAt;
       id = last.id;
     } while (rows.length === limit);

@@ -4,7 +4,7 @@
 
 Reserve a waiting receiver without handing it the sender grant.
 
-**Proposed workflow.** The [2.1.0 API](../README.md#reverse-copy) creates the transfer immediately. The receiver and anyone with the private upload code share the same write token. Only [event tickets](../README.md#receive-events) are single-use.
+**Proposed workflow.** The [current API](../README.md#reverse-copy) creates the transfer immediately. The receiver and anyone with the private upload code share the same write token. Only [event tickets](../README.md#receive-events) are single-use.
 
 Depends on authorized receive scopes and the shared event channel.
 

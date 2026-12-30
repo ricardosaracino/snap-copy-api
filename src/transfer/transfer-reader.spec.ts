@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { finished } from 'node:stream/promises';
 import { seedFile, testStore } from '../../test/database.js';
-import { groupId, otherId } from '../../test/groups.js';
+import { groupId, invalidFileUuids, listItem, missingFileUuid, otherId } from '../../test/groups.js';
 import { createTestDirectory, removeTestDirectory } from '../../test/temp-directory.js';
 import { paths } from './transfer-paths.js';
 import type { TransferReader } from './transfer-reader.js';
@@ -32,16 +32,20 @@ describe('TransferReader', () => {
   let downloads: TransferReader;
   let transfers: TransferService;
 
-  const ids = new Map<string, string>();
-
-  function fileId(filename: string) {
-    const id = ids.get(filename) ?? randomUUID();
-    ids.set(filename, id);
-    return id;
-  }
-
-  async function indexFile(filename: string, size: number, createdAt = Date.now(), mode: 'standard' | 'secure' = 'standard') {
-    seedFile(mode, groupId, fileId(filename), filename, size, createdAt, createdAt + transfers.limits.retention);
+  function indexFile(
+    filename: string,
+    size: number,
+    options: {
+      createdAt?: number;
+      mode?: 'standard' | 'secure';
+      fileUuid?: string;
+      thumbnailBytes?: number;
+    } = {},
+  ) {
+    const { mode = 'standard', fileUuid = randomUUID(), createdAt = Date.now() } = options;
+    const expiresAt = createdAt + transfers.limits.retention;
+    seedFile(mode, groupId, fileUuid, filename, size, createdAt, expiresAt, options.thumbnailBytes);
+    return fileUuid;
   }
 
   async function createGroup() {
@@ -78,26 +82,19 @@ describe('TransferReader', () => {
     ['C:\\docs/mixed\\résumé 📄.txt', 'résumé 📄.txt'],
     ['nul\0name.txt', 'nul\0name.txt'],
   ])(
-    'serves %j by its file UUID',
+    'serves %j by file UUID',
     async (name, displayName) => {
       const storageDirectory = await createGroup();
       const contents = Buffer.from('inside storage');
       await fs.writeFile(join(directory, 'outside.txt'), 'outside storage');
       await fs.writeFile(join(root, 'outside.txt'), 'outside UUID directory');
-      await fs.writeFile(join(storageDirectory, fileId(name)), contents);
-      await indexFile(name, contents.length);
+      const fileUuid = indexFile(name, contents.length);
+      await fs.writeFile(join(storageDirectory, fileUuid), contents);
 
       expect(await downloads.listFiles(groupId)).toEqual([
-        {
-          uuid: fileId(name),
-          filename: displayName,
-          size: contents.length,
-          expiresAt: expect.any(String),
-          thumbnailUrl: null,
-          thumbnailLargeUrl: null,
-        },
+        listItem(fileUuid, displayName, contents.length),
       ]);
-      const file = await downloads.download(groupId, fileId(name));
+      const file = await downloads.download(groupId, fileUuid);
       const downloaded = await buffer(file.stream);
       await finished(file.stream);
 
@@ -114,27 +111,20 @@ describe('TransferReader', () => {
   );
 
   it.each([
+    ...invalidFileUuids,
     '',
     ' ',
-    'sample.txt',
-    'c2FtcGxlLnR4dA==',
-    'c2FtcGxlLnR4dA\n',
-    '8J+ThA',
-    'w78/',
-    'A',
-    '_w',
-    'Zh',
-    '00000000-0000-1000-8000-000000000001',
-    'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA',
-    '../outside.txt',
-    '..\\outside.txt',
+    missingFileUuid + '\n',
+    ' ' + missingFileUuid,
+    '00000000-0000-0000-0000-000000000000',
+    missingFileUuid.replace('a', 'g'),
   ])(
-    'rejects malformed file UUID %j even when storage is missing',
+    'rejects invalid file UUID %j even when storage is missing',
     async (fileUuid) => {
       await expect(
         downloads.download(otherId, fileUuid),
       ).rejects.toThrow(
-        new BadRequestException('Expected a file UUID'),
+        new BadRequestException('Expected a lowercase file UUID v4'),
       );
       expect(await fs.readdir(directory)).toEqual([]);
     },
@@ -157,23 +147,16 @@ describe('TransferReader', () => {
     const uuid = groupId;
     const storageDirectory = await createGroup();
     const filename = 'sample.txt';
-    await fs.mkdir(join(storageDirectory, 'folder'), {
+    await fs.mkdir(join(storageDirectory, randomUUID()), {
       recursive: true,
     });
-    await indexFile(filename, 8);
-    for (const entryName of [filename, 'legacy.txt', 'A', '_w', 'Zh']) {
-      await fs.writeFile(join(storageDirectory, entryName === filename ? fileId(filename) : entryName), 'contents');
+    const fileUuid = indexFile(filename, 8);
+    for (const entryName of [fileUuid, randomUUID(), 'unindexed.txt']) {
+      await fs.writeFile(join(storageDirectory, entryName), 'contents');
     }
 
     expect(await downloads.listFiles(uuid)).toEqual([
-      {
-        uuid: fileId(filename),
-        filename: 'sample.txt',
-        size: 8,
-        expiresAt: expect.any(String),
-        thumbnailUrl: null,
-        thumbnailLargeUrl: null,
-      },
+      listItem(fileUuid, filename, 8),
     ]);
   });
 
@@ -182,19 +165,20 @@ describe('TransferReader', () => {
     await manager.create(groupId);
     const layout = paths(manager.storage.root, groupId);
     const filename = mode === 'secure' ? Buffer.alloc(48).toString('base64url') : 'photo.png';
-    const original = join(layout.directory, fileId(filename));
-    const folder = join(layout.thumbs, fileId(filename));
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const fileUuid = indexFile(filename, 50, {
+      mode, createdAt: now - manager.storage.retention + 1000, thumbnailBytes: 7,
+    });
+    const original = join(layout.directory, fileUuid);
+    const folder = join(layout.thumbs, fileUuid);
     const preview = join(folder, 'thumbnail.webp');
     await fs.writeFile(original, Buffer.alloc(50));
     await fs.mkdir(folder, { recursive: true });
     await fs.writeFile(preview, 'preview');
 
-    const now = Date.now();
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
-    const published = new Date(now - manager.storage.retention + 1000);
-    await indexFile(filename, 50, published.getTime(), mode);
     clock.mockReturnValue(now + 2000);
-    await expect(manager.reader.thumbnail(groupId, fileId(filename))).rejects.toThrow('Thumbnail not found');
+    await expect(manager.reader.thumbnail(groupId, fileUuid)).rejects.toThrow('Thumbnail not found');
     expect(fs.lstat).not.toHaveBeenCalledWith(preview);
 
     clock.mockReturnValue(now);
@@ -204,21 +188,19 @@ describe('TransferReader', () => {
       }
       return filesystem.lstat(path);
     });
-    await expect(manager.reader.thumbnail(groupId, fileId(filename))).rejects.toThrow('Thumbnail not found');
+    await expect(manager.reader.thumbnail(groupId, fileUuid)).rejects.toThrow('Thumbnail not found');
     expect(fs.lstat).toHaveBeenCalledWith(preview);
   });
 
   it('omits files that expire while reading preview metadata', async () => {
     const bucket = await createGroup();
     const previews = join(root, '.thumbs', groupId);
-    const filename = 'photo.jpg';
-    await fs.writeFile(join(bucket, fileId(filename)), 'original');
-    const published = new Date(Date.now() - 3_590_000);
-    await indexFile(filename, 8, published.getTime());
-    await fs.mkdir(join(previews, fileId(filename)), { recursive: true });
+    const fileUuid = indexFile('photo.jpg', 8, { createdAt: Date.now() - 3_590_000, thumbnailBytes: 7 });
+    await fs.writeFile(join(bucket, fileUuid), 'original');
+    await fs.mkdir(join(previews, fileUuid), { recursive: true });
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     vi.mocked(fs.lstat).mockImplementation(async path => {
-      if (path === join(previews, fileId(filename), 'thumbnail.webp')) {
+      if (path === join(previews, fileUuid, 'thumbnail.webp')) {
         clock.mockReturnValue(Date.now() + 20_000);
       }
       return filesystem.lstat(path);
@@ -226,30 +208,34 @@ describe('TransferReader', () => {
     expect(await downloads.listFiles(groupId)).toEqual([]);
   });
 
-  it('uses the index without reading the original directory and checks only the two known variants for matching files', async () => {
+  it('checks only indexed preview variants without scanning directories', async () => {
     const uuid = groupId;
     const bucket = await createGroup();
     const previews = join(root, '.thumbs', uuid);
-    const names = Array.from({ length: 70 }, (_, i) => `file-${i}`);
-    await Promise.all(
-      names.map((name) => fs.writeFile(join(bucket, fileId(name)), 'x')),
-    );
-    for (const name of names) {
-      await indexFile(name, 1);
+    const fileUuids = Array.from({ length: 70 }, () => randomUUID());
+    const withPreviews = new Set<string>([fileUuids[0], fileUuids.at(-1)!]);
+    for (const [i, fileUuid] of fileUuids.entries()) {
+      indexFile(`file-${i}`, 1, { fileUuid, thumbnailBytes: withPreviews.has(fileUuid) ? 7 : 0 });
     }
-    await fs.mkdir(join(previews, 'orphan'), { recursive: true });
-    for (const name of [names[0], names.at(-1)!]) {
-      await fs.mkdir(join(previews, fileId(name)));
-      await fs.writeFile(join(previews, fileId(name), 'thumbnail.webp'), 'preview');
+    await Promise.all(fileUuids.map(id => fs.writeFile(join(bucket, id), 'x')));
+    const orphan = randomUUID();
+    await fs.mkdir(join(previews, orphan), { recursive: true });
+    for (const id of withPreviews) {
+      await fs.mkdir(join(previews, id));
+      await fs.writeFile(join(previews, id, 'thumbnail.webp'), 'preview');
     }
 
+    const unindexed = join(previews, fileUuids[1], 'thumbnail.webp');
+    await fs.mkdir(join(previews, fileUuids[1]));
+    await fs.writeFile(unindexed, 'unpublished');
     const files = await downloads.listFiles(uuid);
 
-    expect(files).toHaveLength(names.length);
-    for (const { uuid: fileUuid, filename, thumbnailUrl, thumbnailLargeUrl } of files) {
+    expect(fs.lstat).not.toHaveBeenCalledWith(unindexed);
+    expect(files).toHaveLength(fileUuids.length);
+    for (const { uuid: fileUuid, thumbnailUrl, thumbnailLargeUrl } of files) {
       expect(thumbnailLargeUrl).toBeNull();
       expect(thumbnailUrl).toBe(
-        filename === names[0] || filename === names.at(-1)
+        withPreviews.has(fileUuid)
           ? `/thumbnail/${groupId}/${fileUuid}`
           : null,
       );
@@ -257,10 +243,9 @@ describe('TransferReader', () => {
     const checks = vi.mocked(fs.lstat).mock.calls.filter(
       ([path]) => path !== bucket,
     );
-    expect(checks).toHaveLength(names.length + 4);
-    expect(fs.readdir).toHaveBeenCalledTimes(1);
-    expect(fs.readdir).not.toHaveBeenCalledWith(bucket, expect.anything());
-    expect(fs.lstat).not.toHaveBeenCalledWith(expect.stringContaining('orphan'));
+    expect(checks).toHaveLength(fileUuids.length + withPreviews.size);
+    expect(fs.readdir).not.toHaveBeenCalled();
+    expect(fs.lstat).not.toHaveBeenCalledWith(expect.stringContaining(orphan));
   });
 
   it.each([
@@ -270,24 +255,21 @@ describe('TransferReader', () => {
       expected: ['z-last.txt', 'm-middle.txt', 'a-first.txt'],
     },
     {
-      description: 'retains file UUID order for equal publication times',
+      description: 'orders by UUID for equal publication times',
       published: [1000, 1000, 1000],
-      expected: ['m-middle.txt', 'z-last.txt', 'a-first.txt'],
+      expected: ['m-middle.txt', 'a-first.txt', 'z-last.txt'],
     },
   ])('$description', async ({ published, expected }) => {
     vi.spyOn(Date, 'now').mockReturnValue(10_000);
     const uuid = groupId;
     const bucket = await createGroup();
     const filenames = ['a-first.txt', 'z-last.txt', 'm-middle.txt'];
-    // Assign IDs in a different order from both the input and the filenames.
-    ids.set('a-first.txt', '00000000-0000-4000-8000-000000000003');
-    ids.set('z-last.txt', '00000000-0000-4000-8000-000000000002');
-    ids.set('m-middle.txt', '00000000-0000-4000-8000-000000000001');
+    const fileUuids = [2, 3, 1].map(n => `10000000-0000-4000-8000-00000000000${n}`);
     const times = new Map<string, number>();
     for (const [index, filename] of filenames.entries()) {
-      const path = join(bucket, fileId(filename));
+      const path = join(bucket, fileUuids[index]);
       await fs.writeFile(path, 'content');
-      await indexFile(filename, 7, published[index]);
+      indexFile(filename, 7, { createdAt: published[index], fileUuid: fileUuids[index] });
       times.set(path, published[index]);
     }
     vi.mocked(fs.lstat).mockImplementation(async (path) => {
@@ -303,15 +285,9 @@ describe('TransferReader', () => {
 
     expect(await downloads.listFiles(uuid)).toEqual(
       expected.map((filename) => {
-        const completedAt = published[filenames.indexOf(filename)];
-        return {
-          uuid: fileId(filename),
-          filename,
-          size: 7,
-          expiresAt: new Date(completedAt + 3_600_000).toISOString(),
-          thumbnailUrl: null,
-          thumbnailLargeUrl: null,
-        };
+        const index = filenames.indexOf(filename);
+        const deadline = new Date(published[index] + 3_600_000).toISOString();
+        return listItem(fileUuids[index], filename, 7, deadline);
       }),
     );
   });
@@ -320,11 +296,11 @@ describe('TransferReader', () => {
     vi.spyOn(Date, 'now').mockReturnValue(10_000);
     const uuid = groupId;
     const bucket = await createGroup();
-    await fs.writeFile(join(bucket, fileId('file.txt')), 'content');
-    await indexFile('file.txt', 7, 1001);
+    const original = join(bucket, indexFile('file.txt', 7, { createdAt: 1001 }));
+    await fs.writeFile(original, 'content');
     vi.mocked(fs.lstat).mockImplementation(async (path) => {
       const metadata = await filesystem.lstat(path);
-      if (path === join(bucket, fileId('file.txt'))) {
+      if (path === original) {
         metadata.birthtimeMs = 0;
         metadata.mtimeMs = 1_000.25;
       }
@@ -340,12 +316,10 @@ describe('TransferReader', () => {
     async (change) => {
       const uuid = groupId;
       const bucket = await createGroup();
-      const gone = join(bucket, fileId('gone.txt'));
-      const retainedName = 'keep.txt';
-      await indexFile('gone.txt', 4);
-      await indexFile(retainedName, 4);
+      const gone = join(bucket, indexFile('gone.txt', 4));
+      const retainedUuid = indexFile('keep.txt', 4);
       await fs.writeFile(gone, 'gone');
-      await fs.writeFile(join(bucket, fileId(retainedName)), 'keep');
+      await fs.writeFile(join(bucket, retainedUuid), 'keep');
 
       vi.mocked(fs.lstat).mockImplementation(async (path) => {
         if (path === gone) {
@@ -358,14 +332,7 @@ describe('TransferReader', () => {
       });
 
       expect(await downloads.listFiles(uuid)).toEqual([
-        {
-          uuid: fileId(retainedName),
-          filename: 'keep.txt',
-          size: 4,
-          expiresAt: expect.any(String),
-          thumbnailUrl: null,
-          thumbnailLargeUrl: null,
-        },
+        listItem(retainedUuid, 'keep.txt', 4),
       ]);
     },
   );
@@ -375,13 +342,13 @@ describe('TransferReader', () => {
     async (code) => {
       const uuid = groupId;
       const bucket = await createGroup();
-      await fs.writeFile(join(bucket, fileId('file.txt')), 'contents');
-      await indexFile('file.txt', 8);
+      const original = join(bucket, indexFile('file.txt', 8));
+      await fs.writeFile(original, 'contents');
       const failure = Object.assign(new Error('cannot read file metadata'), {
         code,
       });
       vi.mocked(fs.lstat).mockImplementation(async (path) => {
-        if (path === join(bucket, fileId('file.txt'))) {
+        if (path === original) {
           throw failure;
         }
         return filesystem.lstat(path);

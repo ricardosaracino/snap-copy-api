@@ -19,10 +19,11 @@ export type Command =
   | { kind: 'transfer'; mode: TransferMode; uuid: string }
   | { kind: 'commit'; mode: TransferMode; change: Renewal; mutation?: Mutation }
   | { kind: 'expiredTransfers'; mode: TransferMode; now: number }
-  | { kind: 'list'; mode: TransferMode; uuid: string }
+  | { kind: 'list'; mode: TransferMode; uuid: string; now?: number }
   | { kind: 'groups'; mode: TransferMode }
   | { kind: 'get'; mode: TransferMode; uuid: string; fileUuid: string }
   | { kind: 'byName'; mode: TransferMode; uuid: string; filename: string }
+  | { kind: 'uuidExists'; fileUuid: string }
   | {
       kind: 'expired';
       mode: TransferMode;
@@ -49,6 +50,7 @@ export interface Results {
   groups: { uuid: string }[];
   get: FileRow | undefined;
   byName: FileRow | undefined;
+  uuidExists: boolean;
   expired: ExpiredFile[];
   remove: void;
   clear: void;
@@ -159,8 +161,7 @@ function open(command: Open) {
 function prepareQueries() {
 
   const select = `
-    SELECT f.id, f.uuid, t.uuid AS transferUuid,
-      CAST(f.filename AS BLOB) AS filename, f.size_bytes AS size,
+    SELECT f.id, f.uuid, CAST(f.filename AS BLOB) AS filename, f.size_bytes AS size,
       f.thumbnail_bytes AS thumbnailBytes, f.thumbnail_large_bytes AS thumbnailLargeBytes,
       f.created_at AS createdAt, f.expires_at AS expiresAt
     FROM files f
@@ -209,8 +210,10 @@ function prepareQueries() {
       )
     `),
     list: db.prepare(select + group),
+    activeFiles: db.prepare(select + group + ' AND f.expires_at > ? ORDER BY f.created_at, f.uuid'),
     byUuid: db.prepare(select + group + ' AND f.uuid = ?'),
     byName: db.prepare(select + group + ' AND f.filename = ?'),
+    uuidExists: db.prepare('SELECT 1 FROM files WHERE uuid = ?'),
     expired: db.prepare(expired + ' INDEXED BY idx_files_expires_at' + transfer + page),
     expiredInTransfer: db.prepare(expired + group + page),
     save: db.prepare(`
@@ -305,11 +308,16 @@ function execute(command: Command) {
     case 'groups':
       return queries.groups.all(command.mode);
     case 'list':
-      return queries.list.all(command.mode, command.uuid);
+      // Startup reconciliation needs expired rows as well as active files.
+      return command.now === undefined
+        ? queries.list.all(command.mode, command.uuid)
+        : queries.activeFiles.all(command.mode, command.uuid, command.now);
     case 'get':
       return queries.byUuid.get(command.mode, command.uuid, command.fileUuid);
     case 'byName':
       return queries.byName.get(command.mode, command.uuid, command.filename);
+    case 'uuidExists':
+      return !!queries.uuidExists.get(command.fileUuid);
     case 'expired': {
       const { mode, uuid, now, after, id, limit } = command;
 

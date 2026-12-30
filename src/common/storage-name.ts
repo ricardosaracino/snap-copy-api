@@ -18,18 +18,18 @@ export function requireGroupId(value: string): string {
   return id.data;
 }
 
-export const fileId = z.uuidv4().lowercase();
+export const fileUuidSchema = z.uuidv4().lowercase();
 
-export function requireFileId(value: string) {
+export function requireFileUuid(value: string): void {
 
-  if (!fileId.safeParse(value).success) {
-    throw new BadRequestException('Expected a file UUID');
+  if (!fileUuidSchema.safeParse(value).success) {
+    throw new BadRequestException('Expected a lowercase file UUID v4');
   }
 }
 
 const MAX_NAME_BYTES = 191;
 
-export function requireFilename(name: string): string {
+export function requireFilename(name: string): void {
 
   if (!name) {
     throw new BadRequestException('Invalid filename');
@@ -38,8 +38,6 @@ export function requireFilename(name: string): string {
   if (Buffer.byteLength(name) > MAX_NAME_BYTES) {
     throw new FilenameTooLongException(`Filenames must fit in ${MAX_NAME_BYTES} UTF-8 bytes`);
   }
-
-  return name;
 }
 
 export function displayFilename(filename: string): string {

@@ -2,6 +2,10 @@ import type { INestApplication } from '@nestjs/common';
 import sharp from 'sharp';
 import request from 'supertest';
 
+export function png(background = 'blue', width = 10, height = 10) {
+  return sharp({ create: { width, height, channels: 3, background } }).png().toBuffer();
+}
+
 export async function getStandardPreview(
   app: INestApplication,
   url: string,

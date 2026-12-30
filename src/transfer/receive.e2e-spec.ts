@@ -5,6 +5,7 @@ import type { Server } from 'node:http';
 import request from 'supertest';
 import { closeTestApp, createTransferTestApp, type TestSettings } from '../../test/create-test-app.js';
 import { expireFile, storedAccess } from '../../test/database.js';
+import { uuidV4 } from '../../test/groups.js';
 import { manifestFixture } from '../../test/manifest.js';
 import { endMultipart, filePart, openUpload } from '../../test/multipart.js';
 import { receiveFilename, startReceiving, uploadToReceiver } from '../../test/receive.js';
@@ -169,7 +170,8 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
   it('gates the gallery on saved files and a secure manifest, then closes writes alone', async () => {
     await init();
     await create();
-    await upload().expect(200);
+    const saved = (await upload().expect(200)).body;
+    expect(saved.uuid).toMatch(uuidV4);
     const first = (await status().expect(200)).body;
     expect(first.readable).toBe(!prefix);
     if (prefix) {
@@ -191,6 +193,10 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
     }
     const listing = await request(server).get(prefix + '/download/' + uuid).expect(200);
     expect(listing.body.files).toHaveLength(2);
+    expect(listing.body.files).toContainEqual(saved);
+    await request(server).get(prefix + '/download/' + uuid + '/' + saved.uuid).expect(200);
+    await request(server).delete(prefix + '/upload/' + uuid + '/' + saved.uuid)
+      .auth(writer, { type: 'bearer' }).expect(401);
     await status().expect(404);
   });
 

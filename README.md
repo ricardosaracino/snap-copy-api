@@ -2,14 +2,14 @@
 
 [Live Snap Copy demo](https://snapcopy.cc/) · [Architecture](#architecture) · [Local development](#local-development) · [OpenAPI contract](./openapi.yaml) · [API reference](#api-reference) · [Reverse Copy](#reverse-copy) · [Secure Transfer](#secure-transfer) · [Storage and cleanup](#storage-and-cleanup) · [Development commands](#development-commands) · [Deployment](#droplet-deployment) · [Privacy Policy](#privacy-policy) · [License](#license)
 
-Snap Copy API 2.1.1 is a NestJS 12 service for temporary file sharing. Send files by link or start [Reverse Copy](#reverse-copy) to receive uploads from another device. The API stores transfer access, Secure manifests and file metadata in SQLite, keeps file contents on local disk, generates Standard previews with Sharp and optional FFmpeg, and sends support requests through Mailtrap. Each file expires 60 minutes after upload by default. Sender access has a separate deadline.
+Snap Copy API 2.1.2 is a NestJS 12 service for temporary file sharing. Send files by link or start [Reverse Copy](#reverse-copy) to receive uploads from another device. The API stores transfer access, Secure manifests and file metadata in SQLite, keeps file contents on local disk, generates Standard previews with Sharp and optional FFmpeg, and sends support requests through Mailtrap. Each file expires 60 minutes after upload by default. Sender access has a separate deadline.
 
-**Anyone with the write token can add, replace or delete files while writes are open.** Anyone with a standard link can read the files. [Secure Transfer](#secure-transfer) also requires a transfer key to decrypt names and contents locally. Review [cleanup behavior](#storage-and-cleanup) before storing files.
+**Anyone with the write token can add, replace or delete files while writes are open.** Anyone with a Standard Copy link can read the files. [Secure Copy](#secure-transfer) also requires a transfer key to decrypt names and contents locally. Review [cleanup behavior](#storage-and-cleanup) before storing files.
 
 ## Architecture
 
 `StandardController` and `SecureController` inherit their shared routes from [`TransferController`](./src/transfer/transfer.controller.ts).
-Standard adds a route for large previews. Dashed arrows show Secure manifest operations.
+Standard adds `GET /thumbnail/large/:uuid/:fileUuid`. Dashed arrows show Secure manifest operations.
 The diagram uses the paths Nest receives after the proxy removes `/api/v2`.
 
 ```mermaid
@@ -36,15 +36,17 @@ flowchart TD
   TransferManager --> StagedUpload
   TransferManager -->|Saved file| item["fileResponse"]
   TransferReader -->|Listed files| item
-  TransferManager -->|Standard previews| ThumbnailService
+  TransferManager -->|Render Standard previews| ThumbnailService
   TransferService -->|Initializes| FileMetadataStore
   TransferStorage -->|Creates and restores transfers| FileMetadataStore
   TransferManager -->|Checks access and updates files| FileMetadataStore
   TransferManager -.->|Publishes Secure manifests| FileMetadataStore
-  TransferReader -->|Lists and looks up| FileMetadataStore
+  TransferReader -->|Active files and UUID lookups| FileMetadataStore
   FileMetadataStore -->|Nest provider| SqliteFileMetadataStore
   SqliteFileMetadataStore -->|Worker thread| db[("SQLite WAL<br/>transfers and files")]
-  TransferStorage -->|Reconciles originals and previews| disk[("Local filesystem")]
+  TransferStorage -->|Reserves paths and reconciles files| disk[("Local filesystem")]
+  StagedUpload -->|Streams to temporary files| disk
+  TransferReader -->|Checks and reads files| disk
   TransferManager -->|Publishes files and previews| disk
   TransferStorage --> TransferLimits
   TransferLimits --> StorageBudget
@@ -61,7 +63,9 @@ reads the [public settings](#public-environment) from that instance.
 [`FileMetadataStore`](./src/transfer/file-metadata.store.ts) provider to
 [`SqliteFileMetadataStore`](./src/database/database.service.ts). Both managers and readers
 use it through their storage instance. The provider owns one SQLite connection on a worker
-thread. The same file lifecycle applies to Standard, Secure and Reverse Copy uploads.
+thread. Standard, Secure and Reverse Copy all use the same file lifecycle. The manager matches
+the exact stored filename during publication. The reader looks up each file by mode, transfer
+UUID and file UUID. Uploads and listings return the same file object.
 SQLite stores the write token digest and the validated Secure manifest. The manager commits each
 file or manifest change together with the sender renewal. The database never holds file contents.
 
@@ -76,9 +80,12 @@ single-use ticket. In the other direction, the service reports changes to the ga
 The gateway groups notifications by transfer and shares one expiry timer across its listeners.
 It sends revisions over a [shared WebSocket](#receive-events) outside the transfer lock.
 
-Both upload handlers return the saved file's metadata. The manager builds that response
-during publication without listing the transfer. The reader uses the same
-[`fileResponse`](./src/common/file-list.ts) helper for each file in a recipient's listing.
+During publication, [storage](./src/transfer/transfer-storage.ts) reserves the original path
+and any preview directory under a new file UUID. `ThumbnailService` renders Standard previews.
+The manager writes those previews before committing the file row. Both upload handlers use
+[`fileResponse`](./src/common/file-list.ts) to return the new entry without a directory scan.
+For listings, SQLite filters expired rows and orders the rest by completion time and UUID.
+The reader verifies each original and its recorded previews on disk, then checks expiry again.
 
 ## Local development
 
@@ -155,10 +162,10 @@ In a second terminal at the repository root, create a disposable transfer, uploa
 }
 ```
 
-The upload response should identify `LICENSE` with a server-generated file `uuid`. Bash compares the download with the original. PowerShell prints the license text. Deleting the transfer returns HTTP `204` with no body.
+The upload response should identify `LICENSE` in `filename` and include a new file UUID in `uuid`. Bash compares the download with the original. PowerShell prints the license text. Deleting the transfer returns HTTP `204` with no body.
 
 This local API trace includes a recipient listing to verify that it matches the upload response.
-The UUID and timestamps change on every run. The trace omits authorization headers.
+The UUIDs and timestamps change on every run. The trace omits authorization headers.
 
 ![Standard upload of LICENSE, its listing and download, followed by a successful transfer deletion](./docs/screenshots/standard-upload.png)
 
@@ -280,11 +287,12 @@ Check again when `receive.changed` announces a newer `rev` for this subscription
 On `scope.ended`, stop listening. Send `unsubscribe` with the same `v` and `sub` and no ticket to
 leave early. Reconnecting requires a fresh ticket and another check for files.
 
-In this local trace, the receiver subscribes, checks the transfer after an upload, then
-stops receiving. The last response confirms that the file is still available. The WebSocket
-rows show the event type, subscription and revision. The ticket is omitted.
+This trace shows the events from a Standard session. After `receive.changed`, the receiver
+checks that the file is readable and stops uploads. The final download succeeds after
+`scope.ended`. Each WebSocket row shows the event, subscription and revision. Credentials
+are omitted.
 
-![A WebSocket subscription at revision 0, a file change at revision 1 and the end of the receive session at revision 2](./docs/screenshots/receive-events.png)
+![Reverse Copy subscription, upload notification, stop request and successful file download](./docs/screenshots/receive-events.png)
 
 Use a unique `sub` of 1 to 64 ASCII letters, digits, underscores or hyphens per connection.
 The server accepts up to eight subscriptions, 32 frames per second and 4 KiB per text frame.
@@ -377,13 +385,13 @@ Both modes share 16 upload slots, 10,000 transfer slots and 10 GiB of storage by
 | `deleteTransfer`    | `DELETE /transfer/:uuid`               | `204` after deleting the entire transfer. |
 | `sendSupportEmail`  | `POST /mail`                           | `200` with `{ sent: true }`.              |
 
-- The first path parameter `:uuid` is the transfer UUID from creation. Keep it in sharing links and QR codes.
+- Use the transfer UUID from creation for `:uuid`. The API uses its lowercase form as the directory name.
 - `filename` is the display name, including the extension. Standard listings and download attachments use the last filename component after either `/` or `\`. A name with no usable component, such as `.` or `..`, appears as `download`.
-- Each upload and listing entry returns a separate `uuid` for that file. Pass this lowercase UUID v4 unchanged as `:fileUuid` for downloads, previews and deletion. See the [file UUID handoff](handoffs/file-uuids.md).
+- Use the file object's `uuid` for `:fileUuid`. It identifies one successful upload and must be a lowercase UUID v4. Pass it unchanged when downloading, previewing or deleting a file.
 
-A standard filename must fit in **191 UTF-8 bytes**, including the extension. Multibyte characters use more than one byte. An oversized name returns `400` and the server discards the staged upload.
+A Standard filename must fit in **191 UTF-8 bytes**, including the extension. Multibyte characters use more than one byte. An oversized name returns `400` and the server discards the staged upload.
 
-Error responses are JSON with `statusCode`, a string `message`, and an `error` label when available. A malformed file UUID returns `400` with `Expected a file UUID`. Missing original files and thumbnails return `404`. If a staged file disappears during media processing or publication, the upload also returns `404`.
+Error responses are JSON with `statusCode`, a string `message`, and an `error` label when available. An invalid file UUID returns `400` with `Expected a lowercase file UUID v4`. Missing, expired or replaced files, unavailable previews and files from another mode or transfer return `404`. If a staged file disappears during media processing or publication, the upload also returns `404`.
 
 ### Upload
 
@@ -395,8 +403,8 @@ uuid=$(node -p 'crypto.randomUUID()')
 writeToken=$(curl --fail-with-body -sS -X PUT "$api/transfer/$uuid" |
   node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).writeToken')
 file=$(curl -fsS "$api/upload/$uuid" -H "Authorization: Bearer $writeToken" -F "file=@./report.pdf")
-fileUuid=$(node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).uuid' <<< "$file")
 printf '%s\n' "$file"
+fileUuid=$(node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).uuid' <<< "$file")
 ```
 
 ```json
@@ -413,7 +421,7 @@ printf '%s\n' "$file"
 The response is one `FileResponse`. A recipient's `ListFilesResponse` contains an array of those objects in `files`.
 The sender can display the file's expiration immediately without a separate listing request.
 
-Uploading the same exact filename to the same transfer replaces the original and both previews. Save the new file UUID from each successful upload. The app keeps the file's contents unchanged and accepts empty files too. It returns `200` once the file is saved and thumbnail processing has finished. A multipart request without the `file` field returns `400`.
+Uploading the exact same filename in this transfer replaces the original and any previews. The replacement has a new file UUID. The app keeps the file's contents unchanged and accepts empty files too. It returns `200` once the file is saved and thumbnail processing has finished. A multipart request without the `file` field returns `400`.
 
 ### List and download files
 
@@ -438,18 +446,18 @@ curl "$api/download/$uuid"
 }
 ```
 
-Files are listed by upload completion time, oldest first, with the file UUID breaking ties. A replacement gets a fresh UUID, completion time and deadline.
+Files are listed by upload completion time, oldest first, with the file UUID breaking ties. Uploading the same name again gives the replacement a new UUID, completion time and deadline. A delayed delete using the previous UUID returns `404` and leaves the replacement intact.
 
 `expiresAt` is the upload completion time plus `UPLOAD_RETENTION_MINUTES` (60 minutes by default), in ISO 8601 UTC. At that instant, the API omits the file from new listings and returns `404` for new downloads, previews and single-file deletions, even before [cleanup](#storage-and-cleanup). A failed deletion leaves sender access unchanged. Open downloads can finish.
 
-The list includes only indexed originals that are regular files with a single link and the expected size. An active transfer with no files returns `{ "files": [] }`. Missing, linked or expired transfers return `404`. The server uses SQLite to list the files, checks their sizes on disk and looks up matching preview folders. Listing creates no folders or previews.
+The list includes only indexed originals that are regular files with a single link and the expected size. An active transfer with no files returns `{ "files": [] }`. Missing, linked or expired transfers return `404`. Listings check the indexed files directly. They never enumerate either directory or generate previews.
 
-`size` is the stored size in bytes at publication, or `0` for an empty Standard file. Each preview URL is `null` if that variant is missing, empty, linked or a directory. The other variant can still be available.
+`size` is the stored size in bytes at publication, or `0` for an empty Standard file. Each preview URL is `null` if that variant was never published, is missing or empty, or points to a link or directory. The other variant can still be available.
 
-Pass the file UUID from the upload or listing unchanged. The sharing link is enough for read access.
+Pass the file’s `uuid` unchanged to download it. The sharing link is enough for read access.
 
 ```bash
-curl -OJ "$api/download/$uuid/$fileUuid"
+curl -fsS "$api/download/$uuid/$fileUuid" -o downloaded-report.pdf
 ```
 
 The API streams the file as `application/octet-stream`. The response includes its size in `Content-Length` and the same display name as the listing in `Content-Disposition`, with support for Unicode filenames. You can download each file in a separate request. If the file is missing or has been replaced with a link or folder, the API returns `404`.
@@ -460,21 +468,21 @@ For JPEG, PNG, WebP, and GIF uploads, Sharp generates both WebP previews at qual
 
 | Client  | File-list field     | Maximum dimensions | Example URL for `photo.png`                                                                  |
 | ------- | ------------------- | ------------------ | -------------------------------------------------------------------------------------------- |
-| Desktop | `thumbnailUrl`      | 256 by 256 pixels  | `/thumbnail/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/ca7e769f-5a05-48b0-bad0-885767319a46`       |
-| Android | `thumbnailLargeUrl` | 768 by 768 pixels  | `/thumbnail/large/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/ca7e769f-5a05-48b0-bad0-885767319a46` |
+| Desktop | `thumbnailUrl`      | 256 by 256 pixels  | `/thumbnail/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/84151d7a-37e0-47f3-8d51-3e9307236049`       |
+| Android | `thumbnailLargeUrl` | 768 by 768 pixels  | `/thumbnail/large/71910067-a7f1-41bd-a84a-3b9e1ad2a8a7/84151d7a-37e0-47f3-8d51-3e9307236049` |
 
 Both sizes preserve aspect ratio and orientation without cropping, padding, or enlargement. An 800 by 400 image produces 256 by 128 and 768 by 384 previews. Animations use the first frame. FFmpeg seeks to one second and tries the first frame if that seek produces no frame. The app detects formats from the uploaded bytes and preserves the original file.
 
 Unsupported or corrupt media still uploads successfully without previews. Video previews are also skipped if FFmpeg is unavailable, its queue is full, or processing exceeds a limit. Each process runs up to two extractions and queues up to twenty in arrival order. A queued extraction can wait ten seconds. Once started, both frame attempts share a ten-second deadline. Frame output is limited to 4 MiB and diagnostic output to 64 KiB. Raw FFmpeg diagnostics stay out of the logs. Storage I/O errors still fail the upload.
 
-Previews are served inline as `image/webp` with `Cache-Control: no-store`. The URLs start with `/thumbnail/` and use lowercase UUIDs even when the transfer UUID was supplied in uppercase. Prepend the configured API base path (`/api/v2` for the web proxy) before requesting the preview. A replacement gets new preview URLs. Requests to the old URLs return `404`. Show a file-type icon if the URL is `null` or the preview request fails. Missing originals and previews return JSON `404` responses.
+Previews are served inline as `image/webp` with `Cache-Control: no-store`. The URLs start with `/thumbnail/` and contain the normalized transfer UUID and the lowercase file UUID. Prepend the configured API base path (`/api/v2` for the web proxy) before requesting the preview. Use the new URLs returned after a replacement. Requests for the previous file UUID return `404`. Show a file-type icon if the URL is `null` or the preview request fails. Missing originals and previews return JSON `404` responses.
 
 ### Delete a file
 
-Send the transfer UUID and the current file UUID without a request body. A delete using the previous UUID returns `404` and leaves the replacement intact.
+Send the transfer UUID and the file's `uuid` without a request body.
 
 ```bash
-curl -X DELETE "$api/upload/$uuid/$fileUuid" -H "Authorization: Bearer $writeToken"
+curl -fsS -X DELETE "$api/upload/$uuid/$fileUuid" -H "Authorization: Bearer $writeToken"
 ```
 
 On success, the API returns `204` and removes the file and both previews. The UUID folder and other files stay in place. To revoke the link and delete everything at once, send the same bearer token to `DELETE /transfer/:uuid`. Single-file deletion returns `404` if the file is missing, has already been deleted, or has been replaced with a folder.
@@ -554,10 +562,10 @@ Publish the manifest once as `application/json`. Requests must be uncompressed a
 
 Encode the 16-byte salt, 24-byte nonce and 48-byte wrapped transfer key as unpadded Base64URL. Generate a fresh salt, nonce and transfer key for each transfer. The API rejects extra fields, including file lists and sender credentials. Retrying with the same values in a different order returns `204`. Changing any value after publication returns `409` for an otherwise valid manifest.
 
-Send multipart `file` and optional `thumbnail` with the same encrypted filename. Reuse that name for retries. Use the returned file UUID for deletion. A secure filename can contain up to 151 UTF-8 bytes before encryption.
-The upload returns one listing entry with a random file `uuid`, the unchanged encrypted `filename`, the stored ciphertext size, the file's `expiresAt` and the encrypted preview path if present. `thumbnailLargeUrl` is always `null`.
+Send multipart `file` and optional `thumbnail` with the same encrypted filename. Reuse that name and the same bytes for retries. A Secure filename can contain up to 151 UTF-8 bytes before encryption.
+The upload returns one listing entry with a fresh `uuid`, the unchanged encrypted name in `filename`, the stored ciphertext size, the file's `expiresAt` and the encrypted preview path if present. `thumbnailLargeUrl` is always `null`.
 
-Recipients first fetch the manifest and unlock the key locally. Then `GET /api/v2/secure/download/:uuid` through the web proxy lists the encrypted names and sizes. Use `uuid` for file requests and keep `filename` for decryption. The browser decrypts names and content locally. Adding or removing a file leaves the manifest unchanged.
+Recipients first fetch the manifest and unlock the key locally. Then `GET /api/v2/secure/download/:uuid` through the web proxy lists the files. Use each entry's `uuid` for downloads, previews and deletion. Keep using `filename` to decrypt the name, original and preview locally. Adding or removing a file leaves the manifest unchanged.
 
 With the default [transfer limits](#transfer-limits), each encrypted original must be between 41 and 100,001,656 bytes on upload. Stored originals shorter than 41 bytes are omitted from listings and unavailable for download or preview.
 
@@ -565,9 +573,8 @@ The API stores and returns every nonempty `thumbnail` byte for byte. There is no
 
 ## Storage and cleanup
 
-API 2.1.1 stores transfer metadata in SQLite WAL, including [Secure manifests](handoffs/secure-manifest.md).
-Each [file UUID](handoffs/file-uuids.md) identifies the same publication in the API,
-[SQLite WAL](handoffs/sqlite-wal.md#file-uuids) and the upload directory.
+API 2.1.2 stores transfer metadata in SQLite WAL, including [Secure manifests](handoffs/secure-manifest.md).
+The [file UUID](handoffs/file-uuids.md) identifies the same publication in HTTP requests, SQLite and storage.
 
 Run **one API process** for both upload roots and the local SQLite database. Transfer locks,
 in-flight uploads and shared storage limits are held in memory. Restrict the directories to the
@@ -575,16 +582,16 @@ service account. Use ordinary local directories and independent files without li
 
 ### Transfer and file metadata
 
-SQLite uses write-ahead logging (WAL). The [schema](./src/database/schema.ts) has two lifecycle tables.
+SQLite uses write-ahead logging (WAL). [Schema 3](./src/database/schema.ts) has two lifecycle tables and an installation identity.
 
 - `transfers` identifies each transfer by mode and UUID. It holds the write token digest, optional
   Reverse Copy identifier, creation time and access deadline. Secure transfers can also hold the
   complete validated manifest as compact JSON. The browser supplies the wrapped key. The API
   never receives a plaintext key or passphrase.
-- `files` links each original to its transfer by integer ID. It stores a globally unique file
-  UUID, filename, original and preview sizes, completion time and fixed expiry. Standard stores
-  the original UTF-8 name. Secure stores the encrypted name. Matching the exact name within
-  the transfer replaces that row with a new row ID and file UUID.
+- `files` links each original to its transfer by integer ID. It stores a globally unique file UUID,
+  filename, original and preview sizes, completion time and fixed expiry. Standard stores the
+  original UTF-8 filename and Secure stores the encrypted name. SQLite enforces one current file
+  per exact name in a transfer. Each replacement gets a fresh row ID and file UUID.
 
 The database directory contains the database, its matching `.identity` file and temporary
 SQLite sidecars. The installer requires a new or empty directory. Normal startup checks the
@@ -597,7 +604,7 @@ returns HTTP `503` for requests that need transfer or file metadata.
 
 Use `UPLOAD_DIR` for Standard and `SECURE_UPLOAD_DIR` for Secure. Both use lowercase UUIDs.
 `<file-uuid>` is the value of `files.uuid`. It names the original file and its preview
-directory. The filename never forms part of the filesystem path.
+directory. The filename never becomes part of a filesystem path.
 
 | Content                    | Path relative to the mode's root                           |
 | -------------------------- | ---------------------------------------------------------- |
@@ -607,9 +614,11 @@ directory. The filename never forms part of the filesystem path.
 | Upload in progress         | `.incoming/<temporary-uuid>`                               |
 
 [`StagedUpload`](./src/transfer/staged-upload.ts) streams uploads in parallel. Each transfer
-serializes publication, opening reads, deletion and cleanup. The server publishes the original
-and any previews under a fresh file UUID before saving the metadata. If publication or the
-database write fails, the previous file remains available.
+serializes publication, opening reads, deletion and cleanup. An upload owns its staging
+path only after an exclusive open succeeds. The server retries occupied publication UUIDs.
+It writes both Standard previews directly into the reserved directory. Readers can access
+the new files only after SQLite commits their metadata. If publication fails, cleanup removes
+the new files and the previous upload remains available.
 After a successful replacement the server discards the old UUID and its previews. Secure uploads
 bypass Sharp and FFmpeg.
 
@@ -693,9 +702,9 @@ On Linux or macOS, use `FFMPEG_PATH=/path/to/ffmpeg npm run test:e2e`, or leave 
 
 ## Droplet deployment
 
-Deploy the API together with the UUID-based Web, Android and Windows clients. Keep the
-`/api/v2` prefix, sender authorization header and [WebSocket upgrades](#receive-events)
-for `/api/v2/events`. All clients must use the returned file UUID for individual files.
+Deploy API 2.1.2 together with compatible Web, Android and Windows clients. Keep the `/api/v2`
+prefix, the sender authorization header and [WebSocket upgrades](#receive-events) for
+`/api/v2/events`. Verify all three clients use the returned file UUID for file requests.
 
 **Start with empty upload roots and a fresh database.** Schema 3 requires a clean install.
 There is no import or fallback for earlier databases or filesystem metadata. Provision the private directory for `DATABASE_PATH`

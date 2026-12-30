@@ -145,6 +145,19 @@ describe('upload cleanup', () => {
     expect(readdir).not.toHaveBeenCalled();
   });
 
+  it('releases unowned bytes if the storage root disappears between scans', async () => {
+    const directory = join(root, 'storage');
+    await file(join('storage', 'abandoned'));
+    const { storage } = standard(new ConfigService({ UPLOAD_DIR: directory }));
+    await storage.recountUnowned();
+    expect(storage.budget.used).toBeGreaterThan(0);
+
+    await rename(directory, join(root, 'missing'));
+    await storage.recountUnowned();
+    expect(storage.budget.used).toBe(0);
+    expect(storage.hasUnowned).toBe(false);
+  });
+
   it('limits parallel removal of abandoned uploads during startup', async () => {
     const staging = await directory('.incoming');
     for (let i = 0; i <= TRANSFER_CONCURRENCY; i++) {
@@ -182,8 +195,8 @@ describe('upload cleanup', () => {
     await transfers[mode].create(groupId);
     await transfers[mode].create(otherId);
     await transfers[other].create(groupId);
-    const filename = 'x'.repeat(64);
     const fileUuid = randomUUID();
+    const filename = 'x'.repeat(64);
     const id = seedFile(mode, groupId, fileUuid, filename, 50, now - hour, now);
     seedFile(mode, groupId, randomUUID(), 'y'.repeat(64), 50, now - hour, now + 1);
     seedFile(mode, otherId, randomUUID(), filename, 50, now - hour, now);

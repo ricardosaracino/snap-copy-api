@@ -1,18 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { fileTypeFromFile } from 'file-type';
-import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { rename } from 'node:fs/promises';
-import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import sharp, { type Sharp } from 'sharp';
-import {
-  ensureDirectory,
-  fileSystemError,
-  removeDirectory,
-  writeNewFile,
-} from '../common/file-system.js';
-import { previewNames, previewSizes, type ThumbnailVariant } from '../common/preview-paths.js';
+import { fileSystemError } from '../common/file-system.js';
+import { previewSizes, type ThumbnailVariant } from '../common/preview-paths.js';
 import { VideoFrameService } from './video-frame.service.js';
 
 const imageTypes = new Set(['image/jpeg', 'image/png', 'image/apng', 'image/gif', 'image/webp']);
@@ -67,27 +59,6 @@ export class ThumbnailService {
     } catch (error) {
 
       return handleMediaError(error);
-    }
-  }
-
-  async publish(directory: string, data: RenderedThumbnails): Promise<void> {
-
-    await ensureDirectory(directory);
-
-    try {
-
-      for (const variant of ['small', 'large'] as const) {
-        const temporary = join(directory, `${randomUUID()}.tmp`);
-
-        await writeNewFile(temporary, data[variant]);
-        await rename(temporary, join(directory, previewNames[variant]));
-      }
-
-    } catch (error) {
-
-      await removeDirectory(directory);
-
-      throw error;
     }
   }
 }

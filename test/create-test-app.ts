@@ -41,12 +41,21 @@ export async function createTransferTestApp(root: string, settings: Partial<Test
     SECURE_UPLOAD_DIR: join(root, 'secure'),
     ...settings,
   });
-  await app.listen(0, '127.0.0.1');
-  return app;
+  try {
+    await app.listen(0, '127.0.0.1');
+    return app;
+  } catch (error) {
+    await app.close();
+    throw error;
+  }
 }
 
-export async function closeTestApp(app: INestApplication | undefined, root: string) {
+export async function closeTestApp(
+  instance: INestApplication | Promise<INestApplication> | undefined,
+  root: string,
+) {
   try {
+    const app = await instance;
     await app?.close();
   } finally {
     await removeTestDirectory(root);

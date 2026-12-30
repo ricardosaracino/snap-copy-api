@@ -1,3 +1,8 @@
+## Release 2.1.2
+
+- File lists skip expired files and show only previews that finished uploading.
+- A failed upload no longer risks interrupting another upload.
+
 ## Release 2.1.1
 
 - Old file links can no longer open or delete a replacement with the same name.

@@ -1,17 +1,25 @@
-import { ConflictException, Logger, NotFoundException } from '@nestjs/common';
-import { mkdir, readdir, rename, rmdir, unlink } from 'node:fs/promises';
+import {
+  ConflictException,
+  Logger,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, readdir, rename, rmdir, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   directoryExists,
   ensureDirectory,
   fileSystemCode,
+  fileSystemError,
   forEachConcurrent,
   ignoreMissing,
   PRIVATE_DIRECTORY_MODE,
   removeDirectory,
   requireDirectory,
+  writeNewFile,
 } from '../common/file-system.js';
-import { groupId } from '../common/storage-name.js';
+import { fileUuidSchema } from '../common/storage-name.js';
 import { walkStorage } from '../common/storage-tree.js';
 import { type AccessRecord, createGrant } from '../common/transfer-access.js';
 import { CLEANUP_BATCH_SIZE } from '../common/upload-cleanup.js';
@@ -19,10 +27,18 @@ import { TransferTooLargeException } from '../common/upload-errors.js';
 import type { FileMetadataStore, FileRecord } from './file-metadata.store.js';
 import type { StagedUpload } from './staged-upload.js';
 import type { TransferLimits } from './transfer-limits.js';
-import { paths, previewDirectory, stagingDirectory, type TransferPaths } from './transfer-paths.js';
+import {
+  filePaths,
+  paths,
+  previewDirectory,
+  stagingDirectory,
+  type TransferPaths,
+} from './transfer-paths.js';
 import type { TransferMode } from './transfer-routes.js';
 
 export const TRANSFER_CONCURRENCY = 4;
+
+const MAX_UUID_ATTEMPTS = 5;
 
 const SCAN_BATCH_SIZE = CLEANUP_BATCH_SIZE / TRANSFER_CONCURRENCY;
 
@@ -295,7 +311,7 @@ export class TransferStorage {
 
           const row = missing.get(id);
 
-          if (!row && groupId.safeParse(id).success) {
+          if (!row && fileUuidSchema.safeParse(id).success) {
             // A crash can leave a published or replaced UUID without a row.
             orphans.push(path);
 
@@ -330,7 +346,7 @@ export class TransferStorage {
       if (files && dirname(path) === layout.thumbs) {
         const id = basename(path);
 
-        if (!indexed.has(id) && groupId.safeParse(id).success) {
+        if (!indexed.has(id) && fileUuidSchema.safeParse(id).success) {
           stalePreviews.push(path);
 
           return true;
@@ -371,12 +387,6 @@ export class TransferStorage {
   // Only scan outside registered groups when no upload is streaming into staging.
   async recountUnowned() {
 
-    if (!(await directoryExists(this.root))) {
-      this.hasUnowned = false;
-
-      return;
-    }
-
     const owned = this.ownedPaths();
 
     const incoming = join(this.root, stagingDirectory);
@@ -398,7 +408,9 @@ export class TransferStorage {
       return false;
     };
 
-    const bytes = await treeBytes(this.root, skip, CLEANUP_BATCH_SIZE);
+    const bytes = (await directoryExists(this.root))
+      ? await treeBytes(this.root, skip, CLEANUP_BATCH_SIZE)
+      : 0;
 
     this.hasUnowned = found;
 
@@ -497,6 +509,75 @@ export class TransferStorage {
     }
   }
 
+  // Reserve both destinations before rename. Never reclaim an unrelated disk entry on failure.
+  async reservePublication(transfer: Transfer, hasPreview: boolean) {
+
+    if (hasPreview) {
+      await ensureDirectory(transfer.thumbs);
+    }
+
+    for (let attempt = 0; attempt < MAX_UUID_ATTEMPTS; attempt++) {
+      const uuid = randomUUID();
+
+      if (!(await this.metadata.claimFileUuid(uuid))) {
+        continue;
+      }
+
+      const { path, folder } = filePaths(transfer, uuid);
+
+      let reserved = false;
+
+      try {
+
+        if (
+          !hasPreview &&
+          (await directoryExists(transfer.thumbs)) &&
+          (await lstat(folder).catch(ignoreMissing))
+        ) {
+          this.metadata.releaseFileUuid(uuid);
+
+          continue;
+        }
+
+        await writeNewFile(path, Buffer.alloc(0));
+        reserved = true;
+
+        if (hasPreview) {
+          await mkdir(folder, { mode: PRIVATE_DIRECTORY_MODE });
+        }
+
+        return { uuid, path, folder };
+
+      } catch (error) {
+
+        this.metadata.releaseFileUuid(uuid);
+
+        if (reserved) {
+          await this.discardFile(path, 0);
+        }
+
+        if (fileSystemCode(error) !== 'EEXIST') {
+          fileSystemError(error);
+        }
+      }
+    }
+
+    throw new ServiceUnavailableException('Unable to allocate a file UUID');
+  }
+
+  async discardFile(path: string, size: number, directory = false) {
+
+    try {
+
+      await this.discard(path, size, directory);
+
+    } catch {
+
+      // The shared budget still charges discarded bytes until the next successful retry.
+      this.logger.error('Unable to remove discarded file');
+    }
+  }
+
   async discardStages(transfer: Transfer, stages: StagedUpload[]) {
 
     const pending = stages.filter((stage) => transfer.pending.has(stage));
@@ -508,11 +589,18 @@ export class TransferStorage {
     await cancelStages(pending);
 
     await Promise.all(
-      pending.map((stage) => {
+      pending.map(async (stage) => {
 
         transfer.pending.delete(stage);
 
-        return this.discard(stage.path, stage.size);
+        if (stage.ownsFile) {
+          await this.discard(stage.path, stage.size);
+
+          return;
+        }
+
+        // The meter may have charged bytes while the exclusive open was still pending.
+        this.budget.used -= stage.size;
       }),
     );
   }

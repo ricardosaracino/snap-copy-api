@@ -2,10 +2,8 @@ import {
   BadRequestException,
   Logger,
   NotFoundException,
-  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { rename, unlink } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
@@ -21,10 +19,11 @@ import {
   regularFile,
   removeDirectory,
   requireDirectory,
+  writeNewFile,
 } from '../common/file-system.js';
 import { OperationQueue } from '../common/operation-queue.js';
 import { previewNames, thumbnailUrls } from '../common/preview-paths.js';
-import { groupId, requireFileId, requireGroupId } from '../common/storage-name.js';
+import { groupId, requireFileUuid, requireGroupId } from '../common/storage-name.js';
 import { checkExpiry, renewal, requireSender } from '../common/transfer-access.js';
 import { cleanupUploads, removeUpload } from '../common/upload-cleanup.js';
 import {
@@ -62,7 +61,7 @@ type ReceiveUpload = (
 type TransferAction<T> = (transfer: Transfer) => T | Promise<T>;
 
 export interface FileRules {
-  requireName: (filename: string) => string;
+  validateName: (filename: string) => void;
   minimumBytes: number;
   fileLimit: number;
 }
@@ -112,11 +111,20 @@ export class TransferManager {
     return this.operations.run(uuid, () => this.storage.create(uuid, receive));
   }
 
-  async check(rawUuid: string): Promise<void> {
+  check(rawUuid: string): Promise<void> {
+
+    return this.withActive(rawUuid, undefined, () => undefined);
+  }
+
+  private withActive<T>(
+    rawUuid: string,
+    authorization: string | undefined,
+    action: TransferAction<T>,
+  ) {
 
     const uuid = requireGroupId(rawUuid);
 
-    await this.operations.run(uuid, () => this.active(uuid));
+    return this.operations.run(uuid, async () => action(await this.active(uuid, authorization)));
   }
 
   deadline(rawUuid: string) {
@@ -202,11 +210,7 @@ export class TransferManager {
 
   run<T>(rawUuid: string, authorization: string | undefined, action: TransferAction<T>) {
 
-    const uuid = requireGroupId(rawUuid);
-
-    return this.operations.run(uuid, async () => {
-
-      const transfer = await this.active(uuid, authorization);
+    return this.withActive(rawUuid, authorization, async (transfer) => {
 
       const result = await action(transfer);
 
@@ -245,14 +249,7 @@ export class TransferManager {
   // Writes commit their metadata and deadline together after all filesystem work succeeds.
   write<T>(rawUuid: string, authorization: string | undefined, action: TransferAction<T>) {
 
-    const uuid = requireGroupId(rawUuid);
-
-    return this.operations.run(uuid, async () => {
-
-      const transfer = await this.active(uuid, authorization ?? '');
-
-      return action(transfer);
-    });
+    return this.withActive(rawUuid, authorization ?? '', action);
   }
 
   private async commit(transfer: Transfer, mutation?: Mutation, now = Date.now()) {
@@ -336,7 +333,7 @@ export class TransferManager {
       remaining -= bytes;
     };
 
-    let pendingName: string | undefined;
+    let filename: string | undefined;
 
     const available = Math.max(0, this.storage.budget.available);
 
@@ -347,12 +344,15 @@ export class TransferManager {
         if (
           (part === 'preview' && !this.acceptsPreview) ||
           parts[part] ||
-          (pendingName && originalName !== pendingName)
+          (filename !== undefined && originalName !== filename)
         ) {
           throw new BadRequestException('Expected one file and its matching thumbnail');
         }
 
-        pendingName ??= this.options.requireName(originalName);
+        if (filename === undefined) {
+          this.options.validateName(originalName);
+          filename = originalName;
+        }
 
         this.requireCurrentTransfer(transfer);
 
@@ -360,7 +360,7 @@ export class TransferManager {
 
         const stage = new StagedUpload(transfer.staging, source, limit, reserve);
 
-        transfer.pending.set(stage, pendingName);
+        transfer.pending.set(stage, filename);
 
         parts[part] = stage;
 
@@ -374,11 +374,11 @@ export class TransferManager {
 
     const { original, preview } = parts;
 
-    if (!original || !pendingName) {
+    if (!original || !filename) {
       throw new BadRequestException('Missing file');
     }
 
-    return { name: pendingName, original, preview };
+    return { filename, original, preview };
   }
 
   async upload(
@@ -396,7 +396,7 @@ export class TransferManager {
 
     try {
 
-      const { name, original, preview } = await this.stageUpload(transfer, parts, receive);
+      const { filename, original, preview } = await this.stageUpload(transfer, parts, receive);
 
       return await this.operations.run(transfer.uuid, async () => {
 
@@ -412,7 +412,7 @@ export class TransferManager {
         const saved = await this.save(
           transfer,
           sender,
-          name,
+          filename,
           original,
           preview?.size ? preview : undefined,
           thumbnails,
@@ -478,20 +478,6 @@ export class TransferManager {
     return { path, folder, size, previewBytes: exists ? bytes : undefined };
   }
 
-  // Publication is serialized per transfer. Never rename over a previously published original.
-  private async allocateFileUuid(transfer: Transfer, previous?: string) {
-
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const uuid = randomUUID();
-
-      if (uuid !== previous && !(await regularFile(join(transfer.directory, uuid)))) {
-        return uuid;
-      }
-    }
-
-    throw new ServiceUnavailableException('Unable to allocate a file UUID');
-  }
-
   private async save(
     transfer: Transfer,
     authorization: string,
@@ -516,11 +502,6 @@ export class TransferManager {
         throw new FileCountExceededException();
       }
     }
-
-    // A fresh UUID keeps the previous version readable until the metadata write commits.
-    const fileUuid = await this.allocateFileUuid(transfer, previous?.uuid);
-
-    const { path, folder } = filePaths(transfer, fileUuid);
 
     const rendered = await thumbnails?.render(original.path);
 
@@ -551,19 +532,28 @@ export class TransferManager {
 
     transfer.bytes += generated;
 
+    const hasPreview = !!(preview || rendered);
+
+    let publication: { uuid: string; path: string; folder: string } | undefined;
     let saved: SavedFile;
 
     try {
 
+      publication = await this.storage.reservePublication(transfer, hasPreview);
+
+      const { path, folder } = publication;
+
       await this.publish(transfer, original, path);
 
       if (preview) {
-        await ensureDirectory(folder);
         await this.publish(transfer, preview, join(folder, previewNames.small));
       }
 
-      if (rendered && thumbnails) {
-        await thumbnails.publish(folder, rendered);
+      if (rendered) {
+        // The new UUID remains private until commit. Rollback removes the whole directory.
+        await requireDirectory(folder);
+        await writeNewFile(join(folder, previewNames.small), rendered.small);
+        await writeNewFile(join(folder, previewNames.large), rendered.large);
       }
 
       this.checkPublication(transfer);
@@ -571,7 +561,7 @@ export class TransferManager {
       const createdAt = Date.now();
 
       saved = {
-        uuid: fileUuid,
+        uuid: publication.uuid,
         filename,
         size: original.size,
         thumbnailBytes,
@@ -584,22 +574,31 @@ export class TransferManager {
 
     } catch (error) {
 
-      // Discard only the new UUID. The previous publication remains readable.
-      const published = !transfer.pending.has(original);
+      // Keep the previous publication readable if either the disk or database write failed.
+      const bytes = transfer.pending.has(original) ? 0 : original.size;
 
       const previewBytes =
         generated + (preview && !transfer.pending.has(preview) ? preview.size : 0);
 
-      transfer.bytes -= previewBytes + (published ? original.size : 0);
+      transfer.bytes -= bytes + previewBytes;
 
-      if (published) {
-        await this.discardFile(folder, previewBytes, true);
-        await this.discardFile(path, original.size);
+      if (publication) {
+        if (hasPreview) {
+          await this.storage.discardFile(publication.folder, previewBytes, true);
+        }
+
+        await this.storage.discardFile(publication.path, bytes);
       } else {
         budget.used -= generated;
       }
 
       throw error;
+
+    } finally {
+
+      if (publication) {
+        metadata.releaseFileUuid(publication.uuid);
+      }
     }
 
     if (existing?.size === undefined) {
@@ -610,31 +609,18 @@ export class TransferManager {
       transfer.bytes -= replaced;
 
       if (existing.previewBytes !== undefined) {
-        await this.discardFile(existing.folder, existing.previewBytes, true);
+        await this.storage.discardFile(existing.folder, existing.previewBytes, true);
       }
 
       if (existing.size !== undefined) {
-        await this.discardFile(existing.path, existing.size);
+        await this.storage.discardFile(existing.path, existing.size);
       }
     }
 
     return fileResponse(
       saved,
-      thumbnailUrls(mode, uuid, fileUuid, thumbnailBytes, thumbnailLargeBytes),
+      thumbnailUrls(mode, uuid, saved.uuid, thumbnailBytes, thumbnailLargeBytes),
     );
-  }
-
-  private async discardFile(path: string, size: number, directory = false) {
-
-    try {
-
-      await this.storage.discard(path, size, directory);
-
-    } catch {
-
-      // The shared budget still charges discarded bytes until the next successful retry.
-      this.logger.error('Unable to remove discarded file');
-    }
   }
 
   private async publish(transfer: Transfer, stage: StagedUpload, path: string) {
@@ -686,10 +672,16 @@ export class TransferManager {
 
       const { metadata, mode } = this.storage;
 
-      const current = await metadata.find(mode, file.transferUuid, file.uuid);
+      const current = await metadata.find(mode, transfer.uuid, file.uuid);
 
       // A queued replacement may already own the same filename.
-      if (current?.id !== file.id || current.expiresAt > Date.now() || transfer.removedPath) {
+      if (
+        current?.id !== file.id ||
+        current.uuid !== file.uuid ||
+        current.expiresAt !== file.expiresAt ||
+        current.expiresAt > Date.now() ||
+        transfer.removedPath
+      ) {
         return;
       }
 
@@ -734,7 +726,7 @@ export class TransferManager {
   delete(rawUuid: string, authorization?: string, fileUuid?: string) {
 
     if (fileUuid !== undefined) {
-      requireFileId(fileUuid);
+      requireFileUuid(fileUuid);
     }
 
     return this.write(rawUuid, authorization, async (transfer) => {

@@ -38,7 +38,7 @@ export class TransferService implements OnModuleInit {
     this.standard = new TransferManager(standard, {
       fileLimit: this.limits.fileBytes,
       minimumBytes: 0,
-      requireName: requireFilename,
+      validateName: requireFilename,
     });
 
     const secure = new TransferStorage(
@@ -52,7 +52,7 @@ export class TransferService implements OnModuleInit {
     this.secure = new TransferManager(secure, {
       fileLimit: this.limits.encryptedBytes,
       minimumBytes: minimumEncryptedBytes,
-      requireName: requireSecureName,
+      validateName: requireSecureName,
     });
   }
 

@@ -19,8 +19,8 @@ export function encryptedFileLimit(fileBytes: number) {
   return fileBytes + STREAM_HEADER_BYTES + Math.ceil(fileBytes / RECORD_SIZE) * RECORD_TAG_BYTES;
 }
 
-// Preserve the exact canonical Base64URL name used by the client for decryption.
-export function requireSecureName(name: string) {
+// Secure multipart names contain the nonce and authenticated ciphertext in unpadded Base64URL.
+export function requireSecureName(name: string): void {
 
   if (name.length > MAX_ENCRYPTED_NAME_LENGTH) {
     throw new FilenameTooLongException('Invalid encrypted filename');
@@ -32,6 +32,4 @@ export function requireSecureName(name: string) {
   ) {
     throw new BadRequestException('Invalid encrypted filename');
   }
-
-  return name;
 }

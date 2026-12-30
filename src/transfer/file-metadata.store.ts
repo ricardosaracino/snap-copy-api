@@ -6,7 +6,6 @@ import type { TransferMode } from './transfer-routes.js';
 export interface FileRecord {
   id: number;
   uuid: string;
-  transferUuid: string;
   filename: string;
   size: number;
   thumbnailBytes: number;
@@ -15,9 +14,11 @@ export interface FileRecord {
   expiresAt: number;
 }
 
-export type ExpiredFile = Pick<FileRecord, 'id' | 'transferUuid' | 'uuid' | 'expiresAt'>;
+export interface ExpiredFile extends Pick<FileRecord, 'id' | 'uuid' | 'expiresAt'> {
+  transferUuid: string;
+}
 
-export type SavedFile = Omit<FileRecord, 'id' | 'transferUuid'>;
+export type SavedFile = Omit<FileRecord, 'id'>;
 
 // The worker resolves the transfer from the authenticated renewal, never from a client ID.
 export type Mutation = { save: SavedFile } | { remove: number } | { manifest: string };
@@ -36,18 +37,22 @@ export abstract class FileMetadataStore implements OnApplicationShutdown {
 
   abstract groups(mode: TransferMode): Promise<string[]>;
 
-  abstract files(mode: TransferMode, uuid: string): Promise<FileRecord[]>;
-
-  abstract find(
-    mode: TransferMode,
-    uuid: string,
-    fileUuid: string,
-  ): Promise<FileRecord | undefined>;
+  abstract files(mode: TransferMode, uuid: string, now?: number): Promise<FileRecord[]>;
 
   abstract findByName(
     mode: TransferMode,
     uuid: string,
     filename: string,
+  ): Promise<FileRecord | undefined>;
+
+  abstract claimFileUuid(uuid: string): Promise<boolean>;
+
+  abstract releaseFileUuid(uuid: string): void;
+
+  abstract find(
+    mode: TransferMode,
+    uuid: string,
+    fileUuid: string,
   ): Promise<FileRecord | undefined>;
 
   abstract expired(mode: TransferMode, now: number, uuid?: string): AsyncIterable<ExpiredFile[]>;

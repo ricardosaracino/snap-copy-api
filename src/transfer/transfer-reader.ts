@@ -2,8 +2,13 @@ import { NotFoundException } from '@nestjs/common';
 import { join } from 'node:path';
 import { listTransferFiles } from '../common/file-list.js';
 import { readRegularFile, requireFile, streamRegularFile } from '../common/file-system.js';
-import { previewNames, readPreview, type ThumbnailVariant } from '../common/preview-paths.js';
-import { displayFilename, requireFileId } from '../common/storage-name.js';
+import {
+  hasPreview,
+  previewNames,
+  readPreview,
+  type ThumbnailVariant,
+} from '../common/preview-paths.js';
+import { displayFilename, requireFileUuid } from '../common/storage-name.js';
 import { checkFileExpiry } from '../common/upload-retention.js';
 import type { FileRules, TransferManager } from './transfer-manager.js';
 import { filePaths } from './transfer-paths.js';
@@ -23,7 +28,7 @@ export class TransferReader {
 
     return this.manager.run(uuid, authorization, async (transfer) => {
 
-      const files = await metadata.files(mode, transfer.uuid);
+      const files = await metadata.files(mode, transfer.uuid, Date.now());
 
       return listTransferFiles(transfer, mode, files, this.rules.minimumBytes);
     });
@@ -44,7 +49,7 @@ export class TransferReader {
 
   async download(uuid: string, fileUuid: string, authorization?: string) {
 
-    requireFileId(fileUuid);
+    requireFileUuid(fileUuid);
 
     return this.manager.run(uuid, authorization, async (transfer) => {
 
@@ -71,18 +76,18 @@ export class TransferReader {
     authorization?: string,
   ) {
 
-    requireFileId(fileUuid);
+    requireFileUuid(fileUuid);
 
-    const secure = this.manager.storage.mode === 'secure';
+    const { mode } = this.manager.storage;
 
     return this.manager.run(uuid, authorization, (transfer) =>
       readPreview(async () => {
 
-        if (secure && variant !== 'small') {
-          throw new NotFoundException();
-        }
-
         const file = await this.original(transfer, fileUuid);
+
+        if (!hasPreview(file, variant, mode)) {
+          return undefined;
+        }
 
         const { path: original, folder } = filePaths(transfer, file.uuid);
 
@@ -93,9 +98,10 @@ export class TransferReader {
 
         const path = join(folder, previewNames[variant]);
 
-        const preview = secure
-          ? await streamRegularFile(path, Infinity, 1)
-          : await readRegularFile(path);
+        const preview =
+          mode === 'secure'
+            ? await streamRegularFile(path, Infinity, 1)
+            : await readRegularFile(path);
 
         if (Buffer.isBuffer(preview) && !preview.length) {
           return undefined;

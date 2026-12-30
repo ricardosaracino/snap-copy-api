@@ -4,20 +4,9 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import request from 'supertest';
 import { closeTestApp, createTestApp } from '../../test/create-test-app.js';
-import { groupId, otherId, sender, uploadStandard } from '../../test/groups.js';
+import { groupId, invalidFileUuids, listItem, missingFileUuid, otherId, sender, uploadStandard } from '../../test/groups.js';
 import { createTestDirectory } from '../../test/temp-directory.js';
 import { TransferService } from '../transfer/transfer.service.js';
-
-function listItem(fileUuid: string, filename: string, size: number) {
-  return {
-    uuid: fileUuid,
-    filename,
-    size,
-    expiresAt: expect.any(String),
-    thumbnailUrl: null,
-    thumbnailLargeUrl: null,
-  };
-}
 
 describe('Standard downloads (e2e)', () => {
   let app: INestApplication;
@@ -68,15 +57,10 @@ describe('Standard downloads (e2e)', () => {
       upload(uuid, 'a-first.txt', Buffer.from('first')),
     ]);
     await upload(otherId, 'other.txt', Buffer.from('other'));
-    await mkdir(join(uploadDirectory, uuid, 'Zm9sZGVy'));
-    await writeFile(
-      join(uploadDirectory, uuid, 'legacy.txt'),
-      'ignored',
-    );
-    await writeFile(
-      join(uploadDirectory, uuid, '_w'),
-      'invalid UTF-8 filename',
-    );
+    await mkdir(join(uploadDirectory, uuid, 'folder'));
+    await writeFile(join(uploadDirectory, uuid, 'unindexed.txt'), 'ignored');
+    await writeFile(join(uploadDirectory, uuid, '_w'), 'invalid UTF-8 filename');
+    await writeFile(join(uploadDirectory, uuid, missingFileUuid), 'unpublished');
 
     const response = await request(app.getHttpServer())
       .get(`/download/${uuid}`)
@@ -143,7 +127,6 @@ describe('Standard downloads (e2e)', () => {
 
     await expectSingleFile(endpoint, fileUuid, originalFilename, 5);
     const replacement = await upload(uuid, originalFilename, contents);
-
     expect(replacement).not.toBe(fileUuid);
     await request(app.getHttpServer()).get(`${endpoint}/${fileUuid}`).expect(404);
     await expectSingleFile(endpoint, replacement, originalFilename, contents.length);
@@ -213,29 +196,21 @@ describe('Standard downloads (e2e)', () => {
       recursive: true,
     });
     await request(app.getHttpServer())
-      .get(`/download/${groupId}/${groupId}`)
+      .get(`/download/${groupId}/${missingFileUuid}`)
       .expect(404);
     await request(app.getHttpServer())
       .get(`/download/${groupId}/${otherId}`)
       .expect(404);
   });
 
-  it.each([
-    'sample.txt',
-    'c2FtcGxlLnR4dA',
-    'c2FtcGxlLnR4dA==',
-    'A',
-    '_w',
-    'Zh',
-    '..%5Coutside.txt',
-  ])('rejects malformed file UUID %s', async (fileUuid) => {
+  it.each(invalidFileUuids)('rejects invalid file UUID %s', async (fileUuid) => {
     await request(app.getHttpServer())
-      .get(`/download/${groupId}/${fileUuid}`)
+      .get(`/download/${groupId}/${encodeURIComponent(fileUuid)}`)
       .expect(400);
   });
 
   it.each(['../outside.txt', '..\\outside.txt', 'C:\\folder/sub\\outside.txt'])(
-    'lists and downloads the same basename for %j while using the file UUID',
+    'lists and downloads the same basename for %j by file UUID',
     async (name) => {
       const uuid = groupId;
       const endpoint = `/download/${uuid}`;
@@ -246,10 +221,10 @@ describe('Standard downloads (e2e)', () => {
       );
 
       await request(app.getHttpServer())
-        .get(`${endpoint}/${otherId}`)
+        .get(`${endpoint}/${missingFileUuid}`)
         .expect(404);
 
-      const contents = Buffer.from('encoded entry contents');
+      const contents = Buffer.from('file contents');
       const { uuid: fileUuid } = await app.get(TransferService).standard.upload(uuid, await sender(app, uuid), store =>
         store(name, 'original', Readable.from([contents])),
       );
@@ -278,13 +253,12 @@ describe('Standard downloads (e2e)', () => {
     'rejects %j on all standard routes without publishing any files',
     async (id) => {
       const segment = encodeURIComponent(id);
-      const name = otherId;
       const server = app.getHttpServer();
       await request(server).get('/download/' + segment).expect(400);
-      await request(server).get('/download/' + segment + '/' + name).expect(400);
-      await request(server).get('/thumbnail/' + segment + '/' + name).expect(400);
-      await request(server).get('/thumbnail/large/' + segment + '/' + name).expect(400);
-      await request(server).delete('/upload/' + segment + '/' + name).expect(400);
+      await request(server).get('/download/' + segment + '/' + missingFileUuid).expect(400);
+      await request(server).get('/thumbnail/' + segment + '/' + missingFileUuid).expect(400);
+      await request(server).get('/thumbnail/large/' + segment + '/' + missingFileUuid).expect(400);
+      await request(server).delete('/upload/' + segment + '/' + missingFileUuid).expect(400);
       await request(server).post('/upload/' + segment)
         .attach('file', Buffer.from('inside storage'), 'sample.txt').expect(400);
       expect(await readdir(directory)).toEqual([]);

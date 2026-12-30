@@ -7,19 +7,19 @@ Keep both private. Anyone who receives a link or QR code can pass it on.
 
 ## Files and sharing <!-- #files -->
 
-Standard Share works without end-to-end encryption. Snap Copy can read your files and
+Standard Copy works without end-to-end encryption. Snap Copy can read your files and
 filenames. We store and deliver the originals and generate previews for supported images
 and videos. Anyone with the link, QR code or transfer identifier can list, preview and
-download the files. Even a link to one file or preview reveals the transfer identifier
-and includes a filename that anyone can decode.
+download the files. File and preview links contain random file identifiers. They also reveal
+the transfer identifier, which lets anyone with the link see the list of filenames.
 
-With Secure Share, your device encrypts each file, its name and any preview before upload.
+With Secure Copy, your device encrypts each file, its name and any preview before upload.
 We store the encrypted files, names and previews along with an encrypted key and the
 settings your device needs to unlock it. Anyone with the link can download this data.
 They need your transfer key to read the filenames, files and previews.
 
-In both modes, the upload confirmation and shared file list include a random file identifier, the stored name,
-size, expiry time and available preview links. With Secure Share, the name stays encrypted.
+In both modes, the upload confirmation and shared file list include each file’s stored name,
+size, expiry time and available preview links. With Secure Copy, the name stays encrypted.
 Snap Copy and anyone with the link can still see the file count, encrypted sizes, expiry times
 and which files have previews.
 
@@ -35,7 +35,7 @@ published files available until they expire or someone deletes them.
 We store files and previews on disk under random file identifiers. A local database records
 transfer and file identifiers, sharing mode, a hash of the write token, filenames,
 file and preview sizes, creation times and expiry times. It also holds the Reverse Copy
-identifier and Secure Share encryption details when applicable. Secure Share filenames stay
+identifier and Secure Copy encryption details when applicable. Secure Copy filenames stay
 encrypted in the database.
 
 By default, each file and its previews expire one hour after the upload finishes. Adding files
@@ -55,7 +55,7 @@ Recipients can still save copies, which remain on their devices after expiry or 
 
 We check for expired data every minute and retry failed deletions, so files can remain on disk
 after access ends. We remove the expired file's database entry after deleting the file and
-its previews. We remove the sender access record and Secure Share encryption details
+its previews. We remove the sender access record and Secure Copy encryption details
 when we delete the transfer. Automatic cleanup removes expired transfers after removing
 their files. Empty Reverse Copy transfers can be removed sooner when uploads close.
 
@@ -65,7 +65,7 @@ transfers when the service starts.
 
 ## Security <!-- #security -->
 
-In Secure Share, your device unlocks the files without sending the transfer key you enter to
+In Secure Copy, your device unlocks the files without sending the transfer key you enter to
 Snap Copy. We can’t recover that key. Keep a copy somewhere safe and send it separately from
 the link or QR code.
 

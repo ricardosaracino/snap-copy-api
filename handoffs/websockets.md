@@ -4,11 +4,13 @@
 
 Push reliable invalidations to all clients through one NestJS gateway.
 
-Implement the shared transport before enabling any live views.
+The [current gateway](../src/events/events.gateway.ts) handles [receive events](../README.md#receive-events).
+This proposal extends that transport to additional scopes and roles.
 
 ## Integration points
 
-Use `src/main.ts`, `src/transfer/transfer.module.ts`, `transfer-manager.ts` and `src/secure/secure.service.ts` as integration points. Keep storage independent of socket connections.
+Start with [HTTP and WebSocket setup](../src/configure-http.ts), the [transfer module](../src/transfer/transfer.module.ts)
+and the [receive service](../src/transfer/receive.service.ts). Keep storage independent of socket connections.
 
 ## Implementation
 

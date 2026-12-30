@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import sharp from 'sharp';
 import request from 'supertest';
 import { closeTestApp, createTestApp } from '../../test/create-test-app.js';
-import { groupId, listStandard, sender, uploadStandard } from '../../test/groups.js';
+import { groupId, listItem, listStandard, sender, uploadStandard } from '../../test/groups.js';
 import { getStandardPreview } from '../../test/preview.js';
 import { createTestDirectory } from '../../test/temp-directory.js';
 import { VideoFrameService } from './video-frame.service.js';
@@ -49,7 +49,10 @@ describe('Video thumbnails (e2e)', () => {
 
   async function upload(contents: Buffer) {
     fileUuid = await uploadStandard(app!, uuid, filename, contents, 'application/octet-stream');
-    urls = [`/thumbnail/${uuid}/${fileUuid}`, `/thumbnail/large/${uuid}/${fileUuid}`];
+    urls = [
+      `/thumbnail/${uuid}/${fileUuid}`,
+      `/thumbnail/large/${uuid}/${fileUuid}`,
+    ];
   }
 
   function list() {
@@ -85,10 +88,7 @@ describe('Video thumbnails (e2e)', () => {
         const extractor = vi.spyOn(app!.get(VideoFrameService), 'extract');
         expect(await list()).toEqual([
           {
-            uuid: fileUuid,
-            filename,
-            size: contents.length,
-            expiresAt: expect.any(String),
+            ...listItem(fileUuid, filename, contents.length),
             thumbnailUrl: urls[0],
             thumbnailLargeUrl: urls[1],
           },
@@ -107,19 +107,9 @@ describe('Video thumbnails (e2e)', () => {
       },
     );
 
-    it('falls back to the first frame of a short clip without enlarging either size', async () => {
-      await upload(await fixture('short.mp4'));
-      for (const url of urls) {
-        const pixels = await preview(url, 160, 80);
-        expect(pixels[0]).toBeLessThan(20);
-        expect(pixels[1]).toBeGreaterThan(110);
-        expect(pixels[2]).toBeLessThan(20);
-      }
-    });
-
-    it('replaces both previews, removes them for corrupt video, and deletes them with the original', async () => {
-      const contents = await fixture('landscape.mp4');
-      await upload(contents);
+    it('replaces both previews with the first frame of a short clip without enlargement', async () => {
+      await upload(await fixture('landscape.mp4'));
+      const previous = urls;
       await preview(urls[0], 256, 128);
       await preview(urls[1], 768, 384);
 
@@ -128,25 +118,41 @@ describe('Video thumbnails (e2e)', () => {
         thumbnailUrl: urls[0],
         thumbnailLargeUrl: urls[1],
       });
+      for (const url of previous) {
+        await request(app!.getHttpServer()).get(url).expect(404);
+      }
       for (const url of urls) {
         const pixels = await preview(url, 160, 80);
+        expect(pixels[0]).toBeLessThan(20);
         expect(pixels[1]).toBeGreaterThan(110);
         expect(pixels[2]).toBeLessThan(20);
       }
+    });
+
+    it('clears both previews when a corrupt video replaces a playable one', async () => {
+      const contents = await fixture('landscape.mp4');
+      await upload(contents);
+      expect((await list())[0]).toMatchObject({
+        thumbnailUrl: urls[0],
+        thumbnailLargeUrl: urls[1],
+      });
 
       // Retain the MP4 header but remove the stream data.
       const corrupt = contents.subarray(0, 32);
+      const previousUrls = urls;
       await upload(corrupt);
       expect((await list())[0]).toMatchObject({
         thumbnailUrl: null,
         thumbnailLargeUrl: null,
       });
-      for (const url of urls) {
+      for (const url of [...previousUrls, ...urls]) {
         await request(app!.getHttpServer()).get(url).expect(404);
       }
       await original(corrupt);
+    });
 
-      await upload(contents);
+    it('deletes both video previews along with their original', async () => {
+      await upload(await fixture('landscape.mp4'));
       for (const url of urls) {
         await request(app!.getHttpServer()).get(url).expect(200);
       }

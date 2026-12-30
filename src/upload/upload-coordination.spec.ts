@@ -4,9 +4,9 @@ import { EventEmitter, once } from 'node:events';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
-import sharp from 'sharp';
 import { testStore } from '../../test/database.js';
-import { fileUuidPattern, groupId } from '../../test/groups.js';
+import { groupId, uuidV4 } from '../../test/groups.js';
+import { png } from '../../test/preview.js';
 import { createTestDirectory, removeTestDirectory } from '../../test/temp-directory.js';
 import { ThumbnailService } from '../thumbnail/thumbnail.service.js';
 import { VideoFrameService } from '../thumbnail/video-frame.service.js';
@@ -27,6 +27,7 @@ describe('upload and preview coordination', () => {
   let auth: string;
   const filename = 'photo.png';
   let fileUuid: string;
+
   function originalPath() {
     return join(root, uuid, fileUuid);
   }
@@ -40,19 +41,13 @@ describe('upload and preview coordination', () => {
   });
 
   afterEach(async () => {
-    vi.mocked(randomUUID).mockReset();
     vi.restoreAllMocks();
     await removeTestDirectory(root);
   });
 
-  function png(background: string) {
-    return sharp({ create: { width: 10, height: 10, channels: 3, background } })
-      .png()
-      .toBuffer();
-  }
-
   async function upload(contents: Buffer) {
-    const saved = await uploads.upload(uuid, auth, store => store(filename, 'original', Readable.from([contents])), thumbnails);
+    const saved = await uploads.upload(uuid, auth, store =>
+      store(filename, 'original', Readable.from([contents])), thumbnails);
     fileUuid = saved.uuid;
     return saved;
   }
@@ -71,8 +66,40 @@ describe('upload and preview coordination', () => {
     const saved = await uploads.upload(uuid, auth, store =>
       store(original, 'original', Readable.from([Buffer.from('contents')])),
     );
-    expect(saved).toMatchObject({ uuid: expect.stringMatching(fileUuidPattern), filename: display });
+    expect(saved).toMatchObject({ uuid: expect.stringMatching(uuidV4), filename: display });
     expect(await uploads.reader.listFiles(uuid)).toEqual([saved]);
+  });
+
+  it('matches exact stored names even when display names coincide', async () => {
+    const save = (name: string) => uploads.upload(uuid, auth, store =>
+      store(name, 'original', Readable.from(['file'])));
+    const first = await save('one/file.txt');
+    const second = await save('two/file.txt');
+    const third = await save('two/File.txt');
+    const replacement = await save('one/file.txt');
+    expect(replacement.uuid).not.toBe(first.uuid);
+    expect(replacement.filename).toBe(second.filename);
+    const files = await uploads.reader.listFiles(uuid);
+    expect(files).toHaveLength(3);
+    expect(files).toEqual(expect.arrayContaining([second, third, replacement]));
+    await expect(uploads.reader.download(uuid, first.uuid)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('leaves an occupied staging path intact and releases the failed upload allowance', async () => {
+    const folder = join(root, '.incoming');
+    const occupied = randomUUID();
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, occupied), 'pending');
+    const { budget } = uploads.storage;
+    const used = budget.used;
+
+    vi.mocked(randomUUID).mockReturnValueOnce(occupied);
+    await expect(upload(Buffer.from('rejected'))).rejects.toMatchObject({ code: 'EEXIST' });
+
+    expect(budget.used).toBe(used);
+    expect(await readFile(join(folder, occupied), 'utf8')).toBe('pending');
+    await expect(upload(Buffer.from('next'))).resolves.toMatchObject({ size: 4 });
+    expect(await readdir(folder)).toEqual([occupied]);
   });
 
   it('cleans a rejected upload without removing another staged file', async () => {
@@ -100,20 +127,6 @@ describe('upload and preview coordination', () => {
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
   });
 
-  it('retries an occupied UUID without overwriting another original', async () => {
-    const existing = await upload(Buffer.from('existing'));
-    const next = randomUUID();
-    const saved = await uploads.upload(uuid, auth, async store => {
-      await store('other.txt', 'original', Readable.from(['other']));
-      vi.mocked(randomUUID)
-        .mockReturnValueOnce(existing.uuid as ReturnType<typeof randomUUID>)
-        .mockReturnValueOnce(next);
-    });
-    expect(saved.uuid).toBe(next);
-    expect(await readFile(join(root, uuid, existing.uuid), 'utf8')).toBe('existing');
-    expect(await readFile(join(root, uuid, next), 'utf8')).toBe('other');
-  });
-
   it('publishes matching originals and previews for concurrent same-name uploads', async () => {
     const first = await png('red');
     const contents = await png('blue');
@@ -129,7 +142,47 @@ describe('upload and preview coordination', () => {
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
   });
 
-  it('rejects a stale delete queued behind publication of a replacement', async () => {
+  it('retries UUIDs reserved by the database, in-flight publications and occupied disk paths', async () => {
+    const current = randomUUID();
+    const busy = randomUUID();
+    const original = randomUUID();
+    const preview = randomUUID();
+    const next = randomUUID();
+    const data = await png('red');
+    const publish = (...ids: ReturnType<typeof randomUUID>[]) =>
+      uploads.upload(uuid, auth, async store => {
+        await store(filename, 'original', Readable.from([data]));
+        for (const id of ids) {
+          vi.mocked(randomUUID).mockReturnValueOnce(id);
+        }
+      }, thumbnails);
+
+    const first = await publish(current);
+    expect(first.uuid).toBe(current);
+    expect(await metadataStore().claimFileUuid(busy)).toBe(true);
+    const path = join(root, uuid, original);
+    const folder = join(root, '.thumbs', uuid, preview);
+    await writeFile(path, 'unrelated original');
+    await mkdir(folder);
+    await writeFile(join(folder, 'thumbnail.webp'), 'unrelated preview');
+    try {
+      const saved = await publish(current, busy, original, preview, next);
+      expect(saved.uuid).toBe(next);
+      expect(await uploads.reader.listFiles(uuid)).toEqual([saved]);
+      expect(await readFile(path, 'utf8')).toBe('unrelated original');
+      expect(await readFile(join(folder, 'thumbnail.webp'), 'utf8')).toBe('unrelated preview');
+      expect(await readdir(join(root, uuid))).not.toContain(preview);
+      const used = uploads.storage.budget.used;
+      await expect(publish(next, next, next, next, next)).rejects.toMatchObject({ status: 503 });
+      expect(uploads.storage.budget.used).toBe(used);
+      expect(await readFile(join(root, uuid, next))).toEqual(data);
+      expect(await uploads.reader.listFiles(uuid)).toEqual([saved]);
+    } finally {
+      metadataStore().releaseFileUuid(busy);
+    }
+  });
+
+  it('rejects a stale delete queued behind a replacement', async () => {
     await upload(await png('red'));
     const replacement = await png('blue');
     const rendering = new EventEmitter();

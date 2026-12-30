@@ -3,7 +3,7 @@ export interface FileResponse {
   uuid: string;
   filename: string;
 
-  /** Stored original size in bytes, including encryption overhead for Secure Share. */
+  /** Stored original size in bytes, including encryption overhead for Secure Copy. */
   size: number;
 
   /** UTC deadline for starting downloads and previews, in ISO 8601 format. */

@@ -28,48 +28,24 @@ export async function listTransferFiles(
   minimumBytes: number,
 ): Promise<FileResponse[]> {
 
-  const files: FileRecord[] = [];
+  // Keep SQLite's publication order regardless of the order filesystem checks finish.
+  const files: FileResponse[] = [];
 
-  const started = Date.now();
+  await forEachConcurrent(entries, async (file, index) => {
 
-  await forEachConcurrent(entries, async (file) => {
-
-    const { uuid: fileUuid, size, expiresAt } = file;
-
-    if (expiresAt <= started || size < minimumBytes) {
+    if (file.size < minimumBytes) {
       return;
     }
 
-    const metadata = await listedFile(join(directory, fileUuid));
+    const metadata = await listedFile(join(directory, file.uuid));
 
-    if (metadata?.size === size) {
-      files.push(file);
+    if (metadata?.size === file.size) {
+      files[index] = fileResponse(file, await previewUrls(thumbs, uuid, file, mode));
     }
   });
 
-  if (!files.length) {
-    return [];
-  }
-
-  files.sort((a, b) => {
-
-    if (a.createdAt !== b.createdAt) {
-      return a.createdAt - b.createdAt;
-    }
-
-    if (a.uuid === b.uuid) {
-      return 0;
-    }
-
-    return a.uuid < b.uuid ? -1 : 1;
-  });
-
-  const urls = await previewUrls(thumbs, uuid, files, mode);
-
-  // A file can expire while the preview directory is being checked.
+  // Filter also skips empty slots left by missing or unsafe originals.
   const now = Date.now();
 
-  return files
-    .filter((file) => file.expiresAt > now)
-    .map((file) => fileResponse(file, urls.get(file.uuid)));
+  return files.filter((_, index) => entries[index].expiresAt > now);
 }
