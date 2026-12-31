@@ -1,8 +1,10 @@
 # Snap Copy API
 
-[Live Snap Copy demo](https://snapcopy.cc/) · [Architecture](#architecture) · [Local development](#local-development) · [OpenAPI contract](./openapi.yaml) · [API reference](#api-reference) · [Reverse Copy](#reverse-copy) · [Secure Transfer](#secure-transfer) · [Storage and cleanup](#storage-and-cleanup) · [Development commands](#development-commands) · [Deployment](#droplet-deployment) · [Privacy Policy](#privacy-policy) · [License](#license)
-
 Snap Copy API 2.1.2 is a NestJS 12 service for temporary file sharing. Send files by link or start [Reverse Copy](#reverse-copy) to receive uploads from another device. The API stores transfer access, Secure manifests and file metadata in SQLite, keeps file contents on local disk, generates Standard previews with Sharp and optional FFmpeg, and sends support requests through Mailtrap. Each file expires 60 minutes after upload by default. Sender access has a separate deadline.
+
+**[OpenAPI contract](openapi.yaml)** · [Live demo](https://snapcopy.cc/) · [Setup](#local-development) · [Architecture](#architecture) · [API reference](#api-reference) · [Reverse Copy](#reverse-copy) · [Secure Transfer](#secure-transfer) · [Storage](#storage-and-cleanup) · [Checks](#development-commands) · [Deployment](#droplet-deployment)
+
+[Privacy policy](PRIVACY.md) · [MIT license](LICENSE) · [Agent guide](AGENTS.md) · [Changelog](CHANGES.md)
 
 **Anyone with the write token can add, replace or delete files while writes are open.** Anyone with a Standard Copy link can read the files. [Secure Copy](#secure-transfer) also requires a transfer key to decrypt names and contents locally. Review [cleanup behavior](#storage-and-cleanup) before storing files.
 
@@ -728,8 +730,6 @@ and deletion work, and what Snap Copy records when cleanup fails.
 
 ## License
 
-Snap Copy API is licensed under the [MIT License](./LICENSE).
-
-Copyright (c) 2026 Ricardo Saracino.
+[MIT License](LICENSE) · Copyright © 2026 Ricardo Saracino
 
 Third-party dependencies retain their own licenses and copyright notices. The application license does not change the ownership or licensing of files uploaded through Snap Copy.

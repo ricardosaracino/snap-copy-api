@@ -1,4 +1,4 @@
-# Privacy Policy
+# Snap Copy API Privacy Policy
 
 Last updated: 2026-12-29
 

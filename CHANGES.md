@@ -47,6 +47,7 @@
 
 ### Technical Changes
 
+- Align README navigation and privacy formatting. Add [agent instructions](AGENTS.md#start-here) for API contracts, storage and receive events.
 - Keep only originals, previews and temporary uploads on disk in the upload roots. Assign each file revision a fresh UUID for the original and its preview directory. Commit file and manifest changes together with the sender renewal.
 - Enforce one current file per exact stored name in each transfer. Reserve UUID paths before writing and retry collisions without overwriting other files. Recheck the row ID, file UUID and deadline before expiry cleanup.
 - Share one replaceable NestJS transfer and file metadata provider across modes. Run Node's SQLite connection on a worker thread with a bounded queue and return HTTP `503` when metadata is unavailable.

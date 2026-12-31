@@ -1,4 +1,17 @@
-# AGENTS.md
+# Agent instructions for Snap Copy API
+
+## Start here
+
+[README](README.md) · [Privacy policy](PRIVACY.md) · [License](LICENSE) · [Handoffs](handoffs/README.md) · [Changelog](CHANGES.md)
+
+Run `git status --short` and review the relevant diff before editing. Preserve unrelated changes.
+
+| Task           | Where to start                                                                                                                                                                              |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| HTTP contract  | Compare [OpenAPI](openapi.yaml) with the [shared controller](src/transfer/transfer.controller.ts) and both [Standard](src/standard/) and [Secure](src/secure/) routes.                      |
+| Storage        | Trace [file metadata](src/transfer/file-metadata.store.ts), [schema](src/database/schema.ts) and [cleanup](src/cleanup.service.ts) together. Preserve file UUIDs and independent deadlines. |
+| Receive events | Check [receive access](src/transfer/receive.controller.ts) and the [event gateway](src/events/events.gateway.ts) together when changing subscriptions.                                      |
+| Verification   | Use [local development](README.md#local-development) and `npm run check` with isolated test storage. Keep database initialization separate from ordinary startup.                           |
 
 ## Project scope
 
@@ -126,7 +139,13 @@ When a task depends on how the app behaves in production - an error users hit, a
 - The Observe MCP server answers those questions directly: errors with their traces and logs, slow operations, jobs, and what a release changed (`find_regressions`, `diff_release`). It is included on the Pro plan and above. In Claude Code: `claude mcp add observe --transport http https://observe-api.nestjs.com/mcp`, and the client opens a browser to approve. Other clients: https://www.observe.nestjs.com/documentation/mcp
 - Without it, the user can open the request or error in the Observe dashboard and click **Copy agent prompt**, which hands over that page's trace, stack and logs as text.
 
-## Commit Messages
+## Documentation and handoff
+
+- Keep the README introduction and navigation above the detailed sections. Preserve section anchors, examples and third-party notices. Keep policy dates and stable section IDs intact when reformatting.
+- Check relative links, heading targets and the final diff. Keep policy wording and licensing terms intact during layout changes.
+- Summarize the change, checks run, remaining risks and next step if work is unfinished. For a contract change, name the affected endpoints and clients.
+
+## Commit messages
 
 - Never create or amend a Git commit.
 - Leave all changes uncommitted for manual review.
