@@ -13,6 +13,29 @@ Run `git status --short` and review the relevant diff before editing. Preserve u
 | Receive events | Check [receive access](src/transfer/receive.controller.ts) and the [event gateway](src/events/events.gateway.ts) together when changing subscriptions.                                      |
 | Verification   | Use [local development](README.md#local-development) and `npm run check` with isolated test storage. Keep database initialization separate from ordinary startup.                           |
 
+## Git permissions
+
+- Leave edits unstaged for review by default. A request to commit authorizes staging and committing the requested work. A request to push also authorizes the necessary commit and a normal push to the requested branch, including `main` when specified.
+- Apply permission only to the repositories and changes in the current request. For a multi-project request, check each repository separately. Preserve unrelated staged, unstaged and untracked work.
+- Review the diff, run applicable checks and verify the destination before pushing. If the remote advances, inspect the new commits and revalidate the combined result. Verify the remote commit and report CI failures or pending checks.
+- Get separate explicit authorization for history rewrites, force pushes, tags, releases, signing, store submissions and deployments. A Git push alone grants none of these permissions.
+
+## Handoff lifecycle
+
+Use the [handoff index](handoffs/README.md) as the source of status. Read the relevant brief and check the current branch before resuming work. Keep one row per brief and update it in the same change as the work.
+
+- **Planned** records a proposal. **In progress** means work has started. **Blocked** names the dependency and what would unblock it.
+- **Partial** separates working behaviour from outstanding scope. **Implemented** requires a link to the implementation or delivered document and verification evidence. Record release status separately.
+- **Archived** retains the history of a retired or superseded item. Link its replacement or explain why it ended. Reopen the existing item if work resumes.
+
+For a new brief, use `handoffs/<topic>.md`. Record the goal, owning component, current behaviour, remaining work, relevant files, checks and results, and the next concrete action. Keep secrets and personal data out of examples. Use the existing guide directly when it already covers the topic.
+
+## Continuous integration
+
+[CI](.github/workflows/ci.yml) runs on pull requests targeting `main`, pushes to `main` and manual dispatch. Run `python .github/check_docs.py` from the repository root with Python 3.10 or newer to check local file links, JSON examples and handoff coverage.
+
+Run `npm ci` and `npm run check` with Node.js 24 and FFmpeg. Use disposable test storage. CI runs formatting, lint, type checks, unit and end-to-end tests and a build.
+
 ## Project scope
 
 - Work in `snap-copy-api` only by default. Change another repository or run its tools only
@@ -29,9 +52,7 @@ Run `git status --short` and review the relevant diff before editing. Preserve u
 - When the user explicitly includes Ops in the current task, follow `../snap-copy-ops/AGENTS.md`.
   Update the relevant sections of `../snap-copy-ops/README.md` for changes to production settings,
   deployment, verification or rollback. Preserve existing edits and use placeholders for secrets.
-- Never stage, commit or push changes in `snap-copy-ops`. If you update its README, tell the user
-  in the final response what changed and that it needs manual review. If you cannot update it,
-  report what still needs to change and why.
+- Apply the same Git permissions to Ops when the request includes it. Report any remaining cross-project work.
 
 ## Storage changes
 
@@ -147,12 +168,9 @@ When a task depends on how the app behaves in production - an error users hit, a
 
 ## Commit messages
 
-- Never create or amend a Git commit.
-- Leave all changes uncommitted for manual review.
 - After completing changes, review Git status, staged and unstaged diffs, and untracked files
   in each repository in scope.
-- Provide one suggested commit message per changed repository covering all pending changes,
-  including work that predates the current task.
+- For uncommitted work, suggest one message per repository covering the requested changes.
 - For similar changes across Snap Copy projects, follow the user's example or a recent matching
   commit in a repository within the current scope. Reuse the title, bullet wording, and order
   for shared changes.
@@ -258,5 +276,4 @@ Apply these rules only when preparing a separate store submission. Keep the in-a
 - Never automatically increment version numbers.
 - Never apply store restrictions to `CHANGES.md`.
 - Never modify previously published release history unless explicitly requested.
-- Never commit changes.
-- Never create tags, push, upload, or publish releases without explicit authorization.
+- Follow [Git permissions](#git-permissions) for commits, pushes and releases.
