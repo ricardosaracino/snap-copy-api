@@ -8,6 +8,12 @@ Depends on the receipt contract and server-enforced exclusive claims.
 
 Related handoffs — [Transfer receipts](transfer-receipts.md)
 
+## Delivery requirements
+
+Burn defaults off. A sender can toggle **Burn all** and individual fire icons. Apply the setting before publication for queued files. Lock changes during a claim. Explain that only a confirmed save removes the server copy. Unsupported clients must decline protected originals.
+
+After saving, use **Burning** in the pending colour and show burning and burned counts. Retry an uncertain confirmation with the same claim. Once deletion is confirmed, remove the row and preview on both sides. Keep the totals and completion summary even for an empty list. Never delete the saved destination.
+
 ## Integration points
 
 Use the receipt claim service, the per-transfer operation queue, `transfer-storage.ts` and the existing cleanup path. Add policy data to storage restoration and budget accounting.

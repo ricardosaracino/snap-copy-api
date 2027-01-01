@@ -32,6 +32,7 @@ Paste, Lens, metadata removal, Android Share and Chrome inputs can use Standard 
 | [Shared WebSockets](websockets.md)            | Partial | Push reliable invalidations to all clients through one NestJS gateway.   | WS   |
 | [Reverse Copy](reverse-copy.md)               | Partial | Reserve a waiting receiver without handing it the sender grant.          | RC   |
 | [Live gallery](live-gallery.md)               | Partial | Give every published file a stable revision for live reconciliation.     | LG   |
+| [Sender recovery](sender-recovery.md)         | Planned | Recover private sender status with a one-time code.                      | RCV  |
 | [Transfer receipts](transfer-receipts.md)     | Planned | Record opt-in delivery evidence without identifying a recipient.         | TR   |
 | [Burn after download](burn-after-download.md) | Planned | Make a consumed revision inaccessible before acknowledging deletion.     | BA   |
 | [Snap Copy Live](snap-copy-live.md)           | Planned | Manage approved temporary membership separately from transfer ownership. | PL   |

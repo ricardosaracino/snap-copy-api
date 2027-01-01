@@ -4,6 +4,7 @@
 
 ### Added
 
+- Document [sender recovery](handoffs/sender-recovery.md), per-file receipts and burn after a confirmed save.
 - Store write token digests, Reverse Copy identifiers, [Secure manifests](handoffs/secure-manifest.md), filenames, file UUIDs, original and preview sizes, and independent access and file deadlines in [SQLite WAL](handoffs/sqlite-wal.md). Keep Secure names encrypted.
 - Add Reverse Copy for Standard and Secure transfers. Create a transfer with `POST /receive`, use its write token for QR uploads and stop writes without removing published files. Limit write access to ten minutes or the configured retention period, whichever is shorter.
 - Issue single-use tickets for live transfer updates over a shared WebSocket. Forward WebSocket upgrades to `/events` and configure allowed origins before enabling the feature.
