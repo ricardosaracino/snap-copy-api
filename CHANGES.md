@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Explore the API in [Swagger UI](README.md#swagger-ui) at `/docs` and download the same OpenAPI contract at `/openapi.yaml`. Interactive requests keep the current server and proxy prefix.
+
 ### Improved
 
 - Apply individual burn changes directly and validate batches in one indexed query. Update only changed files. Read sender status and receipt data together.

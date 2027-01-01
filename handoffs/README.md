@@ -11,7 +11,8 @@ The API supports shared write tokens, rotating sender credentials, download rece
 ## Current API
 
 The [API reference](../README.md#api-reference) and [OpenAPI contract](../openapi.yaml) describe
-the implementation in this checkout. The documents below explain how the API publishes files and recovers
+the implementation in this checkout. [Swagger UI](../README.md#swagger-ui) serves the interactive
+reference at `/docs`. The documents below explain how the API publishes files and recovers
 storage. Deploy the current contract across the API, Web, Android and Windows together.
 
 | Handoff                                       | Status      | Outcome                                                                                      | Test |
@@ -41,6 +42,7 @@ Receiver approval and subscriptions for other resources remain proposals.
 
 Run `npm run check` against disposable storage. The [contract tests](../src/transfer/transfer-routes.spec.ts)
 compare controller routes, unique operation IDs and response schemas. The
+[documentation tests](../src/swagger.e2e-spec.ts) check the UI assets, proxy paths and exact YAML response. The
 [delivery](../src/transfer/delivery.e2e-spec.ts) and [WebSocket](../src/events/events.e2e-spec.ts)
 suites cover both modes and the [local traces](../README.md#try-a-standard-transfer) show the
 HTTP and event sequences. The test codes above refer to the separate cross-client acceptance tests.

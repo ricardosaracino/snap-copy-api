@@ -2,7 +2,7 @@
 
 Snap Copy API 2.2.0 is a NestJS 12 service for temporary file sharing. Send files by link or start [Reverse Copy](#reverse-copy) to receive uploads from another device. The API stores transfer access, Secure manifests and file metadata in SQLite, keeps file contents on local disk, generates Standard previews with Sharp and optional FFmpeg, and sends support requests through Mailtrap. Each file expires 60 minutes after upload by default. Sender access has a separate deadline.
 
-**[OpenAPI contract](openapi.yaml)** · [Live demo](https://snapcopy.cc/) · [Setup](#local-development) · [Architecture](#architecture) · [API reference](#api-reference) · [Reverse Copy](#reverse-copy) · [Sender recovery and receipts](#sender-recovery-and-receipts) · [Secure Transfer](#secure-transfer) · [Storage](#storage-and-cleanup) · [Checks](#development-commands) · [Deployment](#droplet-deployment)
+**[Swagger UI](https://snapcopy.cc/api/v2/docs)** · [OpenAPI contract](openapi.yaml) · [Live demo](https://snapcopy.cc/) · [Setup](#local-development) · [Architecture](#architecture) · [API reference](#api-reference) · [Reverse Copy](#reverse-copy) · [Sender recovery and receipts](#sender-recovery-and-receipts) · [Secure Transfer](#secure-transfer) · [Storage](#storage-and-cleanup) · [Checks](#development-commands) · [Deployment](#droplet-deployment)
 
 [Privacy policy](PRIVACY.md) · [MIT license](LICENSE) · [Agent guide](AGENTS.md) · [Changelog](CHANGES.md)
 
@@ -16,6 +16,7 @@ The diagram uses the paths Nest receives after the proxy removes `/api/v2`.
 
 ```mermaid
 flowchart TD
+  docs["Swagger UI · GET /docs"] -->|Renders| contract["OpenAPI contract · GET /openapi.yaml"]
   EventTicketsController -->|POST /event-tickets| EventsGateway
   EventsAdapter -->|WebSocket /events| EventsGateway
   EventsGateway <-->|Access and revisions| ReceiveService
@@ -61,6 +62,10 @@ flowchart TD
   TransferLimits --> StorageBudget
   ThumbnailService --> VideoFrameService
 ```
+
+The [HTTP setup](./src/configure-http.ts) mounts [Swagger UI](./src/swagger.ts) and serves the
+[OpenAPI contract](./openapi.yaml). The UI uses the same contract and resolves requests relative
+to the page so the public proxy prefix stays intact.
 
 [`TransferService`](./src/transfer/transfer.service.ts) creates a `TransferManager` and a `TransferStorage` for each mode.
 Both modes share one [`TransferLimits`](./src/transfer/transfer-limits.ts) instance that tracks active transfers,
@@ -141,6 +146,9 @@ Start the development server. On later starts use just this command.
 ```bash
 npm run start:dev
 ```
+
+Open [local Swagger UI](http://localhost:3000/docs) to try the API. If you changed `PORT`,
+use that port in the URL. Restart the development server after editing `openapi.yaml`.
 
 ### Try a Standard transfer
 
@@ -251,6 +259,22 @@ For a production installation, see the [Rocky Linux 9 FFmpeg setup](https://gith
 ## API reference
 
 Use [openapi.yaml](./openapi.yaml) to generate a client or look up request and error schemas. The default base URL is `http://localhost:3000`. The web app uses the same-origin `/api/v2` base URL. Nginx and the development proxy strip that prefix, so `GET /api/v2/download/:uuid` reaches Nest as `GET /download/:uuid`. The API exposes `Transfer-Expires-At` and `Date` through `Access-Control-Expose-Headers` without granting access to additional origins. Original downloads also expose `X-Snap-Copy-Claim` and `X-Snap-Copy-Burn` when applicable.
+
+### Swagger UI
+
+| Server     | Interactive reference                         | OpenAPI download                                        |
+| ---------- | --------------------------------------------- | ------------------------------------------------------- |
+| Local      | [Swagger UI](http://localhost:3000/docs)      | [openapi.yaml](http://localhost:3000/openapi.yaml)      |
+| Production | [Swagger UI](https://snapcopy.cc/api/v2/docs) | [openapi.yaml](https://snapcopy.cc/api/v2/openapi.yaml) |
+
+Open **Files → GET /environment**, select **Try it out**, then **Execute**. A successful request
+returns `200` with the public upload settings. Requests use the server you opened. Uploads,
+deletions and support messages have real effects, so use the local server for experiments.
+
+For authenticated operations, select **Authorize** and enter the token without the `Bearer`
+prefix. Use `TransferWriter` for the write token, `ReceiptReader` for the receipt token and
+`DeliveryClaim` for the claim returned by a download. Refreshing the page clears authorization.
+The API serves the UI assets locally and disables external specification validation.
 
 ### Public environment
 
@@ -820,7 +844,7 @@ npm audit
 | `npm start`            | Compile and start the application.                                                                    |
 | `npm run start:dev`    | Compile and restart on changes.                                                                       |
 | `npm run start:debug`  | Start watch mode with the Node debugger.                                                              |
-| `npm run build`        | Compile the application to `dist/`, with entry point `dist/main.js`.                                  |
+| `npm run build`        | Compile `dist/main.js` and copy the OpenAPI contract to `dist/openapi.yaml`.                          |
 | `npm run db:init`      | Create a fresh SQLite database and identity after building the API. Run once per installation.        |
 | `npm run start:prod`   | Run the compiled app. Build it first.                                                                 |
 | `npm run typecheck`    | Check TypeScript, including unused locals and parameters, without emitting JavaScript.                |
@@ -858,6 +882,10 @@ Deploy the API and its clients together. The API supports only the current contr
 prefix, the sender authorization header and [WebSocket upgrades](#receive-events) for
 `/api/v2/events`. Preserve the original HTTPS scheme, `X-Snap-Copy-Claim` and `X-Snap-Copy-Burn` through the proxy.
 Verify each client uses the full sender grant, listing flag and returned file UUIDs.
+Forward `/api/v2/docs`, its assets under `/api/v2/docs/` and `/api/v2/openapi.yaml` through
+the same proxy. Verify [Swagger UI](https://snapcopy.cc/api/v2/docs) can execute
+`GET /api/v2/environment` and the [served contract](https://snapcopy.cc/api/v2/openapi.yaml)
+matches the deployed build.
 
 **Start with empty upload roots and a fresh database.** Schema 4 requires a clean install.
 There is no import or fallback for earlier databases or filesystem metadata. Provision the private directory for `DATABASE_PATH`

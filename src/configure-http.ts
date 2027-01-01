@@ -8,6 +8,7 @@ import {
 } from './common/request-body.js';
 import { requireSecureTransport } from './common/secure-transport.js';
 import { EventsAdapter } from './events/events.adapter.js';
+import { configureSwagger } from './swagger.js';
 import { requireUploadBody } from './transfer/receive-files.js';
 import { transferResponseHeaders } from './transfer/transfer-headers.js';
 import {
@@ -34,6 +35,8 @@ export function configureHttp(app: NestExpressApplication): void {
 
   app.set('trust proxy', 'loopback');
   app.useWebSocketAdapter(new EventsAdapter(app));
+
+  configureSwagger(app);
 
   const { environment, receive, tickets, transfer, upload, download, thumbnail, manifest } =
     transferRoutes;

@@ -121,6 +121,9 @@ describe('API route contracts', () => {
       ...controllerRoutes(ReceiveController),
       ...controllerRoutes(EventTicketsController),
       ...controllerRoutes(MailController),
+      // Swagger mounts its documentation outside the Nest controller router.
+      'get /docs',
+      'get /openapi.yaml',
     ].sort()).toEqual(routes.sort());
   });
 

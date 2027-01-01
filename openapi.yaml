@@ -7,15 +7,23 @@ info:
     Share Standard or client-encrypted Secure files, receive uploads from another device
     with Reverse Copy and send support requests.
 
+    **Try it out** sends real requests. Start with `GET /environment` to read the public settings.
+    [Download the OpenAPI contract](./openapi.yaml)
+
+    <details>
+    <summary>Transfer rules and upload limits</summary>
+
     Create a transfer using a fresh UUID or let POST /receive allocate one for Reverse Copy.
     Send the writeToken as a bearer credential for uploads, manifest writes and deletions.
     Both transfer PUT routes issue a write, receipt and recovery token. Redeeming the recovery
     token before the transfer expires replaces all three. Keep the sender address private.
+
     A full GET of a sender-created original issues a claim with the response. Confirm after
     validating the full file and handing it to the browser for download, or after a native save.
     Reverse Copy and previews never issue claims. Send X-Snap-Copy-Claim only to confirm
     or release the download. An ordinary file allows eight outstanding claims and a burn
     file allows one. Release unconfirmed claims after a failed save. Do not send ranges.
+
     Authenticated file reads, uploads, file deletions and manifest writes renew access
     for one hour from success or the configured retention period if longer. Failures leave
     access unchanged. Uploads must finish publication before the transfer expires.
@@ -23,6 +31,7 @@ info:
     Use HTTPS for all writes, original downloads, sender status, receive requests,
     ticket requests and any request with an Authorization header. Local development
     also accepts HTTP on loopback.
+
     Both modes check the upload media type before authentication. They return 415 for
     unsupported content types and encoded uploads. Only uploads, recovery, burn changes and Secure manifest writes
     accept a request body on the standard and secure file routes.
@@ -31,9 +40,11 @@ info:
     any remaining bytes so the client can receive the response. A browser may finish sending
     the request before reporting the status. Do not automatically retry a rejected upload.
     Standard limits the request payload to the smaller of the file and transfer limits.
+
     Secure allows the transfer limit for the original and optional preview together.
     Both cap the payload at the available storage and allow 64 KiB more for multipart
     framing. File, preview and combined payload checks exclude framing.
+
     Missing or expired transfers return 404 even before cleanup.
     The API rechecks deadlines before returning a listing or handing off a download.
     Successful file transfer operations except whole-transfer deletion return
@@ -52,6 +63,7 @@ info:
     Lowering an upload limit leaves existing files and previews readable. Before rejecting
     an upload for a transfer's file count or size, the API reclaims its expired files.
     Each file keeps its original expiry across restarts and retention changes.
+
     Expired files are unavailable immediately, even before the next cleanup.
     Anonymous reads and invalid tokens never renew access. Use each returned file uuid as
     fileUuid within its mode and transfer. A replacement gets a new UUID. Requests for
@@ -64,6 +76,8 @@ info:
     Keep the transfer key and plaintext on the client. Fetch the encryption details before
     listing encrypted names.
 
+    </details>
+
 servers:
   - url: http://localhost:3000
     description: Local development. Override the client base URL for other deployments.
@@ -73,30 +87,53 @@ servers:
 security: []
 
 tags:
-  - name: Reverse Copy
-    description: |
-      POST /receive creates a transfer. Put writeToken in the fragment of the private
-      Web upload link and keep it in memory. Anyone with this link can upload, replace
-      or delete files, delete the transfer or stop receiving while write access is open.
-      Send writeToken as a bearer credential. Never put it in an API URL or a download
-      link. Use the returned UUID for existing upload and Secure manifest routes.
-      Write access ends after ten minutes or the configured retention period, whichever
-      is shorter. Stopping or restarting the API closes writes. Published files retain
-      their normal read deadlines. Omit the closed token when reading published files.
-      Send empty bodies unless a request schema is present. Receive status, stop and
-      ticket requests never extend either deadline. These routes require HTTPS outside
-      local development.
+  - name: Files
+    description: Create and manage Standard transfers and their files and previews.
 
   - name: Secure Transfer
     description: Store opaque ciphertext with authenticated writes over HTTPS.
 
-  - name: Files
-    description: Create and manage Standard transfers and their files and previews.
+  - name: Reverse Copy
+    description: Receive uploads from another device and subscribe to transfer events.
 
   - name: Support
     description: Send a support request to the configured support email address.
 
+  - name: Documentation
+    description: Explore the API or download the contract for a client generator.
+
 paths:
+  /docs:
+    get:
+      tags: [Documentation]
+      operationId: getSwaggerUi
+      summary: Open Swagger UI
+      description: Try it out sends real requests to the API serving this page.
+      responses:
+        '200':
+          description: Interactive API documentation with locally hosted assets.
+          content:
+            text/html:
+              schema:
+                type: string
+        '400':
+          description: Request body must be empty.
+
+  /openapi.yaml:
+    get:
+      tags: [Documentation]
+      operationId: getOpenApiDocument
+      summary: Download the OpenAPI contract
+      responses:
+        '200':
+          description: The complete OpenAPI document in YAML.
+          content:
+            application/yaml:
+              schema:
+                type: string
+        '400':
+          description: Request body must be empty.
+
   /event-tickets:
     post:
       tags: [Reverse Copy]
@@ -147,6 +184,19 @@ paths:
       tags: [Reverse Copy]
       operationId: createReceiveTransfer
       summary: Create a transfer and issue its write token for a private upload link
+      description: |
+        Put `writeToken` in the fragment of the private Web upload link and keep it in memory.
+        Anyone with this link can upload, replace or delete files, delete the transfer or stop
+        receiving while write access is open. Send `writeToken` as a bearer credential. Never
+        put it in an API URL or a download link. Use the returned UUID for uploads and Secure
+        manifest requests.
+
+        Write access ends after ten minutes or the configured retention period, whichever
+        is shorter. Stopping or restarting the API closes writes. Published files retain
+        their normal read deadlines. Omit the closed token when reading published files.
+        Send empty bodies unless a request schema is present. Receive status, stop and
+        ticket requests never extend either deadline. These routes require HTTPS outside
+        local development.
       requestBody:
         required: true
         description: Send at most 1 KiB of uncompressed JSON.
