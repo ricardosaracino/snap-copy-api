@@ -67,7 +67,7 @@ describe('upload and preview coordination', () => {
       store(original, 'original', Readable.from([Buffer.from('contents')])),
     );
     expect(saved).toMatchObject({ uuid: expect.stringMatching(uuidV4), filename: display });
-    expect(await uploads.reader.listFiles(uuid)).toEqual([saved]);
+    expect((await uploads.reader.listing(uuid)).files).toEqual([saved]);
   });
 
   it('matches exact stored names even when display names coincide', async () => {
@@ -79,7 +79,7 @@ describe('upload and preview coordination', () => {
     const replacement = await save('one/file.txt');
     expect(replacement.uuid).not.toBe(first.uuid);
     expect(replacement.filename).toBe(second.filename);
-    const files = await uploads.reader.listFiles(uuid);
+    const files = (await uploads.reader.listing(uuid)).files;
     expect(files).toHaveLength(3);
     expect(files).toEqual(expect.arrayContaining([second, third, replacement]));
     await expect(uploads.reader.download(uuid, first.uuid)).rejects.toMatchObject({ status: 404 });
@@ -168,7 +168,7 @@ describe('upload and preview coordination', () => {
     try {
       const saved = await publish(current, busy, original, preview, next);
       expect(saved.uuid).toBe(next);
-      expect(await uploads.reader.listFiles(uuid)).toEqual([saved]);
+      expect((await uploads.reader.listing(uuid)).files).toEqual([saved]);
       expect(await readFile(path, 'utf8')).toBe('unrelated original');
       expect(await readFile(join(folder, 'thumbnail.webp'), 'utf8')).toBe('unrelated preview');
       expect(await readdir(join(root, uuid))).not.toContain(preview);
@@ -176,7 +176,7 @@ describe('upload and preview coordination', () => {
       await expect(publish(next, next, next, next, next)).rejects.toMatchObject({ status: 503 });
       expect(uploads.storage.budget.used).toBe(used);
       expect(await readFile(join(root, uuid, next))).toEqual(data);
-      expect(await uploads.reader.listFiles(uuid)).toEqual([saved]);
+      expect((await uploads.reader.listing(uuid)).files).toEqual([saved]);
     } finally {
       metadataStore().releaseFileUuid(busy);
     }
@@ -199,14 +199,14 @@ describe('upload and preview coordination', () => {
     rendering.emit('resume');
     const [saved] = await Promise.all([uploading, expect(deleting).rejects.toMatchObject({ status: 404 })]);
     expect(await readdir(join(root, uuid))).toEqual([saved.uuid]);
-    expect(await uploads.reader.listFiles(uuid)).toEqual([saved]);
+    expect((await uploads.reader.listing(uuid)).files).toEqual([saved]);
     expect(await readdir(join(root, '.incoming'))).toEqual([]);
   });
 
   it('preserves the prior upload on rendering I/O failure, cleans staging, and releases the queue', async () => {
     const contents = await png('red');
     await upload(contents);
-    const oldListing = await uploads.reader.listFiles(uuid);
+    const oldListing = (await uploads.reader.listing(uuid)).files;
     const oldThumbnail = await readPreview();
     const oldLargeThumbnail = await readPreview('large');
     const failure = Object.assign(new Error('disk error'), { code: 'EIO' });
@@ -215,7 +215,7 @@ describe('upload and preview coordination', () => {
       upload(await png('blue')),
     ).rejects.toBe(failure);
     expect(contents.equals(await readFile(originalPath()))).toBe(true);
-    expect(await uploads.reader.listFiles(uuid)).toEqual(oldListing);
+    expect((await uploads.reader.listing(uuid)).files).toEqual(oldListing);
     expect(oldThumbnail.equals(await readPreview())).toBe(true);
     expect(oldLargeThumbnail.equals(await readPreview('large'))).toBe(true);
     expect(await readdir(join(root, '.incoming'))).toEqual([]);

@@ -1,5 +1,5 @@
 import { NotFoundException, type OnApplicationShutdown } from '@nestjs/common';
-import type { AccessRecord, Renewal } from '../common/transfer-access.js';
+import type { AccessRecord, DeliveryAccess, Renewal } from '../common/transfer-access.js';
 import { checkFileExpiry } from '../common/upload-retention.js';
 import type { TransferMode } from './transfer-routes.js';
 
@@ -7,6 +7,7 @@ export interface FileRecord {
   id: number;
   uuid: string;
   filename: string;
+  burn: boolean;
   size: number;
   thumbnailBytes: number;
   thumbnailLargeBytes: number;
@@ -21,9 +22,40 @@ export interface ExpiredFile extends Pick<FileRecord, 'id' | 'uuid' | 'expiresAt
 export type SavedFile = Omit<FileRecord, 'id'>;
 
 // The worker resolves the transfer from the authenticated renewal, never from a client ID.
-export type Mutation = { save: SavedFile } | { remove: number } | { manifest: string };
+export type Mutation =
+  { save: SavedFile; replaceId?: number } | { remove: number } | { manifest: string };
+
+export interface ReceiptRow {
+  uuid: string;
+  savedAt: number;
+  burned: number;
+}
+
+export type DeliveryAction =
+  | { type: 'rotate'; access: DeliveryAccess; writerDigest: string }
+  | { type: 'burn'; fileUuids: string[]; enabled: boolean }
+  | {
+      type: 'claim' | 'finish' | 'abort' | 'release' | 'confirm';
+      fileUuid: string;
+      digest: string;
+    };
+
+type Confirmation =
+  | { recorded: false; burned: boolean }
+  | { recorded: true; burned: false }
+  | { recorded: true; burned: true; size: number; previewBytes: number };
+
+export type DeliveryResult = 'ok' | 'conflict' | 'unchanged' | Confirmation;
 
 export abstract class FileMetadataStore implements OnApplicationShutdown {
+
+  abstract delivery(
+    mode: TransferMode,
+    uuid: string,
+    action: DeliveryAction,
+  ): Promise<DeliveryResult>;
+
+  abstract receipts(mode: TransferMode, uuid: string): Promise<ReceiptRow[]>;
 
   abstract initialize(): Promise<void>;
 

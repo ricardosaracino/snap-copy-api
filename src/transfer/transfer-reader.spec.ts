@@ -91,7 +91,7 @@ describe('TransferReader', () => {
       const fileUuid = indexFile(name, contents.length);
       await fs.writeFile(join(storageDirectory, fileUuid), contents);
 
-      expect(await downloads.listFiles(groupId)).toEqual([
+      expect((await downloads.listing(groupId)).files).toEqual([
         listItem(fileUuid, displayName, contents.length),
       ]);
       const file = await downloads.download(groupId, fileUuid);
@@ -135,7 +135,7 @@ describe('TransferReader', () => {
     await fs.mkdir(root);
     await fs.writeFile(join(root, fileUuid), 'root contents');
 
-    await expect(downloads.listFiles('')).rejects.toThrow(
+    await expect(downloads.listing('')).rejects.toThrow(
       new BadRequestException('Expected a UUID'),
     );
     await expect(downloads.download('', fileUuid)).rejects.toThrow(
@@ -155,7 +155,7 @@ describe('TransferReader', () => {
       await fs.writeFile(join(storageDirectory, entryName), 'contents');
     }
 
-    expect(await downloads.listFiles(uuid)).toEqual([
+    expect((await downloads.listing(uuid)).files).toEqual([
       listItem(fileUuid, filename, 8),
     ]);
   });
@@ -205,7 +205,7 @@ describe('TransferReader', () => {
       }
       return filesystem.lstat(path);
     });
-    expect(await downloads.listFiles(groupId)).toEqual([]);
+    expect((await downloads.listing(groupId)).files).toEqual([]);
   });
 
   it('checks only indexed preview variants without scanning directories', async () => {
@@ -228,7 +228,7 @@ describe('TransferReader', () => {
     const unindexed = join(previews, fileUuids[1], 'thumbnail.webp');
     await fs.mkdir(join(previews, fileUuids[1]));
     await fs.writeFile(unindexed, 'unpublished');
-    const files = await downloads.listFiles(uuid);
+    const files = (await downloads.listing(uuid)).files;
 
     expect(fs.lstat).not.toHaveBeenCalledWith(unindexed);
     expect(files).toHaveLength(fileUuids.length);
@@ -283,7 +283,7 @@ describe('TransferReader', () => {
       return metadata;
     });
 
-    expect(await downloads.listFiles(uuid)).toEqual(
+    expect((await downloads.listing(uuid)).files).toEqual(
       expected.map((filename) => {
         const index = filenames.indexOf(filename);
         const deadline = new Date(published[index] + 3_600_000).toISOString();
@@ -307,12 +307,12 @@ describe('TransferReader', () => {
       return metadata;
     });
 
-    const [file] = await downloads.listFiles(uuid);
+    const [file] = (await downloads.listing(uuid)).files;
     expect(file.expiresAt).toBe('1970-01-01T01:00:01.001Z');
   });
 
   it.each(['deleted', 'replaced with a directory'])(
-    'skips an entry %s between reading the directory and its metadata',
+    'skips an entry %s between the database lookup and its filesystem check',
     async (change) => {
       const uuid = groupId;
       const bucket = await createGroup();
@@ -331,7 +331,7 @@ describe('TransferReader', () => {
         return filesystem.lstat(path);
       });
 
-      expect(await downloads.listFiles(uuid)).toEqual([
+      expect((await downloads.listing(uuid)).files).toEqual([
         listItem(retainedUuid, 'keep.txt', 4),
       ]);
     },
@@ -354,7 +354,7 @@ describe('TransferReader', () => {
         return filesystem.lstat(path);
       });
 
-      await expect(downloads.listFiles(uuid)).rejects.toBe(failure);
+      await expect(downloads.listing(uuid)).rejects.toBe(failure);
     },
   );
 });

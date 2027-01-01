@@ -1,3 +1,11 @@
+## Release 2.2.0
+
+- Refresh the sender page to keep managing uploaded files. Keep the address private. Earlier copies stop working after a refresh.
+- Enter your original Secure Copy key to unlock your files again.
+- See which files recipients have confirmed downloading.
+- Retry a download if it fails to start while sender access is being renewed.
+- Turn on burn to remove files when the recipient’s browser starts the download, even if they cancel the save.
+
 ## Release 2.1.2
 
 - File lists skip expired files and show only previews that finished uploading.

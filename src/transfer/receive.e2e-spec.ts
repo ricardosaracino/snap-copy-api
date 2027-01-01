@@ -170,8 +170,12 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
   it('gates the gallery on saved files and a secure manifest, then closes writes alone', async () => {
     await init();
     await create();
+    await upload().set('X-Snap-Copy-Burn', '1').expect(400);
     const saved = (await upload().expect(200)).body;
     expect(saved.uuid).toMatch(uuidV4);
+    expect(saved.burn).toBe(false);
+    await request(server).put(prefix + '/transfer/' + uuid + '/burn')
+      .auth(writer, { type: 'bearer' }).send({ fileUuids: [saved.uuid], enabled: true }).expect(404);
     const first = (await status().expect(200)).body;
     expect(first.readable).toBe(!prefix);
     if (prefix) {
@@ -194,7 +198,10 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
     const listing = await request(server).get(prefix + '/download/' + uuid).expect(200);
     expect(listing.body.files).toHaveLength(2);
     expect(listing.body.files).toContainEqual(saved);
-    await request(server).get(prefix + '/download/' + uuid + '/' + saved.uuid).expect(200);
+    expect(listing.body.receipts).toBe(false);
+    const download = await request(server).get(prefix + '/download/' + uuid + '/' + saved.uuid).expect(200);
+    expect(download.headers['x-snap-copy-claim']).toBeUndefined();
+    expect(download.headers['x-snap-copy-burn']).toBeUndefined();
     await request(server).delete(prefix + '/upload/' + uuid + '/' + saved.uuid)
       .auth(writer, { type: 'bearer' }).expect(401);
     await status().expect(404);
@@ -219,7 +226,7 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
       expect(response.statusCode).toBe(401);
       expect(render).not.toHaveBeenCalled();
       expect(store.budget.used).toBe(initial);
-      await request(server).get(prefix + '/download/' + uuid).expect(200, { files: [] });
+      await request(server).get(prefix + '/download/' + uuid).expect(200, { receipts: false, files: [] });
       await upload().expect(401);
     } finally {
       client.destroy();

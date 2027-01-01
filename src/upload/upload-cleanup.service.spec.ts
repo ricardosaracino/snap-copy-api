@@ -105,7 +105,7 @@ describe('upload cleanup', () => {
     const group = join(root, groupId);
     await setAge(group, hour + 1);
     vi.mocked(Date.now).mockReturnValue(now + 1000);
-    await cleanup.reader.listFiles(groupId, 'Bearer ' + writeToken);
+    await cleanup.reader.listing(groupId, 'Bearer ' + writeToken);
     await cleanup.cleanup();
     expect(await readdir(group)).toEqual([]);
     vi.mocked(Date.now).mockReturnValue(now + hour);

@@ -4,14 +4,27 @@
 
 ## Goal
 
-A transfer UUID identifies the session. A random six-digit code restores read-only status for up to ten minutes, capped by transfer expiry. Rotate it on use without extending its lifetime. Five bad guesses disable recovery only. Never expose the code in a URL, QR, log or persistent client storage.
+Restore management of the same Standard or Secure transfer after a page reload. The transfer
+deadline is the only expiry for the current private sender link. Reverse Copy is separate.
 
-Secure Copy still requires the original key for local decryption. A code cannot restore write access, queued files, previews or keys. Keep the current writer independent of the status grant.
+## Implementation
 
-## Next steps
+[Delivery](../src/transfer/delivery.ts) issues separate write, receipt and recovery tokens.
+Web keeps the last token in the sender URL fragment. Redeeming it in the body of
+`POST /transfer/:uuid/recover` (add `/secure` for Secure Copy) replaces all three tokens. The
+[SQLite worker](../src/database/sqlite.worker.ts) commits their digests in one transaction.
+The previous writer, receipt token and link stop working. Rotation never extends retention.
+Treat this address as full sender access. Never include it in a recipient link, QR code or log.
 
-Start in `src/transfer/transfer.controller.ts` and the SQLite store. Issue a separate receipt bearer on opted-in creation. Serialize code attempts, rotation and revocation. Protect the verifier and bound requests before checking it. Return only published metadata and minimal receipts. Test competing redemptions, a restart, expiry and denied writer actions.
+Read `GET /transfer/:uuid/status` using the same mode prefix and the new receipt token.
+Use the new write token for edits. Secure Copy still needs the original key to unlock the manifest locally.
+Private keys and pending local uploads cannot be recovered. If the redemption response is
+lost after commit, the spent address cannot be reused.
 
 ## Verification
 
-Planned. The current baseline has no sender recovery flow. Run [RCV](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/TESTING.md#scenarios) against both Standard and Secure Copy before rollout.
+[Route tests](../src/transfer/transfer-routes.spec.ts) check the creation response.
+[Delivery tests](../src/transfer/delivery.e2e-spec.ts) passed in both modes, covering concurrent
+redemption, replay rejection, replacement writer access, restart, unchanged expiry and TLS.
+Before deployment, prepare clean schema 4 storage and verify [RCV](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/TESTING.md#scenarios)
+through the production proxy. Unreleased.

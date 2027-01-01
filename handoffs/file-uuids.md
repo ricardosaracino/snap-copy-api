@@ -21,6 +21,7 @@ from a successful upload and the corresponding entry in `files` in the listing.
 {
   "uuid": "84151d7a-37e0-47f3-8d51-3e9307236049",
   "filename": "report.pdf",
+  "burn": false,
   "size": 1048576,
   "expiresAt": "2026-12-29T15:00:00.000Z",
   "thumbnailUrl": null,
@@ -39,7 +40,9 @@ from a successful upload and the corresponding entry in `files` in the listing.
 
 Here `:uuid` is the transfer UUID and `:fileUuid` is the returned file object's `uuid`.
 Apply the same rules under `/secure` except for large previews. Reverse Copy uses the same
-file operations. Preserve transfer links, QR codes, write tokens and receive deadlines.
+file operations. Listings include `receipts: true` for sender-created transfers and
+`receipts: false` for Reverse Copy. Only sender-created originals issue
+[download claims](transfer-receipts.md). Each replacement gets its own burn setting.
 
 - Validate a canonical lowercase UUID v4 for each file request. Reject malformed values
   with `400`. Look up the file within the requested mode and transfer. Missing, expired,
@@ -56,7 +59,8 @@ file operations. Preserve transfer links, QR codes, write tokens and receive dea
 per exact `(transfer_id, filename)`. The [manager](../src/transfer/transfer-manager.ts)
 uses the stored name to find a replacement. [Storage](../src/transfer/transfer-storage.ts)
 reserves a fresh UUID before the manager publishes the original and any previews. A failed
-write leaves the previous row and files available.
+write leaves the previous row, claims and files available. A successful replacement
+invalidates claims on the old file and keeps earlier receipts under the old UUID.
 
 The [reader](../src/transfer/transfer-reader.ts) scopes UUID lookups to one transfer and
 mode. [Listings](../src/common/file-list.ts) and uploads share the same response builder.
@@ -65,7 +69,9 @@ See [SQLite recovery](sqlite-wal.md#cutover-and-recovery) for interrupted operat
 
 ## Acceptance
 
-Run `npm run check` with disposable storage. Verify both modes and Reverse Copy.
+[Shared route tests](../src/transfer/transfer.e2e-spec.ts) exercise both modes, including
+malformed IDs, cross-transfer access and rollback. [Reverse Copy tests](../src/transfer/receive.e2e-spec.ts)
+verify the same file identifiers without claims. Run `npm run check` with disposable storage.
 
 - Upload, list, restart and download. Confirm the same UUID and unchanged bytes throughout.
 - Replace an equal-size file under the same name. Confirm only the new UUID is listed and

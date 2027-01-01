@@ -2,6 +2,7 @@ export interface FileResponse {
   /** Pass this value unchanged to download, thumbnail and deletion routes in either mode. */
   uuid: string;
   filename: string;
+  burn: boolean;
 
   /** Stored original size in bytes, including encryption overhead for Secure Copy. */
   size: number;

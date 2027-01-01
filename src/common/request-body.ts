@@ -3,6 +3,8 @@ import { TRANSFER_JSON_BYTES } from '../transfer/transfer-limits.js';
 
 const parseJson = json({ limit: TRANSFER_JSON_BYTES, inflate: false });
 
+const parsePolicy = json({ limit: '64kb', inflate: false });
+
 // Keep pre-parser failures consistent with the HTTP status the client receives.
 export function rejectRequest(
   res: Response,
@@ -18,6 +20,7 @@ export function rejectRequest(
 export function jsonBodyFor(
   method: 'POST' | 'PUT',
   matches: (path: string) => boolean,
+  parser = parseJson,
 ): RequestHandler {
 
   return (req, res, next) => {
@@ -31,7 +34,7 @@ export function jsonBodyFor(
     }
 
     // Parser errors can include private request data.
-    parseJson(req, res, (error?: { status?: number }) => {
+    parser(req, res, (error?: { status?: number }) => {
 
       if (error) {
         rejectRequest(res, error.status ?? 400, 'Invalid request');
@@ -41,6 +44,15 @@ export function jsonBodyFor(
     });
   };
 }
+
+const recover = jsonBodyFor('POST', (path) => /^\/[^/]+\/recover\/?$/i.test(path));
+
+const policy = jsonBodyFor('PUT', (path) => /^\/[^/]+\/burn\/?$/i.test(path), parsePolicy);
+
+export const transferBody: RequestHandler = (req, res, next) => {
+
+  return (req.method === 'PUT' ? policy : recover)(req, res, next);
+};
 
 // Express strips the route prefix. The transfer manager validates the UUID later.
 export function hasSingleTransferIdSegment(path: string): boolean {

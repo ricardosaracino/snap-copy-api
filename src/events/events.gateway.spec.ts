@@ -7,6 +7,7 @@ import { EventsGateway } from './events.gateway.js';
 describe('EventsGateway', () => {
   const changes = new Subject<string>();
   const scope = {
+    kind: 'receive' as const,
     id: 'uuid',
     epoch: 'first',
     writable: () => scope.expiresAt > Date.now(),
@@ -41,13 +42,13 @@ describe('EventsGateway', () => {
   });
 
   async function subscribe(sub = 'client') {
-    const { ticket } = await events.issue('standard', scope.id, 'Bearer mock');
+    const { ticket } = await events.issue('standard', scope.id, 'Bearer mock', scope.kind);
     events.message(client, { v: 1, type: 'subscribe', sub, ticket });
   }
 
   it('expires an unused ticket without ending the receive session', async () => {
     events.handleDisconnect(client);
-    const { ticket, expiresAt } = await events.issue('standard', scope.id, 'Bearer mock');
+    const { ticket, expiresAt } = await events.issue('standard', scope.id, 'Bearer mock', scope.kind);
     expect(Date.parse(expiresAt)).toBe(Date.now() + 30_000);
     vi.advanceTimersByTime(30_000);
     expect(vi.getTimerCount()).toBe(0);
@@ -100,6 +101,26 @@ describe('EventsGateway', () => {
     changes.next(scope.id);
     vi.advanceTimersByTime(1);
     expect(terminate).toHaveBeenCalledOnce();
+  });
+
+  it('caps long timers and rechecks a renewed deadline before ending the scope', async () => {
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      scope.expiresAt = Date.now() + 30 * 86_400_000;
+      await subscribe();
+      expect(timers).toHaveBeenLastCalledWith(expect.any(Function), 2_147_483_647);
+      vi.setSystemTime(scope.expiresAt);
+      const expire = timers.mock.lastCall![0] as () => void;
+      scope.expiresAt += 60_000;
+      expire();
+      expect(timers).toHaveBeenLastCalledWith(expire, 60_000);
+      expect(send).toHaveBeenCalledOnce();
+      vi.setSystemTime(scope.expiresAt);
+      expire();
+      expect(JSON.parse(send.mock.lastCall![0])).toMatchObject({ type: 'scope.ended' });
+    } finally {
+      timers.mockRestore();
+    }
   });
 
   it('shares a fixed deadline across subscribers and releases it with the last listener', async () => {

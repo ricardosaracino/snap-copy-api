@@ -13,13 +13,25 @@ const bearer = new RegExp(`^Bearer (${tokenFormat})$`, 'i');
 
 export const grantToken = z.string().regex(new RegExp(`^${tokenFormat}$`));
 
-export const accessRecord = z.strictObject({
-  createdAt: z.int(),
-  manifestJson: z.string().nullable(),
-  expiresAt: z.int().positive(),
-  digest: z.string().regex(/^[a-f0-9]{64}$/),
-  receiveId: groupId.nullish().transform((value) => value ?? undefined),
+const tokenDigest = z.string().regex(/^[a-f0-9]{64}$/);
+
+const deliveryAccess = z.strictObject({
+  digest: tokenDigest,
+  recoveryDigest: tokenDigest,
 });
+
+export type DeliveryAccess = z.infer<typeof deliveryAccess>;
+
+export const accessRecord = z
+  .strictObject({
+    delivery: deliveryAccess.optional(),
+    createdAt: z.int(),
+    manifestJson: z.string().nullable(),
+    expiresAt: z.int().positive(),
+    digest: tokenDigest,
+    receiveId: groupId.nullish().transform((value) => value ?? undefined),
+  })
+  .refine(({ delivery, receiveId }) => !!delivery !== !!receiveId);
 
 export type AccessRecord = z.infer<typeof accessRecord>;
 
@@ -79,11 +91,14 @@ export function checkExpiry(record: AccessRecord) {
   }
 }
 
-export function requireSender(record: AccessRecord, authorization?: string) {
+export function requireGrant(token: string | undefined, digest: string) {
 
-  const token = bearer.exec(authorization ?? '')?.[1];
-
-  if (!token || !timingSafeEqual(digestBytes(token), Buffer.from(record.digest, 'hex'))) {
+  if (!token || !timingSafeEqual(digestBytes(token), Buffer.from(digest, 'hex'))) {
     throw new UnauthorizedException();
   }
+}
+
+export function requireSender(record: Pick<AccessRecord, 'digest'>, authorization?: string) {
+
+  requireGrant(bearer.exec(authorization ?? '')?.[1], record.digest);
 }

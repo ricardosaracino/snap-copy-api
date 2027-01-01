@@ -1,4 +1,5 @@
 import type { INestApplication } from '@nestjs/common';
+import type { Server } from 'node:http';
 import request from 'supertest';
 import type { FileResponse } from '../src/common/file.dto.js';
 
@@ -27,6 +28,7 @@ export function listItem(uuid: string, filename: string, size: number, expiresAt
   return {
     uuid,
     filename,
+    burn: false,
     size,
     expiresAt,
     thumbnailUrl: null,
@@ -34,13 +36,35 @@ export function listItem(uuid: string, filename: string, size: number, expiresAt
   };
 }
 
+interface SenderGrant {
+  expiresAt: string;
+  writeToken: string;
+  receiptToken: string;
+  recoveryToken: string;
+}
+
+export async function createSender(server: Server, route: string): Promise<SenderGrant> {
+  const { body, headers } = await request(server).put(route)
+    .expect(201).expect('Cache-Control', 'no-store');
+  const token = expect.stringMatching(/^[\w-]{43}$/);
+  expect(body).toEqual({
+    expiresAt: expect.any(String),
+    writeToken: token,
+    receiptToken: token,
+    recoveryToken: token,
+  });
+  expect(headers['transfer-expires-at']).toBe(body.expiresAt);
+  expect(new Set([body.writeToken, body.receiptToken, body.recoveryToken]).size).toBe(3);
+  return body;
+}
+
 export function sender(app: INestApplication, uuid: string): Promise<string> {
   const tokens = senders.get(app) ?? new Map<string, Promise<string>>();
   senders.set(app, tokens);
   let token = tokens.get(uuid);
   if (!token) {
-    token = request(app.getHttpServer()).put('/transfer/' + uuid).expect(201)
-      .then(({ body }) => 'Bearer ' + body.writeToken);
+    token = createSender(app.getHttpServer(), '/transfer/' + uuid)
+      .then(({ writeToken }) => 'Bearer ' + writeToken);
     tokens.set(uuid, token);
   }
   return token;

@@ -7,7 +7,7 @@ import {
 import type { Stats } from 'node:fs';
 import { rename, unlink } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
-import { Readable } from 'node:stream';
+import type { Readable } from 'node:stream';
 import { fileResponse } from '../common/file-list.js';
 import {
   checkedFile,
@@ -33,6 +33,7 @@ import {
   TransferTooLargeException,
 } from '../common/upload-errors.js';
 import type { ThumbnailService } from '../thumbnail/thumbnail.service.js';
+import { Delivery } from './delivery.js';
 import type { ExpiredFile, FileRecord, Mutation, SavedFile } from './file-metadata.store.js';
 import { StagedUpload } from './staged-upload.js';
 import type { UploadLimit } from './transfer-limits.js';
@@ -67,6 +68,8 @@ export interface FileRules {
 }
 
 export class TransferManager {
+
+  readonly delivery = new Delivery(this);
 
   readonly reader: TransferReader;
 
@@ -161,6 +164,7 @@ export class TransferManager {
     }
 
     transfer.manifestJson = record.manifestJson;
+    transfer.delivery = record.delivery;
 
     checkExpiry(record);
 
@@ -208,7 +212,12 @@ export class TransferManager {
     });
   }
 
-  run<T>(rawUuid: string, authorization: string | undefined, action: TransferAction<T>) {
+  run<T>(
+    rawUuid: string,
+    authorization: string | undefined,
+    action: TransferAction<T>,
+    onFailure?: (result: T) => void | Promise<void>,
+  ) {
 
     return this.withActive(rawUuid, authorization, async (transfer) => {
 
@@ -231,15 +240,7 @@ export class TransferManager {
 
       } catch (error) {
 
-        // The HTTP adapter has not yet taken ownership of an opened download.
-        if (
-          result &&
-          typeof result === 'object' &&
-          'stream' in result &&
-          result.stream instanceof Readable
-        ) {
-          result.stream.destroy();
-        }
+        await onFailure?.(result);
 
         throw error;
       }
@@ -287,7 +288,7 @@ export class TransferManager {
     transfer.manifestJson = manifest;
     transfer.bytes += bytes;
 
-    transfer.receive?.changed();
+    this.delivery.changed(transfer);
 
     return true;
   }
@@ -386,11 +387,19 @@ export class TransferManager {
     authorization: string | undefined,
     receive: ReceiveUpload,
     thumbnails?: ThumbnailService,
+    burn = false,
   ) {
 
     const sender = authorization ?? '';
 
-    const transfer = await this.write(rawUuid, sender, (current) => this.beginUpload(current));
+    const transfer = await this.write(rawUuid, sender, (current) => {
+
+      if (burn && !current.delivery) {
+        throw new BadRequestException();
+      }
+
+      return this.beginUpload(current);
+    });
 
     const parts: UploadParts = {};
 
@@ -416,9 +425,10 @@ export class TransferManager {
           original,
           preview?.size ? preview : undefined,
           thumbnails,
+          burn,
         );
 
-        transfer.receive?.changed();
+        this.delivery.changed(transfer);
 
         return saved;
       });
@@ -483,8 +493,9 @@ export class TransferManager {
     authorization: string,
     filename: string,
     original: StagedUpload,
-    preview?: StagedUpload,
-    thumbnails?: ThumbnailService,
+    preview: StagedUpload | undefined,
+    thumbnails: ThumbnailService | undefined,
+    burn: boolean,
   ) {
 
     const { metadata, mode, budget } = this.storage;
@@ -562,6 +573,7 @@ export class TransferManager {
 
       saved = {
         uuid: publication.uuid,
+        burn,
         filename,
         size: original.size,
         thumbnailBytes,
@@ -570,7 +582,7 @@ export class TransferManager {
         expiresAt: createdAt + this.storage.retention,
       };
 
-      await this.commit(transfer, { save: saved }, createdAt);
+      await this.commit(transfer, { save: saved, replaceId: previous?.id }, createdAt);
 
     } catch (error) {
 
@@ -606,15 +618,7 @@ export class TransferManager {
     }
 
     if (existing) {
-      transfer.bytes -= replaced;
-
-      if (existing.previewBytes !== undefined) {
-        await this.storage.discardFile(existing.folder, existing.previewBytes, true);
-      }
-
-      if (existing.size !== undefined) {
-        await this.storage.discardFile(existing.path, existing.size);
-      }
+      await this.storage.discardPublication(transfer, existing);
     }
 
     return fileResponse(
@@ -720,7 +724,7 @@ export class TransferManager {
       await this.commit(transfer, { remove: file.id });
     }
 
-    transfer.receive?.changed();
+    this.delivery.changed(transfer);
   }
 
   delete(rawUuid: string, authorization?: string, fileUuid?: string) {
@@ -732,7 +736,19 @@ export class TransferManager {
     return this.write(rawUuid, authorization, async (transfer) => {
 
       if (fileUuid === undefined) {
-        return this.storage.remove(transfer);
+        try {
+
+          await this.storage.remove(transfer);
+
+        } finally {
+
+          // Revocation takes effect at rename, even when physical deletion needs a retry.
+          if (transfer.removedPath && transfer.delivery) {
+            this.delivery.changed(transfer);
+          }
+        }
+
+        return;
       }
 
       const file = await this.storage.metadata.available(

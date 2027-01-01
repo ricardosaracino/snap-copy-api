@@ -46,7 +46,7 @@ describe('ThumbnailService', () => {
   }
 
   async function expectOnlyLargePreview() {
-    expect(await manager.reader.listFiles(groupId)).toMatchObject([{
+    expect((await manager.reader.listing(groupId)).files).toMatchObject([{
       thumbnailUrl: null,
       thumbnailLargeUrl: `/thumbnail/large/${groupId}/${fileId}`,
     }]);
@@ -229,7 +229,7 @@ describe('ThumbnailService', () => {
     await writeFile(join(folder, 'thumbnail.webp'), 'small');
     await writeFile(join(folder, 'thumbnail-large.webp'), 'large');
     await unlink(join(root, groupId, fileId));
-    expect(await manager.reader.listFiles(groupId)).toEqual([]);
+    expect((await manager.reader.listing(groupId)).files).toEqual([]);
     for (const variant of ['small', 'large'] as const) {
       await expect(manager.reader.thumbnail(groupId, fileId, variant)).rejects.toThrow(
         'Thumbnail not found',
@@ -248,7 +248,7 @@ describe('ThumbnailService', () => {
         join(folder, previewFilename),
         { recursive: true },
       );
-      const [entry] = await manager.reader.listFiles(groupId);
+      const [entry] = (await manager.reader.listing(groupId)).files;
       expect(variant === 'small' ? entry.thumbnailUrl : entry.thumbnailLargeUrl).toBeNull();
       await expect(manager.reader.thumbnail(groupId, fileId, variant)).rejects.toThrow(
         'Thumbnail not found',
@@ -282,7 +282,7 @@ describe('ThumbnailService', () => {
     await writeFile(preview, 'keep');
     await symlink(target, join(root, '.thumbs'), 'junction');
 
-    expect(await manager.reader.listFiles(groupId)).toMatchObject([
+    expect((await manager.reader.listing(groupId)).files).toMatchObject([
       { thumbnailUrl: null, thumbnailLargeUrl: null },
     ]);
     await expect(manager.reader.thumbnail(groupId, fileId)).rejects.toThrow(NotFoundException);
@@ -303,7 +303,7 @@ describe('ThumbnailService', () => {
         : fs.writeFile(path, data, options));
 
     await expect(publish(Buffer.from('new small'), Buffer.from('new large'))).rejects.toBe(failure);
-    expect(await manager.reader.listFiles(groupId)).toEqual([current]);
+    expect((await manager.reader.listing(groupId)).files).toEqual([current]);
     expect(await readdir(join(root, '.thumbs', groupId))).toEqual([current.uuid]);
     expect(await readdir(join(root, groupId))).toEqual([current.uuid]);
     expect(budget.used).toBe(used);

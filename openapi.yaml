@@ -2,20 +2,29 @@ openapi: 3.0.3
 
 info:
   title: Snap Copy API
-  version: 2.1.2
+  version: 2.2.0
   description: |
     Share Standard or client-encrypted Secure files, receive uploads from another device
     with Reverse Copy and send support requests.
 
     Create a transfer using a fresh UUID or let POST /receive allocate one for Reverse Copy.
-    Both modes issue a writeToken once at creation.
-    Send it as a bearer credential for uploads, manifest writes and deletions.
-    Reads work with the link alone. Only successful sender reads and writes renew access
+    Send the writeToken as a bearer credential for uploads, manifest writes and deletions.
+    Both transfer PUT routes issue a write, receipt and recovery token. Redeeming the recovery
+    token before the transfer expires replaces all three. Keep the sender address private.
+    A full GET of a sender-created original issues a claim with the response. Confirm after
+    validating the full file and handing it to the browser for download, or after a native save.
+    Reverse Copy and previews never issue claims. Send X-Snap-Copy-Claim only to confirm
+    or release the download. An ordinary file allows eight outstanding claims and a burn
+    file allows one. Release unconfirmed claims after a failed save. Do not send ranges.
+    Authenticated file reads, uploads, file deletions and manifest writes renew access
     for one hour from success or the configured retention period if longer. Failures leave
     access unchanged. Uploads must finish publication before the transfer expires.
     Sender renewal remains available when the upload budget is full.
+    Use HTTPS for all writes, original downloads, sender status, receive requests,
+    ticket requests and any request with an Authorization header. Local development
+    also accepts HTTP on loopback.
     Both modes check the upload media type before authentication. They return 415 for
-    unsupported content types and encoded uploads. Only uploads and Secure manifest writes
+    unsupported content types and encoded uploads. Only uploads, recovery, burn changes and Secure manifest writes
     accept a request body on the standard and secure file routes.
     Both modes check multipart Content-Length and count incoming bytes, including chunked
     requests. On a size violation the API stops writing the file and sends 413. It discards
@@ -92,14 +101,18 @@ paths:
     post:
       tags: [Reverse Copy]
       operationId: createEventTicket
-      summary: Authorize a single-use WebSocket subscription with the transfer write token
+      summary: Authorize a single-use WebSocket subscription
       description: |
         Connect to /events on the API origin. Send the ticket once inside a JSON text
         frame with v 1, type subscribe and a unique sub. After subscribed, refresh
-        receive status over HTTP. Repeat on receive.changed and stop on scope.ended.
+        the snapshot over HTTP. Receive requires a writer, receipt requires a receipt
+        bearer, and transfer uses the listing UUID. Refresh on receive.changed,
+        receipt.changed or transfer.changed and stop on scope.ended.
         A reconnect requires a new ticket. Keep credentials out of the upgrade URL.
       security:
         - TransferWriter: []
+        - ReceiptReader: []
+        - {}
       requestBody:
         required: true
         description: Send at most 1 KiB of uncompressed JSON.
@@ -113,7 +126,7 @@ paths:
         '400':
           $ref: '#/components/responses/InvalidReceiveRequest'
         '401':
-          $ref: '#/components/responses/InvalidWriter'
+          $ref: '#/components/responses/InvalidDeliveryCredential'
         '403':
           $ref: '#/components/responses/TransportDenied'
         '404':
@@ -127,7 +140,7 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
-          description: The server has reached its outstanding ticket limit.
+          description: The outstanding ticket limit was reached or transfer metadata is unavailable.
 
   /receive:
     post:
@@ -273,6 +286,292 @@ paths:
         '400':
           description: Request body must be empty.
 
+  /transfer/{uuid}/status:
+    get:
+      tags: [Files]
+      operationId: getSenderStatus
+      summary: Read the private sender snapshot
+      security:
+        - ReceiptReader: []
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      responses:
+        '200':
+          $ref: '#/components/responses/SenderStatus'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidDeliveryCredential'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
+  /transfer/{uuid}/recover:
+    post:
+      tags: [Files]
+      operationId: recoverTransfer
+      summary: Rotate the write, receipt and recovery tokens without renewing access
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      requestBody:
+        $ref: '#/components/requestBodies/RecoveryRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/RecoveredTransfer'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidDeliveryCredential'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '413':
+          $ref: '#/components/responses/ReceiveTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
+        '429':
+          $ref: '#/components/responses/CreationRateLimited'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
+  /transfer/{uuid}/burn:
+    put:
+      tags: [Files]
+      operationId: setFileBurn
+      summary: Set burn for a selection of files atomically
+      security:
+        - TransferWriter: []
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      requestBody:
+        $ref: '#/components/requestBodies/BurnPolicy'
+      responses:
+        '204':
+          $ref: '#/components/responses/BurnUpdated'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidDeliveryCredential'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '409':
+          $ref: '#/components/responses/DeliveryConflict'
+        '413':
+          $ref: '#/components/responses/BurnTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
+  /transfer/{uuid}/claim/{fileUuid}:
+    delete:
+      tags: [Files]
+      operationId: releaseDownloadClaim
+      summary: Release a completed download before confirmation
+      security:
+        - DeliveryClaim: []
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+        - $ref: '#/components/parameters/FileUuid'
+      responses:
+        '204':
+          $ref: '#/components/responses/ClaimReleased'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidDeliveryCredential'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '409':
+          $ref: '#/components/responses/DeliveryConflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
+  /transfer/{uuid}/claim/{fileUuid}/confirm:
+    post:
+      tags: [Files]
+      operationId: confirmDownload
+      summary: Record a completed download and remove protected files
+      security:
+        - DeliveryClaim: []
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+        - $ref: '#/components/parameters/FileUuid'
+      responses:
+        '200':
+          $ref: '#/components/responses/DownloadConfirmed'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidDeliveryCredential'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '409':
+          $ref: '#/components/responses/DeliveryConflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
+  /secure/transfer/{uuid}/status:
+    get:
+      tags: [Secure Transfer]
+      operationId: getSecureSenderStatus
+      summary: Read the private sender snapshot
+      security:
+        - ReceiptReader: []
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      responses:
+        '200':
+          $ref: '#/components/responses/SecureSenderStatus'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidDeliveryCredential'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
+  /secure/transfer/{uuid}/recover:
+    post:
+      tags: [Secure Transfer]
+      operationId: recoverSecureTransfer
+      summary: Rotate the write, receipt and recovery tokens without renewing access
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      requestBody:
+        $ref: '#/components/requestBodies/RecoveryRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/RecoveredTransfer'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidDeliveryCredential'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '413':
+          $ref: '#/components/responses/ReceiveTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
+        '429':
+          $ref: '#/components/responses/CreationRateLimited'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
+  /secure/transfer/{uuid}/burn:
+    put:
+      tags: [Secure Transfer]
+      operationId: setSecureFileBurn
+      summary: Set burn for a selection of files atomically
+      security:
+        - TransferWriter: []
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+      requestBody:
+        $ref: '#/components/requestBodies/BurnPolicy'
+      responses:
+        '204':
+          $ref: '#/components/responses/BurnUpdated'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidDeliveryCredential'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '409':
+          $ref: '#/components/responses/DeliveryConflict'
+        '413':
+          $ref: '#/components/responses/BurnTooLarge'
+        '415':
+          $ref: '#/components/responses/JsonRequired'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
+  /secure/transfer/{uuid}/claim/{fileUuid}:
+    delete:
+      tags: [Secure Transfer]
+      operationId: releaseSecureDownloadClaim
+      summary: Release a completed download before confirmation
+      security:
+        - DeliveryClaim: []
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+        - $ref: '#/components/parameters/FileUuid'
+      responses:
+        '204':
+          $ref: '#/components/responses/ClaimReleased'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidDeliveryCredential'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '409':
+          $ref: '#/components/responses/DeliveryConflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
+  /secure/transfer/{uuid}/claim/{fileUuid}/confirm:
+    post:
+      tags: [Secure Transfer]
+      operationId: confirmSecureDownload
+      summary: Record a completed download and remove protected files
+      security:
+        - DeliveryClaim: []
+      parameters:
+        - $ref: '#/components/parameters/Uuid'
+        - $ref: '#/components/parameters/FileUuid'
+      responses:
+        '200':
+          $ref: '#/components/responses/DownloadConfirmed'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '401':
+          $ref: '#/components/responses/InvalidDeliveryCredential'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
+        '404':
+          $ref: '#/components/responses/TransferMissing'
+        '409':
+          $ref: '#/components/responses/DeliveryConflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+
   /transfer/{uuid}:
     head:
       tags: [Files]
@@ -286,6 +585,8 @@ paths:
           $ref: '#/components/responses/ActiveTransfer'
         '400':
           $ref: '#/components/responses/InvalidStatusRequest'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/TransferMissing'
         '500':
@@ -298,7 +599,7 @@ paths:
       operationId: createTransfer
       summary: Create a standard transfer
       description: |
-        Use a fresh UUID in the path and send no body. Save the write token from the response.
+        Use a fresh UUID in the path and send no body. Keep all three sender tokens private.
         Creation allows 30 requests per minute per client address.
       parameters:
         - $ref: '#/components/parameters/Uuid'
@@ -307,6 +608,8 @@ paths:
           $ref: '#/components/responses/CreatedTransfer'
         '400':
           $ref: '#/components/responses/InvalidTransferRequest'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '409':
           $ref: '#/components/responses/TransferExists'
         '413':
@@ -333,6 +636,8 @@ paths:
           $ref: '#/components/responses/InvalidTransferRequest'
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/TransferMissing'
         '500':
@@ -353,6 +658,8 @@ paths:
           $ref: '#/components/responses/ActiveTransfer'
         '400':
           $ref: '#/components/responses/InvalidStatusRequest'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/TransferMissing'
         '500':
@@ -378,6 +685,8 @@ paths:
           $ref: '#/components/responses/CreatedTransfer'
         '400':
           $ref: '#/components/responses/InvalidTransferRequest'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '409':
           $ref: '#/components/responses/TransferExists'
         '413':
@@ -404,6 +713,8 @@ paths:
           $ref: '#/components/responses/InvalidTransferRequest'
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/TransferMissing'
         '500':
@@ -453,6 +764,8 @@ paths:
           $ref: '#/components/responses/InvalidTransferRequest'
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/TransferMissing'
         '409':
@@ -490,6 +803,8 @@ paths:
           $ref: '#/components/responses/InvalidTransferRequest'
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/TransferMissing'
         '500':
@@ -511,6 +826,7 @@ paths:
       security:
         - TransferWriter: []
       parameters:
+        - $ref: '#/components/parameters/UploadBurn'
         - $ref: '#/components/parameters/Uuid'
       requestBody:
         required: true
@@ -553,6 +869,8 @@ paths:
           $ref: '#/components/responses/InvalidTransferRequest'
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/TransferMissing'
         '413':
@@ -600,6 +918,8 @@ paths:
           $ref: '#/components/responses/InvalidTransferRequest'
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/TransferMissing'
         '500':
@@ -620,13 +940,33 @@ paths:
         - $ref: '#/components/parameters/FileUuid'
       responses:
         '200':
-          $ref: '#/components/responses/EncryptedBytes'
+          description: The encrypted original. Decrypt and verify before saving.
+          headers:
+            X-Snap-Copy-Claim:
+              $ref: '#/components/headers/DownloadClaim'
+            X-Snap-Copy-Burn:
+              $ref: '#/components/headers/DownloadBurn'
+            Transfer-Expires-At:
+              $ref: '#/components/headers/TransferExpiresAt'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
         '400':
-          $ref: '#/components/responses/InvalidFileUuid'
+          description: Invalid file UUID, range request or claim token supplied on GET.
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/FileNotFound'
+        '409':
+          $ref: '#/components/responses/ClaimLimit'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -650,6 +990,8 @@ paths:
           $ref: '#/components/responses/InvalidFileUuid'
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/ThumbnailNotFound'
         '500':
@@ -674,6 +1016,8 @@ paths:
           $ref: '#/components/responses/InvalidFileUuid'
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/FileNotFound'
         '500':
@@ -774,6 +1118,7 @@ paths:
         still fail the request.
 
       parameters:
+        - $ref: '#/components/parameters/UploadBurn'
         - $ref: '#/components/parameters/Uuid'
 
       requestBody:
@@ -800,6 +1145,7 @@ paths:
               example:
                 uuid: 84151d7a-37e0-47f3-8d51-3e9307236049
                 filename: report.pdf
+                burn: false
                 size: 16384
                 expiresAt: '2026-12-15T15:00:00.000Z'
                 thumbnailUrl: null
@@ -810,6 +1156,8 @@ paths:
 
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
 
         '404':
           $ref: '#/components/responses/TransferMissing'
@@ -853,6 +1201,8 @@ paths:
 
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
 
         '400':
           $ref: '#/components/responses/InvalidFileUuid'
@@ -914,9 +1264,11 @@ paths:
                 filesAvailable:
                   summary: A stored report.pdf file
                   value:
+                    receipts: true
                     files:
                       - uuid: 84151d7a-37e0-47f3-8d51-3e9307236049
                         filename: report.pdf
+                        burn: false
                         size: 16384
                         expiresAt: '2026-12-15T15:00:00.000Z'
                         thumbnailUrl: null
@@ -924,6 +1276,7 @@ paths:
                 noFiles:
                   summary: Active transfer with no files
                   value:
+                    receipts: true
                     files: []
 
         '400':
@@ -931,6 +1284,8 @@ paths:
 
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/TransferMissing'
 
@@ -967,6 +1322,10 @@ paths:
         '200':
           description: The original file bytes.
           headers:
+            X-Snap-Copy-Claim:
+              $ref: '#/components/headers/DownloadClaim'
+            X-Snap-Copy-Burn:
+              $ref: '#/components/headers/DownloadBurn'
             Transfer-Expires-At:
               $ref: '#/components/headers/TransferExpiresAt'
             Cache-Control:
@@ -987,12 +1346,16 @@ paths:
                 format: binary
 
         '400':
-          $ref: '#/components/responses/InvalidFileUuid'
+          description: Invalid file UUID, range request or claim token supplied on GET.
 
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/FileNotFound'
+        '409':
+          $ref: '#/components/responses/ClaimLimit'
 
         '500':
           $ref: '#/components/responses/InternalServerError'
@@ -1034,6 +1397,8 @@ paths:
 
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/ThumbnailNotFound'
 
@@ -1078,6 +1443,8 @@ paths:
 
         '401':
           $ref: '#/components/responses/InvalidWriter'
+        '403':
+          $ref: '#/components/responses/TransportDenied'
         '404':
           $ref: '#/components/responses/ThumbnailNotFound'
 
@@ -1088,12 +1455,44 @@ paths:
 
 components:
   securitySchemes:
+    ReceiptReader:
+      type: http
+      scheme: bearer
+      description: Read-only receipt token scoped to one transfer and mode.
+    DeliveryClaim:
+      type: apiKey
+      in: header
+      name: X-Snap-Copy-Claim
+      description: Token returned with the original. Send only to confirm or release that download.
     TransferWriter:
       type: http
       scheme: bearer
       description: Use writeToken for writes, receive status, event tickets or authenticated file reads. It cannot unlock files.
 
+  requestBodies:
+    RecoveryRequest:
+      required: true
+      description: Send up to 1 KiB of uncompressed JSON. Replace the private link after redemption.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/RecoveryRequest'
+
+    BurnPolicy:
+      required: true
+      description: Send up to 64 KiB of uncompressed JSON. The entire selection must be eligible.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/BurnPolicy'
+
   headers:
+    DownloadClaim:
+      description: Private token issued on a full GET of a sender-created original. Exclusive for burn files. Valid while the file and transfer remain available unless released.
+      schema: { $ref: '#/components/schemas/Token' }
+    DownloadBurn:
+      description: Present only on a protected download. Release and refresh if it differs from the listing.
+      schema: { type: string, enum: ['1'] }
     ContentLength:
       description: Response size in bytes, including zero for an empty Standard original.
       schema:
@@ -1102,6 +1501,7 @@ components:
         minimum: 0
       example: 1024
     TransferExpiresAt:
+      required: true
       description: Current UTC transfer deadline, independent of individual file deadlines.
       schema:
         type: string
@@ -1116,6 +1516,13 @@ components:
         enum: [nosniff]
 
   parameters:
+    UploadBurn:
+      name: X-Snap-Copy-Burn
+      in: header
+      description: Protect a sender-created upload before publication. Omit for Reverse Copy.
+      schema:
+        type: string
+        enum: ['1']
     ReceiveMode:
       name: mode
       in: query
@@ -1144,6 +1551,95 @@ components:
       type: string
       enum: [standard, secure]
 
+    RecoveryRequest:
+      type: object
+      required: [recoveryToken]
+      properties:
+        recoveryToken: { $ref: '#/components/schemas/Token' }
+      additionalProperties: false
+
+    RecoveryGrant:
+      type: object
+      required: [writeToken, receiptToken, recoveryToken]
+      properties:
+        writeToken: { $ref: '#/components/schemas/Token' }
+        receiptToken: { $ref: '#/components/schemas/Token' }
+        recoveryToken: { $ref: '#/components/schemas/Token' }
+      additionalProperties: false
+
+    SaveResult:
+      type: object
+      additionalProperties: false
+      required:
+        - burned
+      properties:
+        burned:
+          type: boolean
+
+    BurnPolicy:
+      type: object
+      required:
+        - fileUuids
+        - enabled
+      properties:
+        fileUuids:
+          type: array
+          items:
+            $ref: '#/components/schemas/FileUuid'
+          minItems: 1
+        enabled:
+          type: boolean
+      additionalProperties: false
+
+    DownloadReceipt:
+      type: object
+      additionalProperties: false
+      required: [uuid, savedAt, burned]
+      properties:
+        uuid:
+          $ref: '#/components/schemas/FileUuid'
+        savedAt:
+          type: string
+          format: date-time
+        burned:
+          type: boolean
+
+    SenderStatus:
+      type: object
+      additionalProperties: false
+      required: [expiresAt, files, receipts]
+      properties:
+        expiresAt:
+          type: string
+          format: date-time
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/FileResponse'
+        receipts:
+          type: array
+          items:
+            $ref: '#/components/schemas/DownloadReceipt'
+
+    SecureSenderStatus:
+      type: object
+      additionalProperties: false
+      required: [expiresAt, files, receipts]
+      properties:
+        expiresAt:
+          type: string
+          format: date-time
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/SecureFileResponse'
+        receipts:
+          type: array
+          items:
+            $ref: '#/components/schemas/DownloadReceipt'
+        manifest:
+          $ref: '#/components/schemas/SecureManifest'
+
     TicketScope:
       type: object
       additionalProperties: false
@@ -1151,7 +1647,7 @@ components:
       properties:
         kind:
           type: string
-          enum: [receive]
+          enum: [receive, receipt, transfer]
         mode:
           $ref: '#/components/schemas/ReceiveMode'
         id:
@@ -1252,8 +1748,9 @@ components:
 
     SecureFileResponse:
       type: object
-      required: [uuid, filename, size, expiresAt, thumbnailUrl, thumbnailLargeUrl]
+      required: [uuid, filename, burn, size, expiresAt, thumbnailUrl, thumbnailLargeUrl]
       properties:
+        burn: { type: boolean, description: Whether a confirmed download removes the server copy. }
         uuid:
           $ref: '#/components/schemas/FileUuid'
         filename:
@@ -1278,8 +1775,11 @@ components:
 
     SecureListFilesResponse:
       type: object
-      required: [files]
+      required: [files, receipts]
       properties:
+        receipts:
+          type: boolean
+          description: True for sender-created transfers and false for Reverse Copy.
         files:
           type: array
           description: Unexpired files. The configurable upload count defaults to 1,000 per transfer.
@@ -1347,11 +1847,13 @@ components:
       required:
         - uuid
         - filename
+        - burn
         - size
         - expiresAt
         - thumbnailUrl
         - thumbnailLargeUrl
       properties:
+        burn: { type: boolean, description: Whether a confirmed download removes the server copy. }
         uuid:
           $ref: '#/components/schemas/FileUuid'
         filename:
@@ -1386,7 +1888,11 @@ components:
       type: object
       required:
         - files
+        - receipts
       properties:
+        receipts:
+          type: boolean
+          description: True for sender-created transfers and false for Reverse Copy.
         files:
           type: array
           description: |
@@ -1427,6 +1933,100 @@ components:
             - TRANSFER_LIMIT_REACHED
 
   responses:
+    SenderStatus:
+      description: Current Standard files and confirmed downloads.
+      headers:
+        Transfer-Expires-At:
+          $ref: '#/components/headers/TransferExpiresAt'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Content-Type-Options:
+          $ref: '#/components/headers/NoSniff'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/SenderStatus'
+    SecureSenderStatus:
+      description: Current encrypted files, confirmed downloads and the manifest if published.
+      headers:
+        Transfer-Expires-At:
+          $ref: '#/components/headers/TransferExpiresAt'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Content-Type-Options:
+          $ref: '#/components/headers/NoSniff'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/SecureSenderStatus'
+    RecoveredTransfer:
+      description: New sender credentials. All three previous credentials have been revoked.
+      headers:
+        Transfer-Expires-At:
+          $ref: '#/components/headers/TransferExpiresAt'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Content-Type-Options:
+          $ref: '#/components/headers/NoSniff'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/RecoveryGrant'
+    BurnUpdated:
+      description: The selected files now have the requested burn setting.
+      headers:
+        Transfer-Expires-At:
+          $ref: '#/components/headers/TransferExpiresAt'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Content-Type-Options:
+          $ref: '#/components/headers/NoSniff'
+    ClaimReleased:
+      description: The unconfirmed claim was released. A new download needs a fresh claim.
+      headers:
+        Transfer-Expires-At:
+          $ref: '#/components/headers/TransferExpiresAt'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Content-Type-Options:
+          $ref: '#/components/headers/NoSniff'
+    DownloadConfirmed:
+      description: One receipt per file UUID. Retrying with the same claim returns the same result.
+      headers:
+        Transfer-Expires-At:
+          $ref: '#/components/headers/TransferExpiresAt'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        X-Content-Type-Options:
+          $ref: '#/components/headers/NoSniff'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/SaveResult'
+    InvalidDeliveryCredential:
+      description: Missing or invalid credential for this operation. Recovery also returns 401 for missing or expired transfers.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    BurnTooLarge:
+      description: The burn policy exceeds 64 KiB.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    DeliveryConflict:
+      description: Stale or busy file selection, previously receipted file, unavailable claim or incomplete stream.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    ClaimLimit:
+      description: One exclusive or eight ordinary downloads are already pending for this file.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
     EventTicket:
       description: Single-use ticket valid for up to 30 seconds. Send only inside a subscribe frame.
       headers:
@@ -1452,7 +2052,7 @@ components:
           schema:
             $ref: '#/components/schemas/ApiError'
     TransportDenied:
-      description: Reverse Copy and ticket requests require HTTPS outside local development.
+      description: HTTPS is required outside local development.
       content:
         application/json:
           schema:
@@ -1537,7 +2137,7 @@ components:
         X-Content-Type-Options:
           $ref: '#/components/headers/NoSniff'
     CreatedTransfer:
-      description: Transfer created. Save the writeToken in sender memory only.
+      description: Transfer created. Keep all three credentials private to the sender.
       headers:
         Transfer-Expires-At:
           $ref: '#/components/headers/TransferExpiresAt'
@@ -1549,7 +2149,7 @@ components:
         application/json:
           schema:
             type: object
-            required: [expiresAt, writeToken]
+            required: [expiresAt, writeToken, receiptToken, recoveryToken]
             additionalProperties: false
             properties:
               expiresAt:
@@ -1558,6 +2158,8 @@ components:
                 description: Initial sender deadline in UTC. Only successful sender operations can extend it.
               writeToken:
                 $ref: '#/components/schemas/Token'
+              receiptToken: { $ref: '#/components/schemas/Token' }
+              recoveryToken: { $ref: '#/components/schemas/Token' }
     InvalidStatusRequest:
       description: Invalid UUID or nonempty request body.
     StatusCheckFailed:
@@ -1589,7 +2191,7 @@ components:
           schema:
             $ref: '#/components/schemas/ApiError'
     InvalidTransferRequest:
-      description: Invalid transfer ID, filename or request body.
+      description: Invalid transfer ID, file UUID, filename, burn header or request body.
       content:
         application/json:
           schema:

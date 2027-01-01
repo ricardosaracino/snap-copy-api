@@ -2,15 +2,61 @@
 
 ## Unreleased
 
+### Improved
+
+- Apply individual burn changes directly and validate batches in one indexed query. Update only changed files. Read sender status and receipt data together.
+- Share cleanup for replaced and consumed files. Reuse the previous row ID during replacement and return consumed sizes from the receipt transaction.
+
+### Fixed
+
+- Release a download claim when an authenticated read fails before streaming. Keep confirmed claims replayable and avoid duplicate notifications on retries.
+- Respect long and renewed WebSocket deadlines and end subscriptions when a transfer is revoked, even if disk cleanup needs a retry.
+
+### Security
+
+- Require HTTPS for all transfer writes and credentialed reads outside local development. Forward the original HTTPS scheme from the loopback proxy. Plain HTTP requests to protected routes return `403`.
+
+### Technical Changes
+
+- Give every delivery operation a unique OpenAPI ID and document mode-specific sender snapshots, credentials, limits and response headers.
+- Consolidate file ID rejection tests, expand delivery and event coverage, and refresh the [Standard](README.md#try-a-standard-transfer) and [Reverse Copy](README.md#receive-events) examples and screenshots.
+
+## [2.2.0] - Draft
+
 ### Added
 
-- Document [sender recovery](handoffs/sender-recovery.md), per-file receipts and burn after a confirmed save.
+- Restore full sender access in Standard and Secure Copy until transfer expiry. Redeem a random 32-byte token to rotate the write, receipt and recovery tokens together without extending retention.
+- Record client-confirmed downloads by file UUID and publish private receipt and public listing revisions through single-use WebSocket tickets.
+- Support per-file burn with exclusive claims. Commit the receipt and revoke original and preview access together before retryable disk cleanup.
+
+### Security
+
+- Use the existing `ws` 8.23.4 dependency for the NestJS WebSocket adapter and remove its older nested copy.
+
+### Breaking Changes
+
+- Issue the claim token on the original download GET and require `burn` on every file response. Keep each claim valid while the file and transfer remain available. Send `X-Snap-Copy-Burn: 1` only for protected files.
+- Require the same creation response for both sender routes. Return `writeToken`, `receiptToken` and `recoveryToken` on creation and redemption, accept only `recoveryToken` on the recovery POST, include `receipts` on every file listing and require the subscription kind on event tickets. Use the current contract across all clients.
+- Start with empty upload directories and a fresh SQLite database. Use the Git-ignored `./database/snapcopy.db` locally. Set `DATABASE_PATH` to an external absolute path in production. Build the API and run `npm run db:init` once. Schema 4 adds claims, receipts and delivery settings and requires a clean installation with no import from earlier databases or filesystem metadata.
+
+### Technical Changes
+
+- Clarify Git permissions and track each handoff in the [status index](handoffs/README.md).
+- Align README navigation and privacy formatting. Add [agent instructions](AGENTS.md#start-here) for API contracts, storage and receive events.
+- Update the API version to 2.2.0 in the npm package, lockfile and OpenAPI contract.
+
+## [2.1.2] - Draft
+
+This section covers changes since API 2.0.0 through 2.1.2.
+
+### Added
+
 - Store write token digests, Reverse Copy identifiers, [Secure manifests](handoffs/secure-manifest.md), filenames, file UUIDs, original and preview sizes, and independent access and file deadlines in [SQLite WAL](handoffs/sqlite-wal.md). Keep Secure names encrypted.
 - Add Reverse Copy for Standard and Secure transfers. Create a transfer with `POST /receive`, use its write token for QR uploads and stop writes without removing published files. Limit write access to ten minutes or the configured retention period, whichever is shorter.
 - Issue single-use tickets for live transfer updates over a shared WebSocket. Forward WebSocket upgrades to `/events` and configure allowed origins before enabling the feature.
 - Document proposed API features and their acceptance tests in the [implementation handoffs](handoffs/README.md).
 - Expose the active file, file count, transfer size and retention settings at `GET /environment` for both sharing modes. Return only public values and disable caching.
-- Include error codes for long filenames, size, file count and storage rejections, busy uploads and active transfer limits. Preserve the HTTP statuses used by existing clients.
+- Include error codes for long filenames, size, file count and storage rejections, busy uploads and active transfer limits.
 
 ### Improved
 
@@ -48,8 +94,6 @@
 
 ### Technical Changes
 
-- Clarify Git permissions and track each handoff in the [status index](handoffs/README.md).
-- Align README navigation and privacy formatting. Add [agent instructions](AGENTS.md#start-here) for API contracts, storage and receive events.
 - Keep only originals, previews and temporary uploads on disk in the upload roots. Assign each file revision a fresh UUID for the original and its preview directory. Commit file and manifest changes together with the sender renewal.
 - Enforce one current file per exact stored name in each transfer. Reserve UUID paths before writing and retry collisions without overwriting other files. Recheck the row ID, file UUID and deadline before expiry cleanup.
 - Share one replaceable NestJS transfer and file metadata provider across modes. Run Node's SQLite connection on a worker thread with a bounded queue and return HTTP `503` when metadata is unavailable.

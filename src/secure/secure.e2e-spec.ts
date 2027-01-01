@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import request from 'supertest';
 import { closeTestApp, createTransferTestApp } from '../../test/create-test-app.js';
 import { storedAccess, withDatabase } from '../../test/database.js';
-import { missingFileUuid, uuidV4 } from '../../test/groups.js';
+import { createSender, missingFileUuid, uuidV4 } from '../../test/groups.js';
 import { manifestFixture } from '../../test/manifest.js';
 import { filePart, openUpload } from '../../test/multipart.js';
 import { createTestDirectory } from '../../test/temp-directory.js';
@@ -53,13 +53,8 @@ describe('Secure Transfer HTTP contract', () => {
   });
 
   async function create(id = uuid) {
-    const response = await request(server).put('/secure/transfer/' + id)
-      .expect(201).expect('Cache-Control', 'no-store');
-    expect(response.body).toEqual({
-      expiresAt: expect.any(String),
-      writeToken: expect.stringMatching(/^[\w-]{43}$/),
-    });
-    return 'Bearer ' + response.body.writeToken;
+    const { writeToken } = await createSender(server, '/secure/transfer/' + id);
+    return 'Bearer ' + writeToken;
   }
 
   function publish(auth: string, details: object = manifestFixture) {
@@ -187,7 +182,7 @@ describe('Secure Transfer HTTP contract', () => {
     expect(details.type).toBe('application/json');
     expect(details.body).toEqual(manifestFixture);
     expect(Number.isFinite(Date.parse(details.headers['transfer-expires-at']))).toBe(true);
-    await request(server).get(listing).expect(200, { files: [] });
+    await request(server).get(listing).expect(200, { receipts: true, files: [] });
     const saved = await post(auth, original).attach('thumbnail', preview, filename).expect(200);
     expect((await readdir(secure)).sort()).toEqual(['.incoming', '.thumbs', folder].sort());
     const id = saved.body.uuid;
@@ -202,10 +197,11 @@ describe('Secure Transfer HTTP contract', () => {
     const expiresAt = saved.body.expiresAt;
     expect(Date.parse(expiresAt)).toBeGreaterThan(Date.now());
     expect(saved.body).toEqual({
-      uuid: id, filename, size: 41, expiresAt,
+      uuid: id, filename, burn: false, size: 41, expiresAt,
       thumbnailUrl: thumbnail, thumbnailLargeUrl: null,
     });
     await request(server).get(listing).expect('Cache-Control', 'no-store').expect(200, {
+      receipts: true,
       files: [saved.body],
     });
     for (const [url, bytes] of [[download, original], [thumbnail, preview]] as const) {
@@ -219,7 +215,7 @@ describe('Secure Transfer HTTP contract', () => {
     await request(server).delete(upload + '/' + id).set('Authorization', auth).expect(204);
     await request(server).get(download).expect(404);
     await request(server).get(thumbnail).expect(404);
-    await request(server).get(listing).expect(200, { files: [] });
+    await request(server).get(listing).expect(200, { receipts: true, files: [] });
     expect((await storedAccess(app, uuid, 'secure')).manifestJson).toBe(JSON.stringify(manifestFixture));
     expect(await readdir(layout.thumbs)).toEqual([]);
     await request(server).delete('/secure/' + uuid).set('Authorization', auth).expect(404);
@@ -270,7 +266,7 @@ describe('Secure Transfer HTTP contract', () => {
     await request(server).post('/upload/' + uuid).set('Authorization', auth)
       .attach('file', Buffer.from('plain'), 'sample').expect(401);
     const saved = await post(auth).expect(200);
-    await request(server).get('/download/' + uuid).expect(200, { files: [] });
+    await request(server).get('/download/' + uuid).expect(200, { receipts: true, files: [] });
     await request(server).post('/upload/' + uuid).set('Authorization', standardAuth)
       .attach('file', Buffer.from('plain'), 'sample').expect(200);
     const results = await request(server).get(listing).expect(200);
@@ -353,7 +349,7 @@ describe('Secure Transfer HTTP contract', () => {
     expect(bytes.equals(response.body)).toBe(true);
     await request(server).delete(upload + '/' + saved.body.uuid).set('Authorization', auth).expect(204);
     expect(await readdir(paths(secure, uuid).staging)).toEqual([]);
-    await request(server).get(listing).expect(200, { files: [] });
+    await request(server).get(listing).expect(200, { receipts: true, files: [] });
   });
 
   it('enforces expiry before the sweep including after restart', async () => {
@@ -391,6 +387,6 @@ describe('Secure Transfer HTTP contract', () => {
       client.destroy();
     }
     await vi.waitFor(async () => expect(await readdir(layout.staging)).toEqual([]));
-    await request(server).get(listing).expect(200, { files: [] });
+    await request(server).get(listing).expect(200, { receipts: true, files: [] });
   });
 });

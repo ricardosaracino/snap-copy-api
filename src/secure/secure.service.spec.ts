@@ -94,7 +94,7 @@ describe('Secure Transfer storage', () => {
     expect(transfer.expiresAt).toBe(deadline);
     expect(await readdir(transfer.staging)).toEqual([]);
     expect(storage.budget.used).toBe(used);
-    expect(await manager.reader.listFiles(uuid)).toEqual([]);
+    expect((await manager.reader.listing(uuid)).files).toEqual([]);
   });
 
   it('preserves unexpected errors when moving a staged upload', async () => {
@@ -121,7 +121,7 @@ describe('Secure Transfer storage', () => {
   it('checks only the supported preview for each listed Secure file', async () => {
     await saveWithPreview();
     vi.mocked(lstat).mockClear();
-    const [entry] = await manager.reader.listFiles(uuid);
+    const [entry] = (await manager.reader.listing(uuid)).files;
     expect(entry.thumbnailUrl).toBe('/secure/thumbnail/' + uuid + '/' + entry.uuid);
     expect(entry.thumbnailLargeUrl).toBeNull();
     expect(lstat).not.toHaveBeenCalledWith(expect.stringContaining('thumbnail-large.webp'));
@@ -234,7 +234,7 @@ describe('Secure Transfer storage', () => {
     const writing = upload(source);
     source.write('partial');
     await once(source, 'resume');
-    expect(await manager.reader.listFiles(uuid)).toEqual([]);
+    expect((await manager.reader.listing(uuid)).files).toEqual([]);
     source.destroy(error ? new Error('connection lost') : undefined);
     await expect(writing).rejects.toMatchObject({ status: 400 });
     expect(storage.budget.used).toBe(manifestBytes);
@@ -330,7 +330,7 @@ describe('Secure Transfer storage', () => {
     vi.mocked(rm).mockRejectedValueOnce(error);
     await expect(manager.delete(uuid, authorization)).rejects.toBe(error);
     expect(storage.budget.used).toBe(manifestBytes + 100);
-    await expect(manager.reader.listFiles(uuid)).rejects.toMatchObject({ status: 404 });
+    await expect(manager.reader.listing(uuid)).rejects.toMatchObject({ status: 404 });
     await expect(service.manifest(uuid)).rejects.toMatchObject({ status: 404 });
     await manager.cleanup();
     await manager.cleanup();
@@ -374,7 +374,7 @@ describe('Secure Transfer storage', () => {
 
     expect(await readdir(transfer.directory)).toEqual([saved.uuid]);
     expect(await service.manifest(uuid)).toEqual(manifestFixture);
-    expect(await manager.reader.listFiles(uuid)).toEqual([saved]);
+    expect((await manager.reader.listing(uuid)).files).toEqual([saved]);
     await expect(manager.reader.download(uuid, old)).rejects.toMatchObject({ status: 404 });
     await expect(readdir(folder)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(storage.transfers.get(uuid)?.count).toBe(1);
@@ -416,7 +416,7 @@ describe('Secure Transfer storage', () => {
     expect((await readdir(root)).sort()).toEqual([basename(transfer.directory), 'unregistered', '.thumbs'].sort());
     expect(await readdir(dirname(abandoned))).toEqual([]);
     expect(saved.thumbnailUrl).toEqual(expect.any(String));
-    expect(await manager.reader.listFiles(uuid)).toEqual([saved]);
+    expect((await manager.reader.listing(uuid)).files).toEqual([saved]);
     expect(transfer.count).toBe(1);
     expect(storage.budget.used).toBe(manifestBytes + 100);
     await saveWithPreview();
@@ -507,7 +507,7 @@ describe('Secure Transfer storage', () => {
     await once(retry, 'resume');
     await manager.delete(uuid, authorization, saved.uuid);
     await writing;
-    expect(await manager.reader.listFiles(uuid)).toEqual([]);
+    expect((await manager.reader.listing(uuid)).files).toEqual([]);
     expect(storage.budget.used).toBe(manifestBytes);
   });
 
@@ -544,7 +544,7 @@ describe('Secure Transfer storage', () => {
       db.exec('PRAGMA ignore_check_constraints = ON');
       db.prepare('UPDATE transfers SET token_digest = ? WHERE uuid = ?').run(data, uuid);
     });
-    await expect(manager.reader.listFiles(uuid)).rejects.toMatchObject({ status: 404, message: 'Not Found' });
+    await expect(manager.reader.listing(uuid)).rejects.toMatchObject({ status: 404, message: 'Not Found' });
   });
 
   it('rejects hard links, corrupt credentials and a substituted storage parent', async () => {

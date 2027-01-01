@@ -51,7 +51,7 @@ For a new brief, use `handoffs/<topic>.md`. Record the goal, owning component, c
 ## Storage changes
 
 - Always assume a clean installation. Transfer data is short-lived and disposable.
-  Skip backups, migrations, legacy readers and data conversion unless explicitly requested.
+  Skip backups and migrations unless explicitly requested. Never add legacy readers.
 - A request to reset or reinstall local storage covers the database and all transfer files.
   Stop the API and verify the configured local paths. Empty both Standard and Secure upload
   directories, including thumbnails and temporary uploads. Remove the SQLite database, its
@@ -60,6 +60,16 @@ For a new brief, use `handoffs/<topic>.md`. Record the goal, owning component, c
   `transfers` and `files` tables and empty upload directories before accepting new uploads.
   Restart the API and check `GET /environment`. Never change the schema version by hand.
 - Preserve recovery on ordinary restarts. Never automatically wipe data on API startup.
+
+## API compatibility
+
+- Never support backward compatibility. Keep one current contract across Standard and Secure Copy.
+- When a contract changes, remove superseded headers, fields, routes, feature negotiation and
+  fallback behavior. Update the implementation, tests, examples and handoffs together.
+- Validate required fields at contract boundaries. Reject incomplete requests and responses.
+  Keep distinct workflows such as Reverse Copy explicit. Never infer them from missing data.
+- Report required changes for clients outside the authorized scope. Do not add temporary support
+  for outdated clients, API versions or storage formats.
 
 ## Standard and Secure transfers
 

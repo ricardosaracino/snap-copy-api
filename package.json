@@ -1,6 +1,6 @@
 {
   "name": "snap-copy-api",
-  "version": "2.1.2",
+  "version": "2.2.0",
   "description": "Temporary file sharing, image and video previews, and support email for Snap Copy.",
   "private": true,
   "license": "MIT",
@@ -51,6 +51,9 @@
     "@nestjs/mau": {
       "inquirer@8.2.6": "8.2.7",
       "undici@6.20.1": "6.29.2"
+    },
+    "@nestjs/platform-ws": {
+      "ws@8.23.0": "$ws"
     }
   },
   "devDependencies": {

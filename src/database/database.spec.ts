@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createTestDirectory, removeTestDirectory } from '../../test/temp-directory.js';
 import { createGrant, renewal } from '../common/transfer-access.js';
+import { issueDelivery } from '../transfer/delivery.js';
 import { Connection } from './connection.js';
 import { databaseFiles, databasePath } from './database-path.js';
 
@@ -50,7 +51,7 @@ describe('SQLite installation and startup', () => {
     await expect(worker.open(config, true)).rejects.toThrow('already used');
     await expect(ready).resolves.toEqual(result);
     reader = new DatabaseSync(path, { readOnly: true });
-    expect(result).toEqual({ engine: process.versions['sqlite'], schema: 3 });
+    expect(result).toEqual({ engine: process.versions['sqlite'], schema: 4 });
     expect(reader.prepare('PRAGMA journal_mode').get()).toMatchObject({ journal_mode: 'wal' });
     expect(reader.prepare('PRAGMA integrity_check').get()).toMatchObject({ integrity_check: 'ok' });
     expect(reader.prepare('SELECT identity FROM installation').get()).toMatchObject({
@@ -62,7 +63,7 @@ describe('SQLite installation and startup', () => {
     await expect(worker.send({ kind: 'clear', mode: 'standard', uuid: randomUUID() })).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 
-  it.each([2, 42])('rejects missing state, mismatched identity and schema %i without resetting storage', async version => {
+  it.each([2, 3, 42])('rejects missing state, mismatched identity and schema %i without resetting storage', async version => {
     await expect(connection().open(config)).rejects.toThrow('missing');
     await install();
     const identity = await readFile(path + '.identity');
@@ -141,7 +142,8 @@ describe('SQLite installation and startup', () => {
     const record = {
       digest: createGrant().digest, createdAt, expiresAt: createdAt + 1000, manifestJson: null, receiveId: undefined,
     };
-    await worker.send({ kind: 'create', mode, uuid, record });
+    const { access } = issueDelivery();
+    await worker.send({ kind: 'create', mode, uuid, record: { ...record, delivery: access } });
     reader = new DatabaseSync(path);
     reader.exec('BEGIN IMMEDIATE');
     const change = renewal({ ...record, uuid }, 60_000, record.expiresAt - 20);

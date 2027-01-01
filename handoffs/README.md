@@ -2,44 +2,47 @@
 
 [Lifecycle and status definitions](../AGENTS.md#handoff-lifecycle)
 
-Status describes the linked scope on `main`. Confirm deployment or store availability separately.
+Status describes this checkout. Delivery features are unreleased. Confirm deployment separately.
 
-The API implements the shared write token, receive tickets and file UUIDs. Independent grants, broader subscriptions and versioned gallery snapshots remain proposed.
+The API supports shared write tokens, rotating sender credentials, download receipts and per-file burn. Versioned gallery snapshots remain proposed.
 
 [Shared proposal](https://github.com/ricardosaracino/snap-copy-proposal) · [Roadmap](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/ROADMAP.md) · [All projects](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/handoffs/README.md) · [Acceptance tests](https://github.com/ricardosaracino/snap-copy-proposal/blob/main/TESTING.md)
 
 ## Current API
 
 The [API reference](../README.md#api-reference) and [OpenAPI contract](../openapi.yaml) describe
-the running service. The documents below explain how the API publishes files and recovers
-storage. Deploy the file UUID contract with compatible Web, Android and Windows clients.
+the implementation in this checkout. The documents below explain how the API publishes files and recovers
+storage. Deploy the current contract across the API, Web, Android and Windows together.
 
-| Handoff                               | Status      | Outcome                                                                                      | Test |
-| ------------------------------------- | ----------- | -------------------------------------------------------------------------------------------- | ---- |
-| [File UUIDs](file-uuids.md)           | Implemented | Identify each upload by one UUID in both modes and protect replacements from stale requests. | DB   |
-| [SQLite WAL](sqlite-wal.md)           | Implemented | Use file UUIDs for storage and requests. Persist access and expiry.                          | DB   |
-| [Secure manifest](secure-manifest.md) | Implemented | Store the client-supplied manifest on the Secure transfer row.                               | DB   |
+| Handoff                                       | Status      | Outcome                                                                                      | Test |
+| --------------------------------------------- | ----------- | -------------------------------------------------------------------------------------------- | ---- |
+| [File UUIDs](file-uuids.md)                   | Implemented | Identify each upload by one UUID in both modes and protect replacements from stale requests. | DB   |
+| [SQLite WAL](sqlite-wal.md)                   | Implemented | Commit file changes, sender access, claims and receipts in SQLite.                           | DB   |
+| [Secure manifest](secure-manifest.md)         | Implemented | Store the client-supplied manifest on the Secure transfer row.                               | DB   |
+| [Sender recovery](sender-recovery.md)         | Implemented | Rotate all three sender tokens to restore file management.                                   | RCV  |
+| [Transfer receipts](transfer-receipts.md)     | Implemented | Issue a claim on GET and record one receipt per file UUID across retries.                    | TR   |
+| [Burn after download](burn-after-download.md) | Implemented | Edit eligible files atomically and revoke protected files on confirmation.                   | BA   |
 
 ## Proposed extensions
 
 [Reverse Copy](../README.md#reverse-copy) currently uses one shared write token. The
-[WebSocket gateway](../README.md#receive-events) accepts single-use tickets for receive events.
-Separate grants, receiver approval and subscriptions for other resources remain proposals.
-Paste, Lens, metadata removal, Android Share and Chrome inputs can use Standard uploads.
+[WebSocket gateway](../README.md#receive-events) accepts single-use tickets for receive, listing and receipt events.
+Receiver approval and subscriptions for other resources remain proposals.
 
-| Handoff                                       | Status  | Outcome                                                                  | Test |
-| --------------------------------------------- | ------- | ------------------------------------------------------------------------ | ---- |
-| [Shared WebSockets](websockets.md)            | Partial | Push reliable invalidations to all clients through one NestJS gateway.   | WS   |
-| [Reverse Copy](reverse-copy.md)               | Partial | Reserve a waiting receiver without handing it the sender grant.          | RC   |
-| [Live gallery](live-gallery.md)               | Partial | Give every published file a stable revision for live reconciliation.     | LG   |
-| [Sender recovery](sender-recovery.md)         | Planned | Recover private sender status with a one-time code.                      | RCV  |
-| [Transfer receipts](transfer-receipts.md)     | Planned | Record opt-in delivery evidence without identifying a recipient.         | TR   |
-| [Burn after download](burn-after-download.md) | Planned | Make a consumed revision inaccessible before acknowledging deletion.     | BA   |
-| [Snap Copy Live](snap-copy-live.md)           | Planned | Manage approved temporary membership separately from transfer ownership. | PL   |
-| [Snap Request](snap-request.md)               | Planned | Accept append-only contributions while keeping the collection private.   | SR   |
+| Handoff                             | Status  | Outcome                                                                  | Test |
+| ----------------------------------- | ------- | ------------------------------------------------------------------------ | ---- |
+| [Shared WebSockets](websockets.md)  | Partial | Receive, listing and receipt events work. Other scopes are proposed.     | WS   |
+| [Reverse Copy](reverse-copy.md)     | Partial | Shared writer access works. Separate approval is proposed.               | RC   |
+| [Live gallery](live-gallery.md)     | Partial | File UUIDs and events work. Listings have no snapshot revision.          | LG   |
+| [Snap Copy Live](snap-copy-live.md) | Planned | Manage approved temporary membership separately from transfer ownership. | PL   |
+| [Snap Request](snap-request.md)     | Planned | Accept append-only contributions while keeping the collection private.   | SR   |
 
 ## Verification
 
-Keep OpenAPI examples, error codes, validation and the wire fixtures synchronized. Add unit and end-to-end coverage, then run `npm run check` against disposable storage.
+Run `npm run check` against disposable storage. The [contract tests](../src/transfer/transfer-routes.spec.ts)
+compare controller routes, unique operation IDs and response schemas. The
+[delivery](../src/transfer/delivery.e2e-spec.ts) and [WebSocket](../src/events/events.e2e-spec.ts)
+suites cover both modes and the [local traces](../README.md#try-a-standard-transfer) show the
+HTTP and event sequences. The test codes above refer to the separate cross-client acceptance tests.
 
 Follow the [project instructions](../AGENTS.md). Update privacy text and release notes when behaviour changes. Keep planned work out of store announcements.

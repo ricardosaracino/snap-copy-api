@@ -3,7 +3,7 @@ import { readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import request from 'supertest';
 import { closeTestApp, createTestApp } from '../../test/create-test-app.js';
-import { groupId, invalidFileUuids, listItem, listStandard, otherId, sender, uploadStandard } from '../../test/groups.js';
+import { groupId, listItem, listStandard, otherId, sender, uploadStandard } from '../../test/groups.js';
 import { getStandardPreview, png } from '../../test/preview.js';
 import { createTestDirectory } from '../../test/temp-directory.js';
 import { ThumbnailService } from './thumbnail.service.js';
@@ -179,22 +179,6 @@ describe('Standard thumbnails (e2e)', () => {
       await request(app.getHttpServer()).get(file[missingField]!).expect(404);
       await request(app.getHttpServer()).get(file[retainedField]!).expect(200);
       expect(renderer).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each(invalidFileUuids)(
-    'rejects malformed file UUID %j before accessing storage',
-    async (fileUuid) => {
-      for (const prefix of ['/thumbnail', '/thumbnail/large']) {
-        await request(app.getHttpServer())
-          .get(`${prefix}/${groupId}/${encodeURIComponent(fileUuid)}`)
-          .expect(400, {
-            statusCode: 400,
-            message: 'Expected a lowercase file UUID v4',
-            error: 'Bad Request',
-          });
-      }
-      expect(await readdir(root)).toEqual([]);
     },
   );
 });

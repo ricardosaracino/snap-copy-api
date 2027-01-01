@@ -18,9 +18,10 @@ import { SecureController } from '../secure/secure.controller.js';
 import { StandardController } from '../standard/standard.controller.js';
 import { EnvironmentController } from './environment.controller.js';
 import { ReceiveController } from './receive.controller.js';
-import { transferMode } from './transfer-routes.js';
+import { eventKind, transferMode } from './transfer-routes.js';
 
 interface Operation {
+  operationId: string;
   responses: Record<string, unknown>;
   security?: Record<string, string[]>[];
 }
@@ -73,12 +74,16 @@ describe('API route contracts', () => {
   it('uses the same transfer modes and JSON errors for receive and ticket requests', () => {
     expect(spec.components.schemas).toMatchObject({
       ReceiveMode: { enum: transferMode.options },
-      TicketScope: { properties: { mode: { $ref: '#/components/schemas/ReceiveMode' } } },
+      TicketScope: { properties: { kind: { enum: eventKind.options }, mode: { $ref: '#/components/schemas/ReceiveMode' } } },
     });
     for (const operation of [
       spec.paths['/receive']['post'],
       spec.paths['/event-tickets']['post'],
       spec.paths['/secure/manifest/{uuid}']['put'],
+      ...['', '/secure'].flatMap(prefix => [
+        spec.paths[prefix + '/transfer/{uuid}/recover']['post'],
+        spec.paths[prefix + '/transfer/{uuid}/burn']['put'],
+      ]),
     ]) {
       expect(Object.keys(operation.responses)).toEqual(expect.arrayContaining(['400', '413', '415']));
       expect(operation.responses['415']).toEqual({ $ref: '#/components/responses/JsonRequired' });
@@ -86,7 +91,7 @@ describe('API route contracts', () => {
   });
 
   it('exposes the same operations except for large previews and manifests', () => {
-    expect(shared).toHaveLength(8);
+    expect(shared).toHaveLength(13);
     expect(secure).toEqual([
       ...shared.map(route => route.replace(' /', ' /secure/')),
       'get /secure/manifest/{uuid}',
@@ -95,11 +100,20 @@ describe('API route contracts', () => {
   });
 
   it('documents every API route exactly once', () => {
-    const routes = Object.entries(spec.paths).flatMap(([path, operations]) =>
-      Object.keys(operations)
-        .filter(method => method !== 'parameters')
-        .map(method => method + ' ' + path),
-    );
+    const ids = new Set<string>();
+    const routes: string[] = [];
+    for (const [path, operations] of Object.entries(spec.paths)) {
+      for (const [method, operation] of Object.entries(operations)) {
+        if (method === 'parameters') {
+          continue;
+        }
+        const name = method + ' ' + path;
+        expect(operation.operationId, name).toMatch(/^[a-z][a-zA-Z0-9]+$/);
+        expect(ids.has(operation.operationId), name).toBe(false);
+        ids.add(operation.operationId);
+        routes.push(name);
+      }
+    }
     expect([
       ...standard,
       ...secure,
@@ -129,13 +143,80 @@ describe('API route contracts', () => {
       schemas: {
         [file]: {
           required: expect.arrayContaining([
-            'uuid', 'filename', 'size', 'expiresAt', 'thumbnailUrl', 'thumbnailLargeUrl',
+            'uuid', 'filename', 'burn', 'size', 'expiresAt', 'thumbnailUrl', 'thumbnailLargeUrl',
           ]),
-          properties: { uuid: id },
+          properties: { uuid: id, burn: { type: 'boolean' } },
         },
         [listing]: {
-          required: ['files'],
-          properties: { files: { type: 'array', items: ref(file) } },
+          required: ['files', 'receipts'],
+          properties: { files: { type: 'array', items: ref(file) }, receipts: { type: 'boolean' } },
+        },
+      },
+    });
+  });
+
+  it.each(['', '/secure'])('documents sender-specific files and delivery headers for %s', prefix => {
+    const route = prefix + '/transfer/{uuid}';
+    const snapshot = prefix ? 'SecureSenderStatus' : 'SenderStatus';
+    const schema = prefix ? 'SecureFileResponse' : 'FileResponse';
+    expect(spec.paths[route + '/status']['get'].responses['200']).toEqual({
+      $ref: '#/components/responses/' + snapshot,
+    });
+    expect(spec.components.schemas).toMatchObject({
+      [snapshot]: {
+        required: ['expiresAt', 'files', 'receipts'],
+        properties: {
+          files: { items: { $ref: '#/components/schemas/' + schema } },
+          receipts: { items: { $ref: '#/components/schemas/DownloadReceipt' } },
+        },
+      },
+    });
+    expect(spec.components).toMatchObject({
+      parameters: { UploadBurn: { name: 'X-Snap-Copy-Burn', in: 'header', schema: { enum: ['1'] } } },
+      securitySchemes: { DeliveryClaim: { name: 'X-Snap-Copy-Claim', in: 'header' } },
+    });
+    expect(spec.paths[prefix + '/upload/{uuid}']['post']).toMatchObject({
+      parameters: expect.arrayContaining([{ $ref: '#/components/parameters/UploadBurn' }]),
+    });
+  });
+
+  it('issues claims on the original GET and accepts only release on the claim path', () => {
+    for (const prefix of ['', '/secure']) {
+      const path = prefix + '/download/{uuid}/{fileUuid}';
+      const get = spec.paths[path]['get'];
+      expect(get).toMatchObject({
+        parameters: [{ $ref: '#/components/parameters/Uuid' }, { $ref: '#/components/parameters/FileUuid' }],
+        responses: {
+          '200': {
+            headers: {
+              'X-Snap-Copy-Claim': { $ref: '#/components/headers/DownloadClaim' },
+              'X-Snap-Copy-Burn': { $ref: '#/components/headers/DownloadBurn' },
+            },
+          },
+        },
+      });
+      const claim = spec.paths[prefix + '/transfer/{uuid}/claim/{fileUuid}'];
+      expect(claim).toHaveProperty('delete');
+      expect(claim).not.toHaveProperty('post');
+    }
+  });
+
+  it('requires the complete sender grant for both creation routes', () => {
+    for (const path of ['/transfer/{uuid}', '/secure/transfer/{uuid}']) {
+      const create = spec.paths[path]['put'];
+      expect(create.responses['201']).toEqual({ $ref: '#/components/responses/CreatedTransfer' });
+      expect(create).toMatchObject({ parameters: [{ $ref: '#/components/parameters/Uuid' }] });
+    }
+    expect(spec.components).toMatchObject({
+      headers: { TransferExpiresAt: { required: true } },
+      responses: {
+        CreatedTransfer: {
+          headers: { 'Transfer-Expires-At': { $ref: '#/components/headers/TransferExpiresAt' } },
+          content: {
+            'application/json': {
+              schema: { required: ['expiresAt', 'writeToken', 'receiptToken', 'recoveryToken'] },
+            },
+          },
         },
       },
     });
@@ -164,5 +245,6 @@ describe('API route contracts', () => {
     const encrypted = spec.paths['/secure' + path][method];
     expect(Object.keys(encrypted.responses).sort()).toEqual(Object.keys(plain.responses).sort());
     expect(encrypted.security ?? spec.security).toEqual(plain.security ?? spec.security);
+    expect(plain.responses['403']).toEqual({ $ref: '#/components/responses/TransportDenied' });
   });
 });

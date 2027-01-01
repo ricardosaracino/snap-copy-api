@@ -12,7 +12,10 @@ Related handoffs — [Shared WebSockets](websockets.md)
 
 ## Integration points
 
-Build a receive service beside `TransferService`. Reuse `TransferManager.create` and its storage limits after acceptance. Preserve the existing empty-body PUT contract.
+The [receive service](../src/transfer/receive.service.ts) creates transfers through
+`TransferManager.create`. [HTTP tests](../src/transfer/receive.e2e-spec.ts) verify shared
+writer access, fixed expiry, stop and claim-free downloads. [Event tests](../src/events/events.e2e-spec.ts)
+cover single-use tickets and closure. The following approval steps remain proposed.
 
 ## Implementation
 

@@ -7,12 +7,13 @@ import type { FileResponse } from './file.dto.js';
 import { previewUrls, type ThumbnailUrls } from './preview-paths.js';
 import { displayFilename } from './storage-name.js';
 
-type StoredFile = Pick<FileRecord, 'uuid' | 'filename' | 'size' | 'expiresAt'>;
+type StoredFile = Pick<FileRecord, 'uuid' | 'burn' | 'filename' | 'size' | 'expiresAt'>;
 
 export function fileResponse(file: StoredFile, preview?: ThumbnailUrls): FileResponse {
 
   return {
     uuid: file.uuid,
+    burn: file.burn,
     filename: displayFilename(file.filename),
     size: file.size,
     expiresAt: new Date(file.expiresAt).toISOString(),

@@ -1,8 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { Subject } from 'rxjs';
+import { merge, Subject } from 'rxjs';
 import type { TransferMode } from './transfer-routes.js';
-import { canRemoveTransfer, type ReceiveAccess, type Transfer } from './transfer-storage.js';
+import {
+  canRemoveTransfer,
+  type EventAccess,
+  type ReceiveAccess,
+  type Transfer,
+} from './transfer-storage.js';
 import { TransferService } from './transfer.service.js';
 
 const RECEIVE_LIFETIME = 10 * 60_000;
@@ -23,11 +28,19 @@ function timing(access: ReceiveAccess) {
 @Injectable()
 export class ReceiveService {
 
-  readonly changes = new Subject<string>();
+  private readonly receiveChanges = new Subject<string>();
+
+  readonly changes;
 
   private readonly epoch = randomUUID();
 
   constructor(private readonly transfers: TransferService) {
+
+    this.changes = merge(
+      this.receiveChanges,
+      transfers.standard.delivery.changes,
+      transfers.secure.delivery.changes,
+    );
   }
 
   async create(mode: TransferMode) {
@@ -40,6 +53,7 @@ export class ReceiveService {
 
     // Only the transfer owns this state. Renewing the files never extends QR access.
     const access: ReceiveAccess = {
+      kind: 'receive',
       id: uuid,
       epoch: this.epoch,
       expiresAt: Date.now() + lifetime,
@@ -49,7 +63,7 @@ export class ReceiveService {
 
         access.revision++;
 
-        this.changes.next(uuid);
+        this.receiveChanges.next(uuid);
       },
       close: () => {
 
@@ -73,7 +87,16 @@ export class ReceiveService {
     }));
   }
 
-  eventScope(mode: TransferMode, uuid: string, authorization?: string) {
+  eventScope(
+    mode: TransferMode,
+    uuid: string,
+    authorization: string | undefined,
+    kind: EventAccess['kind'],
+  ) {
+
+    if (kind !== 'receive') {
+      return this.transfers[mode].delivery.eventScope(kind, uuid, authorization);
+    }
 
     return this.transfers[mode].runReceive(uuid, authorization, (_, access) => access);
   }

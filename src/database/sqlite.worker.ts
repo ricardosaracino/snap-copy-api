@@ -2,7 +2,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { parentPort } from 'node:worker_threads';
 import type { AccessRecord, Renewal } from '../common/transfer-access.js';
-import type { ExpiredFile, FileRecord, Mutation } from '../transfer/file-metadata.store.js';
+import type {
+  DeliveryAction,
+  DeliveryResult,
+  ExpiredFile,
+  FileRecord,
+  Mutation,
+  ReceiptRow,
+} from '../transfer/file-metadata.store.js';
 import type { TransferMode } from '../transfer/transfer-routes.js';
 
 interface Open {
@@ -15,6 +22,8 @@ interface Open {
 
 export type Command =
   | Open
+  | { kind: 'delivery'; mode: TransferMode; uuid: string; action: DeliveryAction }
+  | { kind: 'receipts'; mode: TransferMode; uuid: string }
   | { kind: 'create'; mode: TransferMode; uuid: string; record: AccessRecord }
   | { kind: 'transfer'; mode: TransferMode; uuid: string }
   | { kind: 'commit'; mode: TransferMode; change: Renewal; mutation?: Mutation }
@@ -38,12 +47,22 @@ export type Command =
   | { kind: 'close' };
 
 // Read all UTF-8 bytes, including embedded NULs, without truncating the stored name.
-export type FileRow = Omit<FileRecord, 'filename'> & { filename: Uint8Array };
+export type FileRow = Omit<FileRecord, 'filename' | 'burn'> & {
+  filename: Uint8Array;
+  burn: number;
+};
 
 export interface Results {
   open: { engine: string; schema: number };
+  delivery: DeliveryResult;
+  receipts: ReceiptRow[];
   create: boolean;
-  transfer: (Omit<AccessRecord, 'receiveId'> & { receiveId: string | null }) | undefined;
+  transfer:
+    | (Omit<AccessRecord, 'delivery' | 'receiveId'> & {
+        receiveId: string | null;
+        deliveryJson: string | null;
+      })
+    | undefined;
   commit: 'committed' | 'expired' | 'closed';
   expiredTransfers: { uuid: string }[];
   list: FileRow[];
@@ -57,7 +76,7 @@ export interface Results {
   close: void;
 }
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 let db: DatabaseSync;
 let queries: ReturnType<typeof prepareQueries>;
@@ -155,13 +174,16 @@ function open(command: Open) {
   // Validate every query at startup and reuse its statement for the connection lifetime.
   queries = prepareQueries();
 
+  // Only fully sent downloads can still be acknowledged after a restart.
+  db.exec(`DELETE FROM delivery_claims WHERE stage = 'streaming'`);
+
   return { engine, schema };
 }
 
 function prepareQueries() {
 
   const select = `
-    SELECT f.id, f.uuid, CAST(f.filename AS BLOB) AS filename, f.size_bytes AS size,
+    SELECT f.id, f.uuid, f.burn, CAST(f.filename AS BLOB) AS filename, f.size_bytes AS size,
       f.thumbnail_bytes AS thumbnailBytes, f.thumbnail_large_bytes AS thumbnailLargeBytes,
       f.created_at AS createdAt, f.expires_at AS expiresAt
     FROM files f
@@ -182,13 +204,21 @@ function prepareQueries() {
     ORDER BY f.expires_at, f.id LIMIT ?
   `;
 
+  const burnable = `
+    WHERE f.transfer_id = ? AND f.expires_at > ?
+      AND NOT EXISTS (SELECT 1 FROM delivery_claims WHERE file_uuid = f.uuid)
+      AND NOT EXISTS (SELECT 1 FROM receipts WHERE file_uuid = f.uuid)
+  `;
+
   return {
     create: db.prepare(`
-      INSERT INTO transfers (mode, uuid, token_digest, receive_id, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+      INSERT INTO transfers
+        (mode, uuid, token_digest, receive_id, created_at, expires_at, delivery_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
     `),
     transfer: db.prepare(`
-      SELECT token_digest AS digest, receive_id AS receiveId, manifest_json AS manifestJson,
+      SELECT delivery_json AS deliveryJson, token_digest AS digest, receive_id AS receiveId,
+        manifest_json AS manifestJson,
         created_at AS createdAt, expires_at AS expiresAt
       FROM transfers WHERE mode = ? AND uuid = ?
     `),
@@ -213,20 +243,69 @@ function prepareQueries() {
     activeFiles: db.prepare(select + group + ' AND f.expires_at > ? ORDER BY f.created_at, f.uuid'),
     byUuid: db.prepare(select + group + ' AND f.uuid = ?'),
     byName: db.prepare(select + group + ' AND f.filename = ?'),
-    uuidExists: db.prepare('SELECT 1 FROM files WHERE uuid = ?'),
+    uuidExists: db.prepare(`
+      SELECT 1 FROM files WHERE uuid = ? UNION ALL SELECT 1 FROM receipts WHERE file_uuid = ?
+    `),
+    deliveryGroup: db.prepare(`
+      SELECT id FROM transfers WHERE mode = ? AND uuid = ? AND delivery_json IS NOT NULL
+        AND expires_at > ?
+    `),
+    rotate: db.prepare('UPDATE transfers SET delivery_json = ?, token_digest = ? WHERE id = ?'),
+    receiptList: db.prepare(`
+      SELECT r.file_uuid AS uuid, r.saved_at AS savedAt, r.burned
+      FROM receipts r JOIN transfers t ON t.id = r.transfer_id
+      WHERE t.mode = ? AND t.uuid = ? ORDER BY r.saved_at
+    `),
+    setFileBurn: db.prepare(`
+      UPDATE files AS f SET burn = ? ${burnable} AND f.uuid = ? AND f.burn != ?
+    `),
+    // Start the join with the requested UUIDs so small edits never scan the whole transfer.
+    eligible: db.prepare(`
+      SELECT count(*) AS total, json_group_array(f.id) FILTER (WHERE f.burn != ?) AS ids
+      FROM json_each(?) AS selected CROSS JOIN files f ON f.uuid = selected.value
+      ${burnable}
+    `),
+    setBurn: db.prepare('UPDATE files SET burn = ? WHERE id IN (SELECT value FROM json_each(?))'),
+    deliveryFile: db.prepare(`
+      SELECT burn FROM files WHERE transfer_id = ? AND uuid = ? AND expires_at > ?
+    `),
+    consume: db.prepare(`
+      DELETE FROM files WHERE transfer_id = ? AND uuid = ?
+      RETURNING size_bytes AS size, thumbnail_bytes + thumbnail_large_bytes AS previewBytes
+    `),
+    activeClaims: db.prepare(`
+      SELECT count(*) AS n FROM delivery_claims
+      WHERE file_uuid = ? AND stage IN ('streaming', 'sent')
+    `),
+    claim: db.prepare(`
+      INSERT INTO delivery_claims (file_uuid, digest, stage)
+      VALUES (?, ?, 'streaming')
+    `),
+    advance: db.prepare(`
+      UPDATE delivery_claims SET stage = ?
+      WHERE file_uuid = ? AND digest = ? AND stage = ?
+    `),
+    release: db.prepare(`
+      DELETE FROM delivery_claims WHERE file_uuid = ? AND digest = ? AND stage = ?
+    `),
+    completed: db.prepare(`
+      SELECT 1 FROM delivery_claims
+      WHERE file_uuid = ? AND digest = ? AND stage IN ('sent', 'confirmed')
+    `),
+    replay: db.prepare(`
+      SELECT burned FROM receipts WHERE transfer_id = ? AND file_uuid = ? AND digest = ?
+    `),
+    confirm: db.prepare(`
+      INSERT INTO receipts (transfer_id, file_uuid, digest, saved_at, burned)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+    `),
     expired: db.prepare(expired + ' INDEXED BY idx_files_expires_at' + transfer + page),
     expiredInTransfer: db.prepare(expired + group + page),
     save: db.prepare(`
       INSERT INTO files (
         transfer_id, uuid, filename, size_bytes, thumbnail_bytes,
-        thumbnail_large_bytes, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (transfer_id, filename) DO UPDATE SET
-        id = excluded.id, uuid = excluded.uuid,
-        size_bytes = excluded.size_bytes,
-        thumbnail_bytes = excluded.thumbnail_bytes,
-        thumbnail_large_bytes = excluded.thumbnail_large_bytes,
-        created_at = excluded.created_at, expires_at = excluded.expires_at
+        thumbnail_large_bytes, created_at, expires_at, burn
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     deleteFile: db.prepare('DELETE FROM files WHERE transfer_id = ? AND id = ?'),
     remove: db.prepare('DELETE FROM files WHERE id = ?'),
@@ -252,11 +331,21 @@ function commit(mode: TransferMode, change: Renewal, mutation?: Mutation) {
   }
 
   if (mutation) {
+    const id = row['id'];
+
+    // Deleting a replaced row cascades its claims. A failed insert rolls back both changes.
+    const remove =
+      'save' in mutation ? mutation.replaceId : 'remove' in mutation ? mutation.remove : undefined;
+
+    if (remove !== undefined && queries.deleteFile.run(id, remove).changes !== 1) {
+      throw new Error('SQLite stale file mutation');
+    }
+
     if ('save' in mutation) {
       const file = mutation.save;
 
       queries.save.run(
-        row['id'],
+        id,
         file.uuid,
         file.filename,
         file.size,
@@ -264,20 +353,134 @@ function commit(mode: TransferMode, change: Renewal, mutation?: Mutation) {
         file.thumbnailLargeBytes,
         file.createdAt,
         file.expiresAt,
+        Number(file.burn),
       );
-    } else {
-      const result =
-        'remove' in mutation
-          ? queries.deleteFile.run(row['id'], mutation.remove)
-          : queries.manifest.run(mutation.manifest, row['id']);
-
-      if (result.changes !== 1) {
-        throw new Error('SQLite stale transfer mutation');
+    } else if ('manifest' in mutation) {
+      if (queries.manifest.run(mutation.manifest, id).changes !== 1) {
+        throw new Error('SQLite stale manifest mutation');
       }
     }
   }
 
   return 'committed';
+}
+
+// All policy edits, claim transitions and receipt commits run in a single writer transaction.
+function deliver(mode: TransferMode, uuid: string, action: DeliveryAction): DeliveryResult {
+
+  const now = Date.now();
+
+  const group = queries.deliveryGroup.get(mode, uuid, now);
+
+  if (!group) {
+    return 'conflict';
+  }
+
+  const id = group['id'];
+
+  if (action.type === 'rotate') {
+    queries.rotate.run(JSON.stringify(action.access), action.writerDigest, id);
+
+    return 'ok';
+  }
+
+  if (action.type === 'burn') {
+    const { fileUuids } = action;
+
+    const enabled = Number(action.enabled);
+
+    // A single change needs no batch. If nothing changed, distinguish a retry from a conflict.
+    if (
+      fileUuids.length === 1 &&
+      queries.setFileBurn.run(enabled, id, now, fileUuids[0], enabled).changes
+    ) {
+      return 'ok';
+    }
+
+    const keys = new Set(fileUuids);
+
+    const selected = queries.eligible.get(enabled, JSON.stringify([...keys]), id, now);
+
+    if (!selected || selected['total'] !== keys.size) {
+      return 'conflict';
+    }
+
+    return queries.setBurn.run(enabled, selected['ids']).changes ? 'ok' : 'unchanged';
+  }
+
+  const { fileUuid, digest } = action;
+
+  if (action.type === 'confirm') {
+    const replay = queries.replay.get(id, fileUuid, digest);
+
+    if (replay) {
+      return { recorded: false, burned: !!replay['burned'] };
+    }
+  }
+
+  const row = queries.deliveryFile.get(id, fileUuid, now);
+
+  if (!row) {
+    return 'conflict';
+  }
+
+  switch (action.type) {
+    case 'claim': {
+      const active = Number(queries.activeClaims.get(fileUuid)?.['n']);
+
+      if (active >= (row['burn'] ? 1 : 8)) {
+        return 'conflict';
+      }
+
+      queries.claim.run(fileUuid, digest);
+
+      return 'ok';
+    }
+    case 'release':
+    case 'abort': {
+      // Only the server can relinquish an in-flight stream.
+      const stage = action.type === 'abort' ? 'streaming' : 'sent';
+
+      return queries.release.run(fileUuid, digest, stage).changes === 1 ? 'ok' : 'conflict';
+    }
+    case 'finish':
+      return queries.advance.run('sent', fileUuid, digest, 'streaming').changes === 1
+        ? 'ok'
+        : 'conflict';
+    case 'confirm': {
+      if (!queries.completed.get(fileUuid, digest)) {
+        return 'conflict';
+      }
+
+      const inserted = queries.confirm.run(id, fileUuid, digest, now, row['burn']);
+
+      if (!inserted.changes) {
+        // A repeat save has its own claim. Keep its result for the life of the file.
+        queries.advance.run('confirmed', fileUuid, digest, 'sent');
+
+        return { recorded: false, burned: false };
+      }
+
+      if (row['burn']) {
+        const removed = queries.consume.get(id, fileUuid);
+
+        if (!removed) {
+          throw new Error('SQLite stale burn');
+        }
+
+        return {
+          recorded: true,
+          burned: true,
+          size: Number(removed['size']),
+          previewBytes: Number(removed['previewBytes']),
+        };
+      }
+
+      queries.release.run(fileUuid, digest, 'sent');
+
+      return { recorded: true, burned: false };
+    }
+  }
 }
 
 function execute(command: Command) {
@@ -296,9 +499,14 @@ function execute(command: Command) {
           receiveId ?? null,
           createdAt,
           expiresAt,
+          command.record.delivery ? JSON.stringify(command.record.delivery) : null,
         ).changes === 1
       );
     }
+    case 'delivery':
+      return transaction(() => deliver(command.mode, command.uuid, command.action));
+    case 'receipts':
+      return queries.receiptList.all(command.mode, command.uuid);
     case 'transfer':
       return queries.transfer.get(command.mode, command.uuid);
     case 'commit':
@@ -317,7 +525,7 @@ function execute(command: Command) {
     case 'byName':
       return queries.byName.get(command.mode, command.uuid, command.filename);
     case 'uuidExists':
-      return !!queries.uuidExists.get(command.fileUuid);
+      return !!queries.uuidExists.get(command.fileUuid, command.fileUuid);
     case 'expired': {
       const { mode, uuid, now, after, id, limit } = command;
 

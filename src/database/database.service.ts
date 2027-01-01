@@ -9,6 +9,7 @@ import { ConfigService } from '@nestjs/config';
 import { fileUuidSchema, groupId } from '../common/storage-name.js';
 import { accessRecord, type AccessRecord, type Renewal } from '../common/transfer-access.js';
 import {
+  type DeliveryAction,
   type ExpiredFile,
   FileMetadataStore,
   type FileRecord,
@@ -27,6 +28,7 @@ function fileRecord(row: FileRow): FileRecord {
 
   return {
     ...row,
+    burn: row.burn === 1,
     filename: Buffer.from(row.filename).toString('utf8'),
     uuid: fileUuidSchema.parse(row.uuid),
   };
@@ -69,13 +71,31 @@ export class SqliteFileMetadataStore extends FileMetadataStore {
 
     const row = await this.connection.send({ kind: 'transfer', mode, uuid });
 
-    const result = accessRecord.safeParse(row);
+    if (!row) {
+      throw new NotFoundException();
+    }
+
+    const { deliveryJson, ...record } = row;
+
+    const result = accessRecord.safeParse(
+      deliveryJson ? { ...record, delivery: JSON.parse(deliveryJson) as unknown } : record,
+    );
 
     if (!result.success) {
       throw new NotFoundException();
     }
 
     return result.data;
+  }
+
+  delivery(mode: TransferMode, uuid: string, action: DeliveryAction) {
+
+    return this.connection.send({ kind: 'delivery', mode, uuid, action });
+  }
+
+  receipts(mode: TransferMode, uuid: string) {
+
+    return this.connection.send({ kind: 'receipts', mode, uuid });
   }
 
   async commit(mode: TransferMode, change: Renewal, mutation?: Mutation) {

@@ -12,7 +12,7 @@ import { WebSocket } from 'ws';
 import { createGrant, grantDigest } from '../common/transfer-access.js';
 import { ReceiveService } from '../transfer/receive.service.js';
 import { type TransferMode, transferRoutes } from '../transfer/transfer-routes.js';
-import type { ReceiveAccess } from '../transfer/transfer-storage.js';
+import type { EventAccess } from '../transfer/transfer-storage.js';
 import { type EventFrame, FRAME_EVENT, FRAME_VERSION, MAX_BUFFERED } from './events.adapter.js';
 
 const TICKET_LIFETIME_MS = 30_000;
@@ -33,8 +33,11 @@ const MAX_SUBSCRIPTIONS = 8;
 
 const MAX_FRAMES_PER_SECOND = 32;
 
+// Node clamps longer timers to one millisecond. A transfer can live longer than 24 days.
+const MAX_DELAY_MS = 2_147_483_647;
+
 interface Ticket {
-  scope: ReceiveAccess;
+  scope: EventAccess;
   expiresAt: number;
   timer: NodeJS.Timeout;
 }
@@ -47,7 +50,7 @@ interface Channel {
 
 type ServerFrame =
   | {
-      type: 'subscribed' | 'receive.changed' | 'scope.ended';
+      type: 'subscribed' | `${EventAccess['kind']}.changed` | 'scope.ended';
       sub: string;
       epoch: string;
       rev: number;
@@ -156,9 +159,14 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     });
   }
 
-  async issue(mode: TransferMode, id: string, authorization: string | undefined) {
+  async issue(
+    mode: TransferMode,
+    id: string,
+    authorization: string | undefined,
+    kind: EventAccess['kind'],
+  ) {
 
-    const scope = await this.receive.eventScope(mode, id, authorization);
+    const scope = await this.receive.eventScope(mode, id, authorization, kind);
 
     if (this.tickets.size >= MAX_TICKETS) {
       throw new ServiceUnavailableException();
@@ -294,7 +302,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     }
   }
 
-  private channel(scope: ReceiveAccess) {
+  private channel(scope: EventAccess) {
 
     const existing = this.channels.get(scope.id);
 
@@ -302,22 +310,28 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
       return existing;
     }
 
-    // Receive access has one fixed deadline for all devices, independent of revisions.
+    // Recheck the deadline after a sender renewal.
     const listeners: Channel['listeners'] = new Set();
 
-    const expiry = setTimeout(() => {
+    const schedule = () => setTimeout(expire, Math.min(scope.expiresAt - Date.now(), MAX_DELAY_MS));
 
-      listeners.forEach((notify) => notify(true));
-    }, scope.expiresAt - Date.now());
+    function expire() {
 
-    const channel: Channel = { listeners, expiry };
+      if (scope.expiresAt > Date.now()) {
+        channel.expiry = schedule();
+      } else {
+        listeners.forEach((notify) => notify(true));
+      }
+    }
+
+    const channel: Channel = { listeners, expiry: schedule() };
 
     this.channels.set(scope.id, channel);
 
     return channel;
   }
 
-  private listen(socket: WebSocket, client: Client, sub: string, scope: ReceiveAccess) {
+  private listen(socket: WebSocket, client: Client, sub: string, scope: EventAccess) {
 
     this.stopWaiting(client);
 
@@ -359,7 +373,7 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
 
       if (scope.revision > rev) {
         rev = scope.revision;
-        send(socket, { type: 'receive.changed', sub, epoch, rev });
+        send(socket, { type: `${scope.kind}.changed`, sub, epoch, rev });
       }
     };
 

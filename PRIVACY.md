@@ -38,6 +38,23 @@ file and preview sizes, creation times and expiry times. It also holds the Rever
 identifier and Secure Copy encryption details when applicable. Secure Copy filenames stay
 encrypted in the database.
 
+For transfers with receipts we store hashes of the receipt and recovery tokens. The sender
+page address includes a private token in the part after the # sign. Your browser may keep it
+in history. Anyone with that address can take control of the transfer and delete files.
+Reopening the address replaces all three sender tokens. Secure Copy still requires the original
+key to read encrypted files and filenames.
+
+A download claim stores the file ID, token digest and read progress while the file is available.
+A recipient app can confirm a download. The receipt retains the file ID, confirmation
+time, burn result and a token digest to prevent duplicate confirmations. It contains no
+recipient identity, filename or folder path. Receipts expire with the transfer. A receipt
+does not establish who viewed or retained a copy.
+
+If the sender enables burn, a confirmed download removes access to that file and its previews.
+Web confirms when it asks the browser to download the file, even if the save is later cancelled.
+The server deletes the stored copies and retries failed cleanup. Burn cannot erase copies
+already held by a recipient.
+
 By default, each file and its previews expire one hour after the upload finishes. Adding files
 or changing the retention setting leaves earlier expiry times unchanged. A replacement file gets its own expiry time.
 

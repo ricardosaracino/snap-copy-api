@@ -1,5 +1,6 @@
-import { NotFoundException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { join } from 'node:path';
+import type { Readable } from 'node:stream';
 import { listTransferFiles } from '../common/file-list.js';
 import { readRegularFile, requireFile, streamRegularFile } from '../common/file-system.js';
 import {
@@ -14,6 +15,17 @@ import type { FileRules, TransferManager } from './transfer-manager.js';
 import { filePaths } from './transfer-paths.js';
 import type { Transfer } from './transfer-storage.js';
 
+// A failed expiry check or sender renewal leaves ownership with the reader.
+async function discardDownload(
+  file: Buffer | { stream: Readable; claim?: { end(complete: boolean): Promise<unknown> } },
+) {
+
+  if (!Buffer.isBuffer(file)) {
+    file.stream.destroy();
+    await file.claim?.end(false);
+  }
+}
+
 export class TransferReader {
 
   constructor(
@@ -22,16 +34,21 @@ export class TransferReader {
   ) {
   }
 
-  async listFiles(uuid: string, authorization?: string) {
+  async listing(uuid: string, authorization?: string) {
+
+    return this.manager.run(uuid, authorization, async (transfer) => ({
+      files: await this.list(transfer),
+      receipts: !!transfer.delivery,
+    }));
+  }
+
+  async list(transfer: Transfer) {
 
     const { mode, metadata } = this.manager.storage;
 
-    return this.manager.run(uuid, authorization, async (transfer) => {
+    const files = await metadata.files(mode, transfer.uuid, Date.now());
 
-      const files = await metadata.files(mode, transfer.uuid, Date.now());
-
-      return listTransferFiles(transfer, mode, files, this.rules.minimumBytes);
-    });
+    return listTransferFiles(transfer, mode, files, this.rules.minimumBytes);
   }
 
   private async original(transfer: Transfer, fileUuid: string) {
@@ -47,26 +64,51 @@ export class TransferReader {
     return file;
   }
 
-  async download(uuid: string, fileUuid: string, authorization?: string) {
+  async download(uuid: string, fileUuid: string, authorization?: string, head = false) {
 
     requireFileUuid(fileUuid);
 
-    return this.manager.run(uuid, authorization, async (transfer) => {
+    return this.manager.run(
+      uuid,
+      authorization,
+      async (transfer) => {
 
-      const file = await this.original(transfer, fileUuid);
+        const file = await this.original(transfer, fileUuid);
 
-      const path = join(transfer.directory, file.uuid);
+        if (head && file.burn) {
+          throw new BadRequestException();
+        }
 
-      const original = await streamRegularFile(path, file.size, file.size);
+        const path = join(transfer.directory, file.uuid);
 
-      checkFileExpiry(file.expiresAt, original.stream);
+        const original = await streamRegularFile(path, file.size, file.size);
 
-      return {
-        ...original,
-        filename:
-          this.manager.storage.mode === 'standard' ? displayFilename(file.filename) : undefined,
-      };
-    });
+        try {
+
+          checkFileExpiry(file.expiresAt);
+
+          // The file lookup and claim share the transfer queue with burn edits and replacements.
+          const claim =
+            transfer.delivery && !head
+              ? await this.manager.delivery.claim(transfer, file)
+              : undefined;
+
+          return {
+            ...original,
+            claim,
+            filename:
+              this.manager.storage.mode === 'standard' ? displayFilename(file.filename) : undefined,
+          };
+
+        } catch (error) {
+
+          original.stream.destroy();
+
+          throw error;
+        }
+      },
+      discardDownload,
+    );
   }
 
   async thumbnail(
@@ -80,37 +122,41 @@ export class TransferReader {
 
     const { mode } = this.manager.storage;
 
-    return this.manager.run(uuid, authorization, (transfer) =>
-      readPreview(async () => {
+    return this.manager.run(
+      uuid,
+      authorization,
+      (transfer) =>
+        readPreview(async () => {
 
-        const file = await this.original(transfer, fileUuid);
+          const file = await this.original(transfer, fileUuid);
 
-        if (!hasPreview(file, variant, mode)) {
-          return undefined;
-        }
+          if (!hasPreview(file, variant, mode)) {
+            return undefined;
+          }
 
-        const { path: original, folder } = filePaths(transfer, file.uuid);
+          const { path: original, folder } = filePaths(transfer, file.uuid);
 
-        await requireFile(original, file.size, file.size);
+          await requireFile(original, file.size, file.size);
 
-        // Avoid opening expired previews and catch an expiry during the read.
-        checkFileExpiry(file.expiresAt);
+          // Avoid opening expired previews and catch an expiry during the read.
+          checkFileExpiry(file.expiresAt);
 
-        const path = join(folder, previewNames[variant]);
+          const path = join(folder, previewNames[variant]);
 
-        const preview =
-          mode === 'secure'
-            ? await streamRegularFile(path, Infinity, 1)
-            : await readRegularFile(path);
+          const preview =
+            mode === 'secure'
+              ? await streamRegularFile(path, Infinity, 1)
+              : await readRegularFile(path);
 
-        if (Buffer.isBuffer(preview) && !preview.length) {
-          return undefined;
-        }
+          if (Buffer.isBuffer(preview) && !preview.length) {
+            return undefined;
+          }
 
-        checkFileExpiry(file.expiresAt, Buffer.isBuffer(preview) ? undefined : preview.stream);
+          checkFileExpiry(file.expiresAt, Buffer.isBuffer(preview) ? undefined : preview.stream);
 
-        return preview;
-      }),
+          return preview;
+        }),
+      discardDownload,
     );
   }
 }

@@ -1,9 +1,11 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { Server } from 'node:http';
 import request from 'supertest';
 import { WebSocket } from 'ws';
 import { closeTestApp, createTransferTestApp } from '../../test/create-test-app.js';
+import { createSender } from '../../test/groups.js';
 import { startReceiving, uploadToReceiver } from '../../test/receive.js';
 import { createTestDirectory } from '../../test/temp-directory.js';
 
@@ -100,6 +102,51 @@ describe.each(['standard', 'secure'] as const)('%s receive events', mode => {
     expect(await Promise.all(ended)).toEqual(['pc', 'phone'].map(sub => ({ v: 1, type: 'scope.ended', epoch, sub, rev: 2 })));
     expect(await subscribe(client, stale.body.ticket)).toMatchObject({ type: 'error', code: 'DENIED' });
     await issue().expect(404);
+  });
+
+  it('separates receipt and listing revisions and revokes private listeners on rotation', async () => {
+    const uuid = randomUUID();
+    const route = prefix + '/transfer/' + uuid;
+    const grant = await createSender(server, route);
+    const ticket = async (kind: 'transfer' | 'receipt', token?: string) => {
+      const send = request(server).post('/event-tickets').send({ kind, mode, id: uuid });
+      if (token) {
+        send.auth(token, { type: 'bearer' });
+      }
+      return (await send.expect(201)).body.ticket;
+    };
+    const listing = await connect();
+    const receipts = await connect();
+    const privateTicket = () => ticket('receipt', grant.receiptToken);
+    expect(await subscribe(listing, await ticket('transfer'))).toMatchObject({ rev: 0 });
+    expect(await subscribe(receipts, await privateTicket())).toMatchObject({ rev: 0 });
+    const publicChange = read(listing);
+    const privateChange = read(receipts);
+    const { body: file } = await uploadToReceiver(server, prefix, uuid, grant.writeToken).expect(200);
+    expect(await publicChange).toMatchObject({ type: 'transfer.changed', rev: 1 });
+    expect(await privateChange).toMatchObject({ type: 'receipt.changed', rev: 1 });
+
+    const download = await request(server).get(prefix + '/download/' + uuid + '/' + file.uuid).expect(200);
+    const confirm = () => request(server).post(route + '/claim/' + file.uuid + '/confirm')
+      .set('X-Snap-Copy-Claim', download.headers['x-snap-copy-claim']).expect(200);
+    const saved = read(receipts);
+    await confirm();
+    expect(await saved).toMatchObject({ type: 'receipt.changed', rev: 2 });
+    await confirm();
+    const stale = await privateTicket();
+    const ended = read(receipts);
+    const { body: rotated } = await request(server).post(route + '/recover')
+      .send({ recoveryToken: grant.recoveryToken }).expect(200);
+    expect(await ended).toMatchObject({ type: 'scope.ended', rev: 3 });
+    expect(await subscribe(receipts, stale)).toMatchObject({ type: 'error', code: 'DENIED' });
+    const current = await ticket('receipt', rotated.receiptToken);
+    expect(await subscribe(receipts, current)).toMatchObject({ type: 'subscribed', rev: 3 });
+    const reconnect = await connect();
+    expect(await subscribe(reconnect, await ticket('transfer'))).toMatchObject({ rev: 1 });
+    const snapshot = await request(server).get(route + '/status')
+      .auth(rotated.receiptToken, { type: 'bearer' }).expect(200);
+    expect(snapshot.body.receipts).toEqual([{ uuid: file.uuid, burned: false, savedAt: expect.any(String) }]);
+    await request(server).head(route).expect('Transfer-Expires-At', download.headers['transfer-expires-at']);
   });
 
   it('rejects binary or malformed frames and releases a subscription on unsubscribe', async () => {

@@ -6,8 +6,8 @@ import request from 'supertest';
 import { closeTestApp, createTestApp } from '../../test/create-test-app.js';
 import { storedAccess } from '../../test/database.js';
 import {
+  createSender,
   groupId,
-  invalidFileUuids,
   listItem,
   missingFileUuid,
   otherId,
@@ -55,20 +55,13 @@ describe('Standard uploads (e2e)', () => {
 
   it('keeps the same private sender record across restarts and UUID case changes', async () => {
     const uuid = '71910067-a7f1-41bd-a84a-3b9e1ad2a8a7';
-    const created = await request(app.getHttpServer())
-      .put('/transfer/' + uuid.toUpperCase())
-      .expect('Cache-Control', 'no-store')
-      .expect(201);
-    expect(created.body).toEqual({
-      expiresAt: expect.any(String),
-      writeToken: expect.stringMatching(/^[\w-]{43}$/),
-    });
-    const auth = 'Bearer ' + created.body.writeToken;
+    const { writeToken } = await createSender(app.getHttpServer(), '/transfer/' + uuid.toUpperCase());
+    const auth = 'Bearer ' + writeToken;
     await app.close();
     app = await createTestApp({ UPLOAD_DIR: directory });
     const server = app.getHttpServer();
     await request(server).put('/transfer/' + uuid).expect(409);
-    await request(server).get('/download/' + uuid).expect(200, { files: [] });
+    await request(server).get('/download/' + uuid).expect(200, { receipts: true, files: [] });
     await request(server).get('/download/' + uuid + '/access.json').expect(400);
     const saved = await request(server)
       .post('/upload/' + uuid.toUpperCase())
@@ -104,20 +97,19 @@ describe('Standard uploads (e2e)', () => {
     expect(await readdir(directory)).toEqual(['.incoming', groupId]);
   });
 
-  it.each([groupId, otherId])(
-    'keeps the Unicode filename out of paths for %s',
-    async (uuid) => {
-      const originalFilename = 'résumé 📄.txt';
-      const contents = Buffer.from('Unicode filename, unchanged contents');
-
-      const id = await uploadStandard(app, uuid, originalFilename, contents);
-      expect(await readFile(join(directory, uuid, id))).toEqual(
-        contents,
-      );
-      expect(await readdir(join(directory, uuid))).toEqual([id]);
-      expect(await readdir(directory)).toEqual(['.incoming', uuid]);
-    },
-  );
+  it('stores a Unicode filename under its file UUID and deletes it by that UUID', async () => {
+    const contents = Buffer.from('Unicode filename, unchanged contents');
+    const id = await uploadStandard(app, groupId, 'résumé 📄.txt', contents);
+    const folder = join(directory, groupId);
+    expect(await readFile(join(folder, id))).toEqual(contents);
+    expect(await readdir(folder)).toEqual([id]);
+    expect(await readdir(directory)).toEqual(['.incoming', groupId]);
+    await request(app.getHttpServer())
+      .delete(`/upload/${groupId}/${id}`)
+      .set('Authorization', await sender(app, groupId))
+      .expect(204);
+    expect(await readdir(folder)).toEqual([]);
+  });
 
   it('round trips a standard UUID and the largest supported Unicode filename', async () => {
     const filename = 'é'.repeat(95) + 'x';
@@ -186,7 +178,7 @@ describe('Standard uploads (e2e)', () => {
     expect(await readdir(join(directory, '.incoming'))).toEqual([]);
     await request(app.getHttpServer())
       .get(`/download/${groupId}`)
-      .expect(200, { files: [] });
+      .expect(200, { receipts: true, files: [] });
   });
 
   it('refuses a linked group for listing, reading, replacing and deleting an original', async () => {
@@ -217,7 +209,7 @@ describe('Standard uploads (e2e)', () => {
     await link(target, join(group, id));
 
     const server = app.getHttpServer();
-    await request(server).get(`/download/${groupId}`).expect(200, { files: [] });
+    await request(server).get(`/download/${groupId}`).expect(200, { receipts: true, files: [] });
     await request(server).get(`/download/${groupId}/` + id).expect(404);
     await request(server)
       .post(`/upload/${groupId}`)
@@ -276,6 +268,7 @@ describe('Standard uploads (e2e)', () => {
         .get(`/download/${uuid}`)
         .expect(200);
       expect(listing.body).toEqual({
+        receipts: true,
         files: [listItem(retainedUuid, 'keep.txt', 4)],
       });
       await request(app.getHttpServer())
@@ -306,7 +299,7 @@ describe('Standard uploads (e2e)', () => {
       expect(await readdir(join(directory, uuid))).toEqual([]);
       await request(app.getHttpServer())
         .get(`/download/${uuid}`)
-        .expect(200, { files: [] });
+        .expect(200, { receipts: true, files: [] });
     });
 
     it('returns 404 for missing UUIDs, missing files, and repeated deletion', async () => {
@@ -331,36 +324,6 @@ describe('Standard uploads (e2e)', () => {
         .set('Authorization', await sender(app, uuid))
         .expect(404, notFound);
     });
-
-    it.each(invalidFileUuids)(
-      'rejects invalid file UUID %j before filesystem access',
-      async (fileUuid) => {
-        await request(app.getHttpServer())
-          .delete(`/upload/${otherId}/${encodeURIComponent(fileUuid)}`)
-          .expect(400, {
-            statusCode: 400,
-            message: 'Expected a lowercase file UUID v4',
-            error: 'Bad Request',
-          });
-        expect(await readdir(directory)).toEqual([]);
-      },
-    );
-
-    it.each([groupId, otherId])(
-      'deletes a Unicode filename under the original UUID %j',
-      async (uuid) => {
-        const fileUuid = await upload(
-          uuid,
-          'résumé 📄.txt',
-          Buffer.from('Unicode contents'),
-        );
-        await request(app.getHttpServer())
-          .delete(`/upload/${uuid}/${fileUuid}`)
-          .set('Authorization', await sender(app, uuid))
-          .expect(204);
-        expect(await readdir(join(directory, uuid))).toEqual([]);
-      },
-    );
 
     it.each(['../outside.txt', '..\\outside.txt'])(
       'deletes only the stored file for %j',

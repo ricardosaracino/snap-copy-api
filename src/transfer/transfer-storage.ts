@@ -24,6 +24,7 @@ import { walkStorage } from '../common/storage-tree.js';
 import { type AccessRecord, createGrant } from '../common/transfer-access.js';
 import { CLEANUP_BATCH_SIZE } from '../common/upload-cleanup.js';
 import { TransferTooLargeException } from '../common/upload-errors.js';
+import { issueDelivery } from './delivery.js';
 import type { FileMetadataStore, FileRecord } from './file-metadata.store.js';
 import type { StagedUpload } from './staged-upload.js';
 import type { TransferLimits } from './transfer-limits.js';
@@ -34,7 +35,7 @@ import {
   stagingDirectory,
   type TransferPaths,
 } from './transfer-paths.js';
-import type { TransferMode } from './transfer-routes.js';
+import type { EventKind, TransferMode } from './transfer-routes.js';
 
 export const TRANSFER_CONCURRENCY = 4;
 
@@ -42,13 +43,18 @@ const MAX_UUID_ATTEMPTS = 5;
 
 const SCAN_BATCH_SIZE = CLEANUP_BATCH_SIZE / TRANSFER_CONCURRENCY;
 
-export interface ReceiveAccess {
+export interface EventAccess {
+  kind: EventKind;
   id: string;
   epoch: string;
   revision: number;
   expiresAt: number;
 
   writable(): boolean;
+}
+
+export interface ReceiveAccess extends EventAccess {
+  kind: 'receive';
 
   changed(): void;
 
@@ -455,6 +461,8 @@ export class TransferStorage {
 
     try {
 
+      const credentials = receive ? undefined : issueDelivery();
+
       await ensureDirectory(this.root);
       this.budget.reserve(0, this.manifestBytes);
 
@@ -476,6 +484,7 @@ export class TransferStorage {
       const createdAt = Date.now();
 
       const record = {
+        delivery: credentials?.access,
         digest,
         createdAt,
         expiresAt: createdAt + this.retention,
@@ -499,7 +508,11 @@ export class TransferStorage {
 
       this.register(uuid, layout, record, usage, receive);
 
-      return { expiresAt: new Date(record.expiresAt).toISOString(), writeToken: token };
+      return {
+        expiresAt: new Date(record.expiresAt).toISOString(),
+        writeToken: token,
+        ...credentials?.grant,
+      };
 
     } catch (error) {
 
@@ -563,6 +576,25 @@ export class TransferStorage {
     }
 
     throw new ServiceUnavailableException('Unable to allocate a file UUID');
+  }
+
+  // Replacements and burns have already removed the old UUID from the index.
+  async discardPublication(
+    transfer: Transfer,
+    file: { path: string; folder: string; size?: number; previewBytes?: number },
+  ) {
+
+    const { path, folder, size, previewBytes } = file;
+
+    transfer.bytes -= (size ?? 0) + (previewBytes ?? 0);
+
+    if (previewBytes !== undefined) {
+      await this.discardFile(folder, previewBytes, true);
+    }
+
+    if (size !== undefined) {
+      await this.discardFile(path, size);
+    }
   }
 
   async discardFile(path: string, size: number, directory = false) {
