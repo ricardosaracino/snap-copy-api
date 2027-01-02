@@ -186,7 +186,7 @@ export class TransferManager {
   private checkReceiveAccess(transfer: Transfer) {
 
     // On restart the receive marker survives, but the right to write does not.
-    if (transfer.receiveId && !transfer.receive?.writable()) {
+    if (transfer.receiveId && !transfer.receive?.active()) {
       throw new UnauthorizedException();
     }
   }
@@ -202,7 +202,7 @@ export class TransferManager {
 
       const { receive } = transfer;
 
-      if (!receive?.writable()) {
+      if (!receive?.active()) {
         throw new NotFoundException();
       }
 
@@ -392,14 +392,7 @@ export class TransferManager {
 
     const sender = authorization ?? '';
 
-    const transfer = await this.write(rawUuid, sender, (current) => {
-
-      if (burn && !current.delivery) {
-        throw new BadRequestException();
-      }
-
-      return this.beginUpload(current);
-    });
+    const transfer = await this.write(rawUuid, sender, (current) => this.beginUpload(current));
 
     const parts: UploadParts = {};
 
@@ -743,7 +736,7 @@ export class TransferManager {
         } finally {
 
           // Revocation takes effect at rename, even when physical deletion needs a retry.
-          if (transfer.removedPath && transfer.delivery) {
+          if (transfer.removedPath) {
             this.delivery.changed(transfer);
           }
         }

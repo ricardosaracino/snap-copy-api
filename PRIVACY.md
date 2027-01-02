@@ -24,8 +24,8 @@ Snap Copy and anyone with the link can still see the file count, encrypted sizes
 and which files have previews.
 
 With Reverse Copy, the upload link and QR code include a private write token. Anyone
-with the code or link can add, replace or delete files, delete the transfer or stop
-receiving while the code is active. Keep it private. Write access lasts up to ten minutes
+with the code or link can see download receipts, change burn settings, add, replace or
+delete files, delete the transfer or stop receiving while the code is active. Keep it private. Write access lasts up to ten minutes
 and ends sooner if you stop receiving. A live connection tells your device when to check
 for changes. Those updates omit filenames and file contents. Stopping uploads leaves
 published files available until they expire or someone deletes them.

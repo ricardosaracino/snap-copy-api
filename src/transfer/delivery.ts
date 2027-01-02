@@ -5,7 +5,6 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { Subject } from 'rxjs';
 import { z } from 'zod';
 import { fileUuidSchema, requireFileUuid } from '../common/storage-name.js';
 import {
@@ -15,13 +14,15 @@ import {
   requireGrant,
   requireSender,
 } from '../common/transfer-access.js';
+import { type EventAccess, EventChannel } from '../events/event-channel.js';
 import { requireManifest } from '../secure/secure-manifest.js';
 import type { DeliveryAction, FileRecord } from './file-metadata.store.js';
 import type { TransferManager } from './transfer-manager.js';
 import { filePaths } from './transfer-paths.js';
-import type { EventAccess, Transfer } from './transfer-storage.js';
+import type { EventKind } from './transfer-routes.js';
+import type { Transfer } from './transfer-storage.js';
 
-type DeliveryChannel = Exclude<EventAccess['kind'], 'receive'>;
+type DeliveryKind = Exclude<EventKind, 'receive'>;
 
 export const burnPolicy = z.strictObject({
   fileUuids: z.array(fileUuidSchema).nonempty(),
@@ -51,13 +52,34 @@ export function issueDelivery() {
   };
 }
 
-function requireAccess(transfer: Transfer) {
+function recoveryAccess(transfer: Transfer) {
 
   if (!transfer.delivery) {
     throw new NotFoundException();
   }
 
   return transfer.delivery;
+}
+
+function receiptAccess(transfer: Transfer, authorization?: string) {
+
+  if (transfer.receiveId) {
+    const access = transfer.receive;
+
+    if (!access?.active()) {
+      throw new NotFoundException();
+    }
+
+    requireSender(access.receipt, authorization);
+
+    return () => access.active();
+  }
+
+  const { digest } = recoveryAccess(transfer);
+
+  requireSender({ digest }, authorization);
+
+  return () => transfer.delivery?.digest === digest;
 }
 
 function claimDigest(token?: string) {
@@ -71,18 +93,14 @@ function claimDigest(token?: string) {
 
 export class Delivery {
 
-  readonly changes = new Subject<string>();
-
   private readonly epoch = randomUUID();
 
-  private readonly revisions = new WeakMap<Transfer, { receipt: number; transfer: number }>();
+  private readonly channels = new WeakMap<Transfer, Record<DeliveryKind, EventChannel>>();
 
   constructor(private readonly manager: TransferManager) {
   }
 
   private async apply(transfer: Transfer, action: DeliveryAction) {
-
-    requireAccess(transfer);
 
     const { metadata, mode } = this.manager.storage;
 
@@ -103,66 +121,41 @@ export class Delivery {
     return result;
   }
 
-  private channel(transfer: Transfer, kind: DeliveryChannel) {
-
-    return this.manager.storage.mode + '-' + kind + '-' + transfer.uuid;
-  }
-
   changed(transfer: Transfer, publicChange = true) {
 
-    if (transfer.receive) {
-      transfer.receive.changed();
+    const channels = this.channels.get(transfer);
 
-      return;
-    }
-
-    const revisions = this.revisions.get(transfer);
-
-    if (!revisions) {
-      return;
-    }
-
-    revisions.receipt++;
-
-    this.changes.next(this.channel(transfer, 'receipt'));
+    channels?.receipt.changed();
 
     if (publicChange) {
-      revisions.transfer++;
-      this.changes.next(this.channel(transfer, 'transfer'));
+      transfer.receive?.channel.changed();
+      channels?.transfer.changed();
     }
   }
 
-  eventScope(kind: DeliveryChannel, uuid: string, authorization?: string) {
+  eventScope(kind: DeliveryKind, uuid: string, authorization?: string) {
 
     return this.manager.run(uuid, undefined, (transfer): EventAccess => {
 
-      const access = requireAccess(transfer);
+      const allowed = kind === 'receipt' ? receiptAccess(transfer, authorization) : () => true;
 
-      if (kind === 'receipt') {
-        requireSender(access, authorization);
+      let channels = this.channels.get(transfer);
+
+      if (!channels) {
+        const expiresAt = () => transfer.expiresAt;
+
+        channels = {
+          receipt: new EventChannel(
+            'receipt',
+            this.epoch,
+            () => transfer.receive?.expiresAt ?? transfer.expiresAt,
+          ),
+          transfer: new EventChannel('transfer', this.epoch, expiresAt),
+        };
+        this.channels.set(transfer, channels);
       }
 
-      const revisions = this.revisions.get(transfer) ?? { receipt: 0, transfer: 0 };
-
-      this.revisions.set(transfer, revisions);
-
-      return {
-        id: this.channel(transfer, kind),
-        kind,
-        epoch: this.epoch,
-        get revision() {
-
-          return revisions[kind];
-        },
-        get expiresAt() {
-
-          return transfer.expiresAt;
-        },
-        writable: () =>
-          !transfer.removedPath &&
-          transfer.expiresAt > Date.now() &&
-          (kind === 'transfer' || transfer.delivery?.digest === access.digest),
-      };
+      return channels[kind].access(() => !transfer.removedPath && allowed());
     });
   }
 
@@ -178,7 +171,7 @@ export class Delivery {
 
       return await this.manager.run(uuid, undefined, async (transfer) => {
 
-        const { recoveryDigest } = requireAccess(transfer);
+        const { recoveryDigest } = recoveryAccess(transfer);
 
         requireGrant(request.data.recoveryToken, recoveryDigest);
 
@@ -216,7 +209,7 @@ export class Delivery {
 
     return this.manager.run(uuid, undefined, async (transfer) => {
 
-      requireSender(requireAccess(transfer), authorization);
+      receiptAccess(transfer, authorization);
 
       const { metadata, mode } = this.manager.storage;
 

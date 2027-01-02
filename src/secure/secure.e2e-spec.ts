@@ -182,7 +182,7 @@ describe('Secure Transfer HTTP contract', () => {
     expect(details.type).toBe('application/json');
     expect(details.body).toEqual(manifestFixture);
     expect(Number.isFinite(Date.parse(details.headers['transfer-expires-at']))).toBe(true);
-    await request(server).get(listing).expect(200, { receipts: true, files: [] });
+    await request(server).get(listing).expect(200, { files: [] });
     const saved = await post(auth, original).attach('thumbnail', preview, filename).expect(200);
     expect((await readdir(secure)).sort()).toEqual(['.incoming', '.thumbs', folder].sort());
     const id = saved.body.uuid;
@@ -201,7 +201,6 @@ describe('Secure Transfer HTTP contract', () => {
       thumbnailUrl: thumbnail, thumbnailLargeUrl: null,
     });
     await request(server).get(listing).expect('Cache-Control', 'no-store').expect(200, {
-      receipts: true,
       files: [saved.body],
     });
     for (const [url, bytes] of [[download, original], [thumbnail, preview]] as const) {
@@ -215,7 +214,7 @@ describe('Secure Transfer HTTP contract', () => {
     await request(server).delete(upload + '/' + id).set('Authorization', auth).expect(204);
     await request(server).get(download).expect(404);
     await request(server).get(thumbnail).expect(404);
-    await request(server).get(listing).expect(200, { receipts: true, files: [] });
+    await request(server).get(listing).expect(200, { files: [] });
     expect((await storedAccess(app, uuid, 'secure')).manifestJson).toBe(JSON.stringify(manifestFixture));
     expect(await readdir(layout.thumbs)).toEqual([]);
     await request(server).delete('/secure/' + uuid).set('Authorization', auth).expect(404);
@@ -266,7 +265,7 @@ describe('Secure Transfer HTTP contract', () => {
     await request(server).post('/upload/' + uuid).set('Authorization', auth)
       .attach('file', Buffer.from('plain'), 'sample').expect(401);
     const saved = await post(auth).expect(200);
-    await request(server).get('/download/' + uuid).expect(200, { receipts: true, files: [] });
+    await request(server).get('/download/' + uuid).expect(200, { files: [] });
     await request(server).post('/upload/' + uuid).set('Authorization', standardAuth)
       .attach('file', Buffer.from('plain'), 'sample').expect(200);
     const results = await request(server).get(listing).expect(200);
@@ -349,7 +348,7 @@ describe('Secure Transfer HTTP contract', () => {
     expect(bytes.equals(response.body)).toBe(true);
     await request(server).delete(upload + '/' + saved.body.uuid).set('Authorization', auth).expect(204);
     expect(await readdir(paths(secure, uuid).staging)).toEqual([]);
-    await request(server).get(listing).expect(200, { receipts: true, files: [] });
+    await request(server).get(listing).expect(200, { files: [] });
   });
 
   it('enforces expiry before the sweep including after restart', async () => {
@@ -387,6 +386,6 @@ describe('Secure Transfer HTTP contract', () => {
       client.destroy();
     }
     await vi.waitFor(async () => expect(await readdir(layout.staging)).toEqual([]));
-    await request(server).get(listing).expect(200, { receipts: true, files: [] });
+    await request(server).get(listing).expect(200, { files: [] });
   });
 });

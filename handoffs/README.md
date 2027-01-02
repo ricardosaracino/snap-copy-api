@@ -30,13 +30,13 @@ storage. Deploy the current contract across the API, Web, Android and Windows to
 [WebSocket gateway](../README.md#receive-events) accepts single-use tickets for receive, listing and receipt events.
 Receiver approval and subscriptions for other resources remain proposals.
 
-| Handoff                             | Status  | Outcome                                                                  | Test |
-| ----------------------------------- | ------- | ------------------------------------------------------------------------ | ---- |
-| [Shared WebSockets](websockets.md)  | Partial | Receive, listing and receipt events work. Other scopes are proposed.     | WS   |
-| [Reverse Copy](reverse-copy.md)     | Partial | Shared writer access works. Separate approval is proposed.               | RC   |
-| [Live gallery](live-gallery.md)     | Partial | File UUIDs and events work. Listings have no snapshot revision.          | LG   |
-| [Snap Copy Live](snap-copy-live.md) | Planned | Manage approved temporary membership separately from transfer ownership. | PL   |
-| [Snap Request](snap-request.md)     | Planned | Accept append-only contributions while keeping the collection private.   | SR   |
+| Handoff                             | Status  | Outcome                                                                          | Test |
+| ----------------------------------- | ------- | -------------------------------------------------------------------------------- | ---- |
+| [Shared WebSockets](websockets.md)  | Partial | Three scopes share ticket handling and channels. Other scopes are proposed.      | WS   |
+| [Reverse Copy](reverse-copy.md)     | Partial | QR senders can change burn and read receipts. Separate approval is proposed.     | RC   |
+| [Live gallery](live-gallery.md)     | Partial | File UUIDs, burn settings and events work. A snapshot revision remains proposed. | LG   |
+| [Snap Copy Live](snap-copy-live.md) | Planned | Manage approved temporary membership separately from transfer ownership.         | PL   |
+| [Snap Request](snap-request.md)     | Planned | Accept append-only contributions while keeping the collection private.           | SR   |
 
 ## Verification
 

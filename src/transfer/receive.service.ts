@@ -1,13 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { merge, Subject } from 'rxjs';
+import { createGrant } from '../common/transfer-access.js';
+import { EventChannel } from '../events/event-channel.js';
 import type { TransferMode } from './transfer-routes.js';
-import {
-  canRemoveTransfer,
-  type EventAccess,
-  type ReceiveAccess,
-  type Transfer,
-} from './transfer-storage.js';
+import { canRemoveTransfer, type ReceiveAccess, type Transfer } from './transfer-storage.js';
 import { TransferService } from './transfer.service.js';
 
 const RECEIVE_LIFETIME = 10 * 60_000;
@@ -28,48 +24,32 @@ function timing(access: ReceiveAccess) {
 @Injectable()
 export class ReceiveService {
 
-  private readonly receiveChanges = new Subject<string>();
-
-  readonly changes;
-
   private readonly epoch = randomUUID();
 
   constructor(private readonly transfers: TransferService) {
-
-    this.changes = merge(
-      this.receiveChanges,
-      transfers.standard.delivery.changes,
-      transfers.secure.delivery.changes,
-    );
   }
 
   async create(mode: TransferMode) {
 
     const uuid = randomUUID();
 
-    const lifetime = Math.min(RECEIVE_LIFETIME, this.transfers.limits.retention);
+    const expiresAt = Date.now() + Math.min(RECEIVE_LIFETIME, this.transfers.limits.retention);
+
+    const channel = new EventChannel('receive', this.epoch, () => expiresAt);
 
     let closed = false;
 
     // Only the transfer owns this state. Renewing the files never extends QR access.
     const access: ReceiveAccess = {
-      kind: 'receive',
+      ...channel.access(() => !closed),
       id: uuid,
-      epoch: this.epoch,
-      expiresAt: Date.now() + lifetime,
-      revision: 0,
-      writable: () => !closed && Date.now() < access.expiresAt,
-      changed: () => {
-
-        access.revision++;
-
-        this.receiveChanges.next(uuid);
-      },
+      expiresAt,
+      receipt: createGrant(),
       close: () => {
 
         if (!closed) {
           closed = true;
-          access.changed();
+          channel.changed();
         }
       },
     };
@@ -83,22 +63,9 @@ export class ReceiveService {
 
     return this.transfers[mode].runReceive(uuid, authorization, (transfer, access) => ({
       readable: readable(transfer),
+      receiptToken: access.receipt.token,
       ...timing(access),
     }));
-  }
-
-  eventScope(
-    mode: TransferMode,
-    uuid: string,
-    authorization: string | undefined,
-    kind: EventAccess['kind'],
-  ) {
-
-    if (kind !== 'receive') {
-      return this.transfers[mode].delivery.eventScope(kind, uuid, authorization);
-    }
-
-    return this.transfers[mode].runReceive(uuid, authorization, (_, access) => access);
   }
 
   stop(mode: TransferMode, uuid: string, authorization?: string) {
@@ -108,6 +75,8 @@ export class ReceiveService {
     return manager.runReceive(uuid, authorization, async (transfer, access) => {
 
       access.close();
+
+      manager.delivery.changed(transfer, false);
 
       if (canRemoveTransfer(transfer)) {
         await manager.storage.remove(transfer);

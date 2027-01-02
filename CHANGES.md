@@ -4,6 +4,7 @@
 
 ### Added
 
+- Enable per-file burn, private status and receipt events on Standard and Secure Reverse Copy transfers. Close sender access with the invitation while allowing outstanding downloads to finish.
 - Explore the API in [Swagger UI](README.md#swagger-ui) at `/docs` and download the same OpenAPI contract at `/openapi.yaml`. Interactive requests keep the current server and proxy prefix.
 
 ### Improved
@@ -20,8 +21,13 @@
 
 - Require HTTPS for all transfer writes and credentialed reads outside local development. Forward the original HTTPS scheme from the loopback proxy. Plain HTTP requests to protected routes return `403`.
 
+### Breaking Changes
+
+- Return only `files` on public listings. Require a claim on every original GET and a separate `receiptToken` on receive status. Update clients together. The SQLite schema is unchanged by this adjustment.
+
 ### Technical Changes
 
+- Share single-use WebSocket tickets and per-transfer event channels across receive, listing and receipt subscriptions. Remove global change forwarding and cancel queued notifications when the last listener leaves.
 - Give every delivery operation a unique OpenAPI ID and document mode-specific sender snapshots, credentials, limits and response headers.
 - Consolidate file ID rejection tests, expand delivery and event coverage, and refresh the [Standard](README.md#try-a-standard-transfer) and [Reverse Copy](README.md#receive-events) examples and screenshots.
 
@@ -40,7 +46,7 @@
 ### Breaking Changes
 
 - Issue the claim token on the original download GET and require `burn` on every file response. Keep each claim valid while the file and transfer remain available. Send `X-Snap-Copy-Burn: 1` only for protected files.
-- Require the same creation response for both sender routes. Return `writeToken`, `receiptToken` and `recoveryToken` on creation and redemption, accept only `recoveryToken` on the recovery POST, include `receipts` on every file listing and require the subscription kind on event tickets. Use the current contract across all clients.
+- Require the same creation response for both sender routes. Return `writeToken`, `receiptToken` and `recoveryToken` on creation and redemption, accept only `recoveryToken` on the recovery POST and require the subscription kind on event tickets. Use the current contract across all clients.
 - Start with empty upload directories and a fresh SQLite database. Use the Git-ignored `./database/snapcopy.db` locally. Set `DATABASE_PATH` to an external absolute path in production. Build the API and run `npm run db:init` once. Schema 4 adds claims, receipts and delivery settings and requires a clean installation with no import from earlier databases or filesystem metadata.
 
 ### Technical Changes

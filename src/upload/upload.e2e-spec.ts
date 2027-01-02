@@ -61,7 +61,7 @@ describe('Standard uploads (e2e)', () => {
     app = await createTestApp({ UPLOAD_DIR: directory });
     const server = app.getHttpServer();
     await request(server).put('/transfer/' + uuid).expect(409);
-    await request(server).get('/download/' + uuid).expect(200, { receipts: true, files: [] });
+    await request(server).get('/download/' + uuid).expect(200, { files: [] });
     await request(server).get('/download/' + uuid + '/access.json').expect(400);
     const saved = await request(server)
       .post('/upload/' + uuid.toUpperCase())
@@ -178,7 +178,7 @@ describe('Standard uploads (e2e)', () => {
     expect(await readdir(join(directory, '.incoming'))).toEqual([]);
     await request(app.getHttpServer())
       .get(`/download/${groupId}`)
-      .expect(200, { receipts: true, files: [] });
+      .expect(200, { files: [] });
   });
 
   it('refuses a linked group for listing, reading, replacing and deleting an original', async () => {
@@ -209,7 +209,7 @@ describe('Standard uploads (e2e)', () => {
     await link(target, join(group, id));
 
     const server = app.getHttpServer();
-    await request(server).get(`/download/${groupId}`).expect(200, { receipts: true, files: [] });
+    await request(server).get(`/download/${groupId}`).expect(200, { files: [] });
     await request(server).get(`/download/${groupId}/` + id).expect(404);
     await request(server)
       .post(`/upload/${groupId}`)
@@ -268,7 +268,6 @@ describe('Standard uploads (e2e)', () => {
         .get(`/download/${uuid}`)
         .expect(200);
       expect(listing.body).toEqual({
-        receipts: true,
         files: [listItem(retainedUuid, 'keep.txt', 4)],
       });
       await request(app.getHttpServer())
@@ -299,7 +298,7 @@ describe('Standard uploads (e2e)', () => {
       expect(await readdir(join(directory, uuid))).toEqual([]);
       await request(app.getHttpServer())
         .get(`/download/${uuid}`)
-        .expect(200, { receipts: true, files: [] });
+        .expect(200, { files: [] });
     });
 
     it('returns 404 for missing UUIDs, missing files, and repeated deletion', async () => {

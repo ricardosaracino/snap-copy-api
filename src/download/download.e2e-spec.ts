@@ -28,7 +28,7 @@ describe('Standard downloads (e2e)', () => {
       .get(endpoint)
       .expect(200)
       .expect('Cache-Control', 'no-store');
-    expect(response.body).toEqual({ receipts: true, files: [listItem(fileUuid, filename, size)] });
+    expect(response.body).toEqual({ files: [listItem(fileUuid, filename, size)] });
   }
 
   it('keeps the indexed deadline when the modification time changes', async () => {
@@ -66,7 +66,6 @@ describe('Standard downloads (e2e)', () => {
       .get(`/download/${uuid}`)
       .expect(200);
     expect(response.body).toEqual({
-      receipts: true,
       files: expect.arrayContaining([
         listItem(fileUuids[0], 'z-last.txt', 4),
         listItem(fileUuids[1], 'a-first.txt', 5),
@@ -86,7 +85,7 @@ describe('Standard downloads (e2e)', () => {
     await sender(app, groupId);
     await request(app.getHttpServer())
       .get(`/download/${groupId}`)
-      .expect(200, { receipts: true, files: [] });
+      .expect(200, { files: [] });
     await request(app.getHttpServer())
       .get(`/download/${otherId}`)
       .expect(404);
@@ -169,7 +168,6 @@ describe('Standard downloads (e2e)', () => {
       .get(`/download/${groupId}`)
       .expect(200);
     expect(listing.body).toEqual({
-      receipts: true,
       files: expect.arrayContaining(
         fileUuids.map((fileUuid, index) =>
           listItem(fileUuid, files[index].name, files[index].contents.length),

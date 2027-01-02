@@ -124,7 +124,11 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
     const previous = await create();
     const created = await create();
     const { body } = await status().expect(200);
-    expect(body).toEqual({ readable: false, expiresAt: created.expiresAt, serverTime: expect.any(String) });
+    expect(body).toEqual({
+      readable: false, expiresAt: created.expiresAt, serverTime: expect.any(String),
+      receiptToken: expect.stringMatching(/^[\w-]{43}$/),
+    });
+    expect(body.receiptToken).not.toBe(writer);
     await request(server).get(url).query({ mode: other }).auth(writer, { type: 'bearer' }).expect(404);
     await request(server).get(url).auth(writer, { type: 'bearer' }).expect(400);
     await request(server).get(url).query({ mode }).expect(401);
@@ -170,12 +174,10 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
   it('gates the gallery on saved files and a secure manifest, then closes writes alone', async () => {
     await init();
     await create();
-    await upload().set('X-Snap-Copy-Burn', '1').expect(400);
     const saved = (await upload().expect(200)).body;
     expect(saved.uuid).toMatch(uuidV4);
     expect(saved.burn).toBe(false);
-    await request(server).put(prefix + '/transfer/' + uuid + '/burn')
-      .auth(writer, { type: 'bearer' }).send({ fileUuids: [saved.uuid], enabled: true }).expect(404);
+    const { receiptToken } = (await status().expect(200)).body;
     const first = (await status().expect(200)).body;
     expect(first.readable).toBe(!prefix);
     if (prefix) {
@@ -198,13 +200,61 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
     const listing = await request(server).get(prefix + '/download/' + uuid).expect(200);
     expect(listing.body.files).toHaveLength(2);
     expect(listing.body.files).toContainEqual(saved);
-    expect(listing.body.receipts).toBe(false);
+    await request(server).get(prefix + '/transfer/' + uuid + '/status')
+      .auth(receiptToken, { type: 'bearer' }).expect(404);
     const download = await request(server).get(prefix + '/download/' + uuid + '/' + saved.uuid).expect(200);
-    expect(download.headers['x-snap-copy-claim']).toBeUndefined();
+    const claim = download.headers['x-snap-copy-claim'];
+    expect(claim).toMatch(/^[\w-]{43}$/);
+    await request(server).post(prefix + '/transfer/' + uuid + '/claim/' + saved.uuid + '/confirm')
+      .set('X-Snap-Copy-Claim', claim).expect(200, { burned: false });
     expect(download.headers['x-snap-copy-burn']).toBeUndefined();
     await request(server).delete(prefix + '/upload/' + uuid + '/' + saved.uuid)
       .auth(writer, { type: 'bearer' }).expect(401);
     await status().expect(404);
+  });
+
+  it('separates QR write and receipt access and burns only after confirmation', async () => {
+    await init();
+    await create();
+    const route = prefix + '/transfer/' + uuid;
+    const listing = prefix + '/download/' + uuid;
+    const { receiptToken } = (await status().expect(200)).body;
+    const snapshot = (token = receiptToken) => request(server).get(route + '/status').auth(token, { type: 'bearer' });
+    await snapshot(writer).expect(401);
+    await upload(receiptToken).expect(401);
+    await request(server).post(route + '/recover').send({ recoveryToken: receiptToken }).expect(401);
+    if (prefix) {
+      await request(server).put('/secure/manifest/' + uuid).send(manifestFixture)
+        .auth(writer, { type: 'bearer' }).expect(201);
+    }
+    const first = (await upload().set('X-Snap-Copy-Burn', '1').expect(200)).body;
+    const second = (await upload().expect(200)).body;
+    expect(first.burn).toBe(true);
+    const policy = (token: string, fileUuids: string[], enabled: boolean) =>
+      request(server).put(route + '/burn').auth(token, { type: 'bearer' }).send({ fileUuids, enabled });
+    await policy(receiptToken, [second.uuid], true).expect(401);
+    await policy(writer, [first.uuid, second.uuid], true).expect(204);
+    await policy(writer, [second.uuid], false).expect(204);
+    const url = listing + '/' + first.uuid;
+    const path = route + '/claim/' + first.uuid;
+    const header = 'X-Snap-Copy-Claim';
+    const claim = async () => (await request(server).get(url).expect('X-Snap-Copy-Burn', '1').expect(200))
+      .headers['x-snap-copy-claim'];
+    const abandoned = await claim();
+    await request(server).get(url).expect(409);
+    await request(server).delete(path).set(header, abandoned).expect(204);
+    expect((await snapshot().expect(200)).body.receipts).toEqual([]);
+    const token = await claim();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await request(server).post(path + '/confirm').set(header, token).expect(200, { burned: true });
+    }
+    const result = (await snapshot().expect(200)).body;
+    expect(result.receipts).toEqual([{ uuid: first.uuid, burned: true, savedAt: expect.any(String) }]);
+    expect(result.files).toEqual([second]);
+    await request(server).get(url).expect(404);
+    await stop().expect(200);
+    await snapshot().expect(404);
+    await policy(writer, [second.uuid], true).expect(401);
   });
 
   it('rejects publication if revocation races a streaming upload', async () => {
@@ -226,7 +276,7 @@ describe.each(['standard', 'secure'] as const)('%s Reverse Copy', mode => {
       expect(response.statusCode).toBe(401);
       expect(render).not.toHaveBeenCalled();
       expect(store.budget.used).toBe(initial);
-      await request(server).get(prefix + '/download/' + uuid).expect(200, { receipts: false, files: [] });
+      await request(server).get(prefix + '/download/' + uuid).expect(200, { files: [] });
       await upload().expect(401);
     } finally {
       client.destroy();

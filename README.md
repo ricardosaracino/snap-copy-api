@@ -17,11 +17,17 @@ The diagram uses the paths Nest receives after the proxy removes `/api/v2`.
 ```mermaid
 flowchart TD
   docs["Swagger UI · GET /docs"] -->|Renders| contract["OpenAPI contract · GET /openapi.yaml"]
-  EventTicketsController -->|POST /event-tickets| EventsGateway
+  EventTicketsController -->|POST /event-tickets| EventTickets
   EventsAdapter -->|WebSocket /events| EventsGateway
-  EventsGateway <-->|Access and revisions| ReceiveService
+  EventsGateway -->|Consume single-use ticket| EventTickets
+  EventTickets -->|Select mode| TransferService
+  EventTickets -->|Authorize receive access| TransferManager
+  EventTickets -->|Authorize listing or receipt access| Delivery
+  EventsGateway <-->|Subscriptions and revisions| EventChannel
   ReceiveController -->|/receive and /receive/:uuid| ReceiveService
   ReceiveService -->|Select mode| TransferService
+  ReceiveService -->|Create receive channel| EventChannel
+    ReceiveService -->|Invalidate private receipts on stop| Delivery
   EnvironmentController --> TransferService
   CleanupService --> TransferService
   StandardController -->|extends| shared["TransferController (abstract)"]
@@ -36,7 +42,7 @@ flowchart TD
   shared -->|Status, recovery, burn, confirmation and release| Delivery
   TransferReader -->|Claim the original during GET| Delivery
   TransferManager -->|Creates per mode| Delivery
-  ReceiveService -->|Authorize delivery tickets| Delivery
+  Delivery -->|Publish changes| EventChannel
   Delivery -->|Read published files| TransferReader
   Delivery -->|Commit receipts and enforce burn| FileMetadataStore
   Delivery -->|Discard consumed files| TransferStorage
@@ -85,7 +91,7 @@ file or manifest change together with the sender renewal. The database never hol
 
 [Delivery](./src/transfer/delivery.ts) shares the transfer lock and SQLite worker. It issues
 and rotates sender credentials and coordinates [claims and receipts](#sender-recovery-and-receipts).
-For sender-created transfers, the reader reserves the original during GET and returns a claim
+In both directions, the reader reserves the original during GET and returns a claim
 token with the bytes. A failed sender renewal releases the reservation before the response starts.
 For burn, the worker commits the receipt and removes the file row in one transaction. It returns
 the removed sizes for the same disk cleanup and accounting used by replacements. Further reads
@@ -98,11 +104,12 @@ transfer and return its UUID and write token. The selected manager serializes **
 with publication. It checks access before accepting an upload, before processing staged files
 and again at publication.
 
-[`EventsGateway`](./src/events/events.gateway.ts) asks `ReceiveService` to authorize each
-single-use ticket. In the other direction, the service reports changes to the gateway.
-The gateway groups notifications by scope and shares one expiry timer across its listeners.
-It rechecks renewed deadlines when the timer fires.
-It sends revisions over a [shared WebSocket](#receive-events) outside the transfer lock.
+[`EventTickets`](./src/events/event-tickets.ts) checks access with the selected transfer manager
+or its delivery service. [`EventsGateway`](./src/events/events.gateway.ts) consumes a ticket
+once and subscribes the socket to that transfer's [`EventChannel`](./src/events/event-channel.ts).
+Each channel shares one revision and one expiry timer across its listeners. It coalesces changes
+outside the transfer lock, rechecks renewed deadlines and cancels pending work when the last
+listener leaves.
 
 During publication, [storage](./src/transfer/transfer-storage.ts) reserves the original path
 and any preview directory under a new file UUID. `ThumbnailService` renders Standard previews.
@@ -309,18 +316,24 @@ Leave the other receive request bodies empty.
 2. Display the private Web upload link as a QR code. Use `/send/:uuid#<writeToken>` or
    `/secure/send/:uuid#<writeToken>`. The phone reads the token from the fragment, removes
    the fragment from the address bar and keeps the token in memory.
-3. Use `Authorization: Bearer <writeToken>` for status, stop and event ticket requests.
+3. Use `Authorization: Bearer <writeToken>` for receive status, stop and receive event tickets.
    The phone checks `GET /receive/:uuid?mode=standard` and uploads selected files through the
    usual [upload routes](#upload-validation) with the same token. Skip transfer creation.
    Secure Copy uses the returned UUID for local encryption and publishes its manifest as usual.
 4. The receiver checks the same GET endpoint on [live updates](#receive-events) or manual refresh.
-   It returns `serverTime`, `expiresAt` and `readable`. When `readable` is true, open or refresh the
+   It returns `serverTime`, `expiresAt`, `readable` and a distinct `receiptToken`.
+   When `readable` is true, open or refresh the
    download view. Secure Copy requires both a stored file and a published manifest.
 5. Call `DELETE /receive/:uuid?mode=standard` to stop writes. The response contains the final
    `readable` flag. Files already published keep their usual read deadlines.
 
-Keep the QR code private. Anyone who scans it can upload, replace or delete files, delete
-the transfer or stop receiving while write access is open. Use a separate download link
+The sender uses the write token for [burn settings](#sender-recovery-and-receipts) and the
+receipt token for private status and `receipt` event tickets. Both grants expire when receiving
+ends. The API holds the receipt grant in memory and issues no recovery token for this flow.
+Recipients can still confirm existing downloads after the upload window closes.
+
+Keep the QR code private. Anyone who scans it can see receipts, change burn, upload, replace
+or delete files, delete the transfer or stop receiving while write access is open. Use a separate download link
 to share files. Keep the Secure Copy key separate from both links.
 
 The receive deadline is ten minutes after creation or the configured retention period,
@@ -346,11 +359,12 @@ Check again when `receive.changed` announces a newer `rev` for this subscription
 On `scope.ended`, stop listening. Send `unsubscribe` with the same `v` and `sub` and no ticket to
 leave early. Reconnecting requires a fresh ticket and another check for files.
 
-For [sender-created transfers](#sender-recovery-and-receipts), use `kind: "transfer"` for public listing changes without a bearer
+For [both directions](#sender-recovery-and-receipts), use `kind: "transfer"` for public listing changes without a bearer
 and `kind: "receipt"` with the private receipt bearer for sender updates. The mode and ID
 select exactly one transfer. Read the listing on `transfer.changed` and the private status on
 `receipt.changed`. Reconcile on subscribe and reconnect. Rotation ends an old receipt
-subscription. Event payloads omit file names, credentials and receipt details.
+subscription. All three kinds can share a connection. An `unsubscribe` or `scope.ended` frame
+affects only the named `sub`. Event payloads omit file names, credentials and receipt details.
 
 This trace shows the events from a Standard session. After `receive.changed`, the receiver
 checks that the file is readable and stops uploads. The final download succeeds after
@@ -385,7 +399,7 @@ When the first file is ready to upload, create the transfer with `PUT /transfer/
 
 Keep `writeToken` in memory. In both Standard and Secure transfers, send `Authorization: Bearer <writeToken>` on file uploads, manifest publication and deletions. There is no separate `Write-Token` header. For [Reverse Copy](#reverse-copy), use the same `writeToken` returned by `POST /receive`.
 
-Missing or incorrect credentials return `401` for active transfers. A full download GET on a sender-created transfer issues the claim with the original. Download links and their QR codes exclude `writeToken`. Both modes store the token digest and expiry in SQLite.
+Missing or incorrect credentials return `401` for active transfers. A full download GET issues the claim with the original. Download links and their QR codes exclude `writeToken`. Both modes store the token digest and expiry in SQLite.
 
 The transfer starts with the configured retention period. Successful authenticated file reads,
 uploads, file deletions and Secure manifest reads and writes can extend it. The new deadline
@@ -397,7 +411,7 @@ Failed requests, anonymous reads and transfer status checks leave the deadline u
 ### Sender recovery and receipts
 
 Use the paths below for Standard Copy. Add `/secure` for Secure Copy. Reverse Copy uses a
-separate private upload link. Keep credentials out of logs, API URLs and recipient links.
+separate private upload link and skips recovery. Keep credentials out of logs, API URLs and recipient links.
 
 | Request                                        | Credential             | Success                                                                 |
 | ---------------------------------------------- | ---------------------- | ----------------------------------------------------------------------- |
@@ -435,7 +449,7 @@ the required transport check fails.
   private token in `X-Snap-Copy-Claim`. Only protected originals include `X-Snap-Copy-Burn: 1`.
   A protected original allows one outstanding claim. An ordinary original allows eight.
   Additional requests return `409`. The API rejects range requests, tokens
-  submitted on GET and HEAD requests for protected files. Previews and Reverse Copy issue no claims.
+  submitted on GET and HEAD requests for protected files. Previews issue no claims.
 - Keep the token in memory. The API stores its SHA-256 digest. A claim lasts while both the
   file and transfer remain available. An interrupted stream releases the claim. If the client
   disappears after a full response, a protected file can stay reserved until it expires.
@@ -447,7 +461,7 @@ the required transport check fails.
 - Send `DELETE /transfer/:uuid/claim/:fileUuid` with the same header if the burn setting
   changed since listing, verification failed or the client could not start the download.
 
-The public listing's `receipts` field is a boolean. Private sender status returns an array
+Only private sender status returns a `receipts` array
 of `{ uuid, savedAt, burned }` entries in confirmation order, one per file UUID. Burn revokes the original and previews and
 leaves only the receipt until transfer removal. Recipient copies remain outside the API.
 Never expose their storage through a client or service that lacks claim enforcement.
@@ -533,7 +547,7 @@ Both modes share 16 upload slots, 10,000 transfer slots and 10 GiB of storage by
 | `createTransfer`    | `PUT /transfer/:uuid`                  | `201` with the [sender grant](#sender-recovery-and-receipts). |
 | `checkTransfer`     | `HEAD /transfer/:uuid`                 | `204` with `Transfer-Expires-At`.                             |
 | `uploadFile`        | `POST /upload/:uuid`                   | `200` with the saved file's metadata.                         |
-| `listFiles`         | `GET /download/:uuid`                  | `200` with `{ files, receipts }`.                             |
+| `listFiles`         | `GET /download/:uuid`                  | `200` with `{ files }`.                                       |
 | `downloadFile`      | `GET /download/:uuid/:fileUuid`        | `200` with the original file bytes.                           |
 | `getThumbnail`      | `GET /thumbnail/:uuid/:fileUuid`       | `200` with a WebP image.                                      |
 | `getLargeThumbnail` | `GET /thumbnail/large/:uuid/:fileUuid` | `200` with a larger WebP image.                               |
@@ -576,7 +590,6 @@ fileUuid=$(node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).uuid'
 ```
 
 The response is one `FileResponse`. A recipient's `ListFilesResponse` contains an array of those objects in `files`.
-The required `receipts` flag is true for transfers created by the sender and false for Reverse Copy.
 The sender can display the file's expiration immediately without a separate listing request.
 
 Uploading the exact same filename in this transfer replaces the original and any previews. The replacement has a new file UUID. The app keeps the file's contents unchanged and accepts empty files too. It returns `200` once the file is saved and thumbnail processing has finished. A multipart request without the `file` field returns `400`.
@@ -591,7 +604,6 @@ curl "$api/download/$uuid"
 
 ```json
 {
-  "receipts": true,
   "files": [
     {
       "uuid": "84151d7a-37e0-47f3-8d51-3e9307236049",
@@ -610,7 +622,7 @@ Files are listed by upload completion time, oldest first, with the file UUID bre
 
 `expiresAt` is the upload completion time plus `UPLOAD_RETENTION_MINUTES` (60 minutes by default), in ISO 8601 UTC. At that instant, the API omits the file from new listings and returns `404` for new downloads, previews and single-file deletions, even before [cleanup](#storage-and-cleanup). A failed deletion leaves sender access unchanged. Open downloads can finish.
 
-The list includes only indexed originals that are regular files with a single link and the expected size. An empty sender-created transfer returns `{ "files": [], "receipts": true }`. Reverse Copy returns `false` for `receipts`. Missing, linked or expired transfers return `404`. Listings check the indexed files directly. They never enumerate either directory or generate previews.
+The list includes only indexed originals that are regular files with a single link and the expected size. An empty transfer returns `{ "files": [] }`. Missing, linked or expired transfers return `404`. Listings check the indexed files directly. They never enumerate either directory or generate previews.
 
 `size` is the stored size in bytes at publication, or `0` for an empty Standard file. Each preview URL is `null` if that variant was never published, is missing or empty, or points to a link or directory. The other variant can still be available.
 
@@ -694,18 +706,18 @@ The key entered in the UI is `userSecret`. The browser uses it to derive a `wrap
 
 ### Secure API operations
 
-| Operation                | Request                                 | Success                                                         |
-| ------------------------ | --------------------------------------- | --------------------------------------------------------------- |
-| `createSecureTransfer`   | `PUT /secure/transfer/:uuid`            | `201` with the [sender grant](#sender-recovery-and-receipts).   |
-| `checkSecureTransfer`    | `HEAD /secure/transfer/:uuid`           | `204` with `Transfer-Expires-At`.                               |
-| `publishSecureManifest`  | `PUT /secure/manifest/:uuid`            | `201` for the JSON manifest or `204` for an identical retry.    |
-| `uploadSecureFile`       | `POST /secure/upload/:uuid`             | `200` with the saved encrypted file's metadata.                 |
-| `downloadSecureManifest` | `GET /secure/manifest/:uuid`            | `200` with the JSON manifest and `Transfer-Expires-At`.         |
-| `listSecureFiles`        | `GET /secure/download/:uuid`            | `200` with `{ files, receipts }` in the standard listing shape. |
-| `downloadSecureFile`     | `GET /secure/download/:uuid/:fileUuid`  | `200` with encrypted bytes.                                     |
-| `getSecureThumbnail`     | `GET /secure/thumbnail/:uuid/:fileUuid` | `200` with the encrypted preview.                               |
-| `deleteSecureFile`       | `DELETE /secure/upload/:uuid/:fileUuid` | `204` after deleting the file and its preview.                  |
-| `deleteSecureTransfer`   | `DELETE /secure/transfer/:uuid`         | `204` after revoking the token and removing the transfer.       |
+| Operation                | Request                                 | Success                                                       |
+| ------------------------ | --------------------------------------- | ------------------------------------------------------------- |
+| `createSecureTransfer`   | `PUT /secure/transfer/:uuid`            | `201` with the [sender grant](#sender-recovery-and-receipts). |
+| `checkSecureTransfer`    | `HEAD /secure/transfer/:uuid`           | `204` with `Transfer-Expires-At`.                             |
+| `publishSecureManifest`  | `PUT /secure/manifest/:uuid`            | `201` for the JSON manifest or `204` for an identical retry.  |
+| `uploadSecureFile`       | `POST /secure/upload/:uuid`             | `200` with the saved encrypted file's metadata.               |
+| `downloadSecureManifest` | `GET /secure/manifest/:uuid`            | `200` with the JSON manifest and `Transfer-Expires-At`.       |
+| `listSecureFiles`        | `GET /secure/download/:uuid`            | `200` with `{ files }` in the standard listing shape.         |
+| `downloadSecureFile`     | `GET /secure/download/:uuid/:fileUuid`  | `200` with encrypted bytes.                                   |
+| `getSecureThumbnail`     | `GET /secure/thumbnail/:uuid/:fileUuid` | `200` with the encrypted preview.                             |
+| `deleteSecureFile`       | `DELETE /secure/upload/:uuid/:fileUuid` | `204` after deleting the file and its preview.                |
+| `deleteSecureTransfer`   | `DELETE /secure/transfer/:uuid`         | `204` after revoking the token and removing the transfer.     |
 
 The browser prepares the key locally. On the first upload, `PUT /secure/transfer/:uuid` creates the transfer directory and SQLite record and starts the expiry timer. With the returned token, the browser sends `PUT /secure/manifest/:uuid` and `POST /secure/upload/:uuid` in parallel. Either request can finish first.
 

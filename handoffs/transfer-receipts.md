@@ -21,9 +21,9 @@ See the [shared HTTP controller](../src/transfer/transfer.controller.ts), the
 
 ## Implementation
 
-1. Each full GET on a sender-created original returns `X-Snap-Copy-Claim`. The server
+1. Each full original GET in either direction returns `X-Snap-Copy-Claim`. The server
    allows eight pending downloads for an ordinary file and one for a protected file.
-   Previews and Reverse Copy never issue a claim.
+   Previews never issue a claim.
 2. Only fully sent downloads can be released or confirmed. Retry confirmation with the
    same token. Confirming again leaves the original timestamp, result and revisions unchanged.
 3. Only the receipt token reads private status. A first confirmation updates the receipt
@@ -37,7 +37,7 @@ Cover retries, forged claim scope, missing consent, replacement, browser-only do
 
 ## Verification
 
-Every listing includes `receipts`. Sender-created transfers return `true` and Reverse Copy returns `false`.
+The [contract tests](../src/transfer/transfer-routes.spec.ts) keep the public listing limited to `files`. Only the private status response includes a receipt array.
 
 [Delivery](../src/transfer/delivery.ts) checks stream completion before recording a report.
 [Delivery integration tests](../src/transfer/delivery.e2e-spec.ts) exercise premature acknowledgement, retry, replay, repeated downloads

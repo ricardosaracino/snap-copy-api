@@ -38,7 +38,6 @@ export class TransferReader {
 
     return this.manager.run(uuid, authorization, async (transfer) => ({
       files: await this.list(transfer),
-      receipts: !!transfer.delivery,
     }));
   }
 
@@ -88,10 +87,7 @@ export class TransferReader {
           checkFileExpiry(file.expiresAt);
 
           // The file lookup and claim share the transfer queue with burn edits and replacements.
-          const claim =
-            transfer.delivery && !head
-              ? await this.manager.delivery.claim(transfer, file)
-              : undefined;
+          const claim = head ? undefined : await this.manager.delivery.claim(transfer, file);
 
           return {
             ...original,

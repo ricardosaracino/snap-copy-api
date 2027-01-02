@@ -151,8 +151,8 @@ describe('API route contracts', () => {
           properties: { uuid: id, burn: { type: 'boolean' } },
         },
         [listing]: {
-          required: ['files', 'receipts'],
-          properties: { files: { type: 'array', items: ref(file) }, receipts: { type: 'boolean' } },
+          required: ['files'],
+          properties: { files: { type: 'array', items: ref(file) } },
         },
       },
     });

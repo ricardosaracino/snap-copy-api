@@ -18,9 +18,9 @@ info:
     Both transfer PUT routes issue a write, receipt and recovery token. Redeeming the recovery
     token before the transfer expires replaces all three. Keep the sender address private.
 
-    A full GET of a sender-created original issues a claim with the response. Confirm after
+    A full GET of an original in either direction issues a claim with the response. Confirm after
     validating the full file and handing it to the browser for download, or after a native save.
-    Reverse Copy and previews never issue claims. Send X-Snap-Copy-Claim only to confirm
+    Previews never issue claims. Send X-Snap-Copy-Claim only to confirm
     or release the download. An ordinary file allows eight outstanding claims and a burn
     file allows one. Release unconfirmed claims after a failed save. Do not send ranges.
 
@@ -270,6 +270,13 @@ paths:
                 allOf:
                   - $ref: '#/components/schemas/ReceiveTiming'
                   - $ref: '#/components/schemas/ReceiveAvailability'
+                  - type: object
+                    required: [receiptToken]
+                    properties:
+                      receiptToken:
+                        allOf:
+                          - $ref: '#/components/schemas/Token'
+                        description: Read-only status and receipt ticket access until receiving ends.
         '400':
           $ref: '#/components/responses/InvalidReceiveRequest'
         '401':
@@ -1314,7 +1321,6 @@ paths:
                 filesAvailable:
                   summary: A stored report.pdf file
                   value:
-                    receipts: true
                     files:
                       - uuid: 84151d7a-37e0-47f3-8d51-3e9307236049
                         filename: report.pdf
@@ -1326,7 +1332,6 @@ paths:
                 noFiles:
                   summary: Active transfer with no files
                   value:
-                    receipts: true
                     files: []
 
         '400':
@@ -1538,7 +1543,7 @@ components:
 
   headers:
     DownloadClaim:
-      description: Private token issued on a full GET of a sender-created original. Exclusive for burn files. Valid while the file and transfer remain available unless released.
+      description: Private token issued on a full GET of an original in either direction. Exclusive for burn files. Valid while the file and transfer remain available unless released.
       schema: { $ref: '#/components/schemas/Token' }
     DownloadBurn:
       description: Present only on a protected download. Release and refresh if it differs from the listing.
@@ -1569,7 +1574,7 @@ components:
     UploadBurn:
       name: X-Snap-Copy-Burn
       in: header
-      description: Protect a sender-created upload before publication. Omit for Reverse Copy.
+      description: Protect an upload in either direction before publication. Omit to leave burn off.
       schema:
         type: string
         enum: ['1']
@@ -1825,11 +1830,8 @@ components:
 
     SecureListFilesResponse:
       type: object
-      required: [files, receipts]
+      required: [files]
       properties:
-        receipts:
-          type: boolean
-          description: True for sender-created transfers and false for Reverse Copy.
         files:
           type: array
           description: Unexpired files. The configurable upload count defaults to 1,000 per transfer.
@@ -1938,11 +1940,7 @@ components:
       type: object
       required:
         - files
-        - receipts
       properties:
-        receipts:
-          type: boolean
-          description: True for sender-created transfers and false for Reverse Copy.
         files:
           type: array
           description: |

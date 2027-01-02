@@ -40,9 +40,8 @@ from a successful upload and the corresponding entry in `files` in the listing.
 
 Here `:uuid` is the transfer UUID and `:fileUuid` is the returned file object's `uuid`.
 Apply the same rules under `/secure` except for large previews. Reverse Copy uses the same
-file operations. Listings include `receipts: true` for sender-created transfers and
-`receipts: false` for Reverse Copy. Only sender-created originals issue
-[download claims](transfer-receipts.md). Each replacement gets its own burn setting.
+file operations. Public listings contain only `files`. Each full original GET issues a
+[download claim](transfer-receipts.md) in either direction. Each replacement gets its own burn setting.
 
 - Validate a canonical lowercase UUID v4 for each file request. Reject malformed values
   with `400`. Look up the file within the requested mode and transfer. Missing, expired,
@@ -71,7 +70,7 @@ See [SQLite recovery](sqlite-wal.md#cutover-and-recovery) for interrupted operat
 
 [Shared route tests](../src/transfer/transfer.e2e-spec.ts) exercise both modes, including
 malformed IDs, cross-transfer access and rollback. [Reverse Copy tests](../src/transfer/receive.e2e-spec.ts)
-verify the same file identifiers without claims. Run `npm run check` with disposable storage.
+verify claims and receipts against the same file identifiers. Run `npm run check` with disposable storage.
 
 - Upload, list, restart and download. Confirm the same UUID and unchanged bytes throughout.
 - Replace an equal-size file under the same name. Confirm only the new UUID is listed and

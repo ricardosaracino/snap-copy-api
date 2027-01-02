@@ -4,8 +4,8 @@
 
 Give every published file a stable revision for live reconciliation.
 
-[Current listings](../README.md#list-and-download-files) expose stable file UUIDs and a
-receipts flag. [Transfer events](../README.md#receive-events) signal a refresh. Returning the
+[Current listings](../README.md#list-and-download-files) expose file UUIDs and a Boolean `burn`
+setting per file. [Transfer events](../README.md#receive-events) signal a refresh. Returning the
 matching revision in the HTTP snapshot remains proposed.
 
 Related handoffs — [Shared WebSockets](websockets.md)

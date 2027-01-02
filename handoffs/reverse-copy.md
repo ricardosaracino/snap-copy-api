@@ -6,7 +6,11 @@ Reserve a waiting receiver without handing it the sender grant.
 
 **Proposed workflow.** The [current API](../README.md#reverse-copy) creates the transfer immediately. The receiver and anyone with the private upload code share the same write token. Only [event tickets](../README.md#receive-events) are single-use.
 
-Depends on authorized receive scopes and the shared event channel.
+[Receive status](../src/transfer/receive.service.ts) issues a separate receipt token during the
+upload window. [Delivery](../src/transfer/delivery.ts) permits burn edits with the writer and
+private snapshots with the receipt grant. [Reverse Copy tests](../src/transfer/receive.e2e-spec.ts)
+cover both modes, release, confirmation replay and expiry. [Event tests](../src/events/events.e2e-spec.ts)
+cover private and public notifications. Separate approval remains proposed.
 
 Related handoffs — [Shared WebSockets](websockets.md)
 

@@ -24,6 +24,7 @@ import { walkStorage } from '../common/storage-tree.js';
 import { type AccessRecord, createGrant } from '../common/transfer-access.js';
 import { CLEANUP_BATCH_SIZE } from '../common/upload-cleanup.js';
 import { TransferTooLargeException } from '../common/upload-errors.js';
+import type { EventAccess } from '../events/event-channel.js';
 import { issueDelivery } from './delivery.js';
 import type { FileMetadataStore, FileRecord } from './file-metadata.store.js';
 import type { StagedUpload } from './staged-upload.js';
@@ -35,7 +36,7 @@ import {
   stagingDirectory,
   type TransferPaths,
 } from './transfer-paths.js';
-import type { EventKind, TransferMode } from './transfer-routes.js';
+import type { TransferMode } from './transfer-routes.js';
 
 export const TRANSFER_CONCURRENCY = 4;
 
@@ -43,20 +44,10 @@ const MAX_UUID_ATTEMPTS = 5;
 
 const SCAN_BATCH_SIZE = CLEANUP_BATCH_SIZE / TRANSFER_CONCURRENCY;
 
-export interface EventAccess {
-  kind: EventKind;
-  id: string;
-  epoch: string;
-  revision: number;
-  expiresAt: number;
-
-  writable(): boolean;
-}
-
 export interface ReceiveAccess extends EventAccess {
-  kind: 'receive';
-
-  changed(): void;
+  id: string;
+  expiresAt: number;
+  receipt: ReturnType<typeof createGrant>;
 
   close(): void;
 }
@@ -79,10 +70,7 @@ export function canRemoveTransfer(transfer: Transfer) {
   }
 
   return Boolean(
-    transfer.receiveId &&
-    !transfer.count &&
-    !transfer.pending.size &&
-    !transfer.receive?.writable(),
+    transfer.receiveId && !transfer.count && !transfer.pending.size && !transfer.receive?.active(),
   );
 }
 

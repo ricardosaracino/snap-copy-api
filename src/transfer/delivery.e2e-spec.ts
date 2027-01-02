@@ -189,8 +189,8 @@ describe.each(['', '/secure'])('Delivery %s', prefix => {
     const first = (await upload().expect(200)).body.uuid;
     const second = (await upload().expect(200)).body.uuid;
     const delivery = app.get(TransferService)[mode].delivery;
-    const listingScope = await delivery.eventScope('transfer', uuid);
-    const receiptScope = await delivery.eventScope('receipt', uuid, receipt);
+    const { channel: listingScope } = await delivery.eventScope('transfer', uuid);
+    const { channel: receiptScope } = await delivery.eventScope('receipt', uuid, receipt);
     await policy([first], true).expect(204);
     await policy([first], true).expect(204);
     expect([listingScope.revision, receiptScope.revision]).toEqual([1, 1]);
@@ -284,7 +284,6 @@ describe.each(['', '/secure'])('Delivery %s', prefix => {
     await request(server).get(prefix + '/thumbnail/' + uuid + '/' + id).expect(404);
     const visible = (await request(server).get(listing).expect(200)).body;
     expect(visible.files.map((file: { uuid: string }) => file.uuid)).toEqual([other]);
-    expect(visible.receipts).toBe(true);
     expect(visible.files[0].burn).toBe(false);
     expect((await status()).body.receipts).toEqual([
       { uuid: id, burned: true, savedAt: expect.any(String) },

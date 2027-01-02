@@ -247,7 +247,7 @@ function prepareQueries() {
       SELECT 1 FROM files WHERE uuid = ? UNION ALL SELECT 1 FROM receipts WHERE file_uuid = ?
     `),
     deliveryGroup: db.prepare(`
-      SELECT id FROM transfers WHERE mode = ? AND uuid = ? AND delivery_json IS NOT NULL
+      SELECT id, receive_id AS receiveId FROM transfers WHERE mode = ? AND uuid = ?
         AND expires_at > ?
     `),
     rotate: db.prepare('UPDATE transfers SET delivery_json = ?, token_digest = ? WHERE id = ?'),
@@ -379,6 +379,10 @@ function deliver(mode: TransferMode, uuid: string, action: DeliveryAction): Deli
   const id = group['id'];
 
   if (action.type === 'rotate') {
+    if (group['receiveId'] !== null) {
+      return 'conflict';
+    }
+
     queries.rotate.run(JSON.stringify(action.access), action.writerDigest, id);
 
     return 'ok';

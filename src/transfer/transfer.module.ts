@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { SqliteFileMetadataStore } from '../database/database.service.js';
 import { EventTicketsController } from '../events/event-tickets.controller.js';
+import { EventTickets } from '../events/event-tickets.js';
 import { EventsGateway } from '../events/events.gateway.js';
 import { EnvironmentController } from './environment.controller.js';
 import { FileMetadataStore } from './file-metadata.store.js';
@@ -14,6 +15,7 @@ import { TransferService } from './transfer.service.js';
     { provide: FileMetadataStore, useClass: SqliteFileMetadataStore },
     TransferService,
     ReceiveService,
+    EventTickets,
     EventsGateway,
   ],
   exports: [TransferService],

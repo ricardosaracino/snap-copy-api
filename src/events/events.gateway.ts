@@ -1,4 +1,4 @@
-import { type OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
+import type { OnModuleDestroy } from '@nestjs/common';
 import {
   ConnectedSocket,
   MessageBody,
@@ -7,23 +7,17 @@ import {
   SubscribeMessage,
   WebSocketGateway,
 } from '@nestjs/websockets';
-import type { Subscription } from 'rxjs';
 import { WebSocket } from 'ws';
-import { createGrant, grantDigest } from '../common/transfer-access.js';
-import { ReceiveService } from '../transfer/receive.service.js';
-import { type TransferMode, transferRoutes } from '../transfer/transfer-routes.js';
-import type { EventAccess } from '../transfer/transfer-storage.js';
+import { type EventKind, transferRoutes } from '../transfer/transfer-routes.js';
+import type { EventAccess } from './event-channel.js';
+import { EventTickets } from './event-tickets.js';
 import { type EventFrame, FRAME_EVENT, FRAME_VERSION, MAX_BUFFERED } from './events.adapter.js';
-
-const TICKET_LIFETIME_MS = 30_000;
 
 const HEARTBEAT_INTERVAL_MS = 25_000;
 
 const PONG_TIMEOUT_MS = 10_000;
 
 const SUBSCRIBE_TIMEOUT_MS = 5_000;
-
-const MAX_TICKETS = 10_000;
 
 const MAX_CLIENTS = 10_000;
 
@@ -33,24 +27,9 @@ const MAX_SUBSCRIPTIONS = 8;
 
 const MAX_FRAMES_PER_SECOND = 32;
 
-// Node clamps longer timers to one millisecond. A transfer can live longer than 24 days.
-const MAX_DELAY_MS = 2_147_483_647;
-
-interface Ticket {
-  scope: EventAccess;
-  expiresAt: number;
-  timer: NodeJS.Timeout;
-}
-
-interface Channel {
-  listeners: Set<(ended: boolean) => void>;
-  expiry: NodeJS.Timeout;
-  pending?: NodeJS.Immediate;
-}
-
 type ServerFrame =
   | {
-      type: 'subscribed' | `${EventAccess['kind']}.changed` | 'scope.ended';
+      type: 'subscribed' | `${EventKind}.changed` | 'scope.ended';
       sub: string;
       epoch: string;
       rev: number;
@@ -129,76 +108,11 @@ function send(socket: WebSocket, frame: ServerFrame) {
 @WebSocketGateway({ path: transferRoutes.events })
 export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, OnModuleDestroy {
 
-  private readonly tickets = new Map<string, Ticket>();
-
   private readonly clients = new Map<WebSocket, Client>();
-
-  private readonly channels = new Map<string, Channel>();
-
-  private readonly changes: Subscription;
 
   private idle = 0;
 
-  constructor(private readonly receive: ReceiveService) {
-
-    this.changes = receive.changes.subscribe((id) => {
-
-      const channel = this.channels.get(id);
-
-      if (!channel || channel.pending) {
-        return;
-      }
-
-      // Coalesce committed changes and never send frames inside the transfer operation queue.
-      channel.pending = setImmediate(() => {
-
-        channel.pending = undefined;
-
-        channel.listeners.forEach((notify) => notify(false));
-      });
-    });
-  }
-
-  async issue(
-    mode: TransferMode,
-    id: string,
-    authorization: string | undefined,
-    kind: EventAccess['kind'],
-  ) {
-
-    const scope = await this.receive.eventScope(mode, id, authorization, kind);
-
-    if (this.tickets.size >= MAX_TICKETS) {
-      throw new ServiceUnavailableException();
-    }
-
-    const { token, digest } = createGrant();
-
-    const expiresAt = Math.min(Date.now() + TICKET_LIFETIME_MS, scope.expiresAt);
-
-    const timer = setTimeout(() => this.tickets.delete(digest), expiresAt - Date.now());
-
-    this.tickets.set(digest, { scope, expiresAt, timer });
-
-    return { ticket: token, expiresAt: new Date(expiresAt).toISOString() };
-  }
-
-  private consume(token: string) {
-
-    const digest = grantDigest(token);
-
-    const ticket = this.tickets.get(digest);
-
-    if (ticket) {
-      this.tickets.delete(digest);
-      clearTimeout(ticket.timer);
-
-      if (ticket.expiresAt > Date.now() && ticket.scope.writable()) {
-        return ticket.scope;
-      }
-    }
-
-    return undefined;
+  constructor(private readonly tickets: EventTickets) {
   }
 
   private waitForSubscription(socket: WebSocket, client: Client) {
@@ -286,110 +200,66 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
     const { subscriptions } = client;
 
     if (frame.type === 'unsubscribe') {
-      subscriptions.get(sub)?.();
+      this.unsubscribe(socket, client, sub);
     } else if (subscriptions.has(sub)) {
       send(socket, { type: 'error', code: 'DUPLICATE', sub });
     } else if (subscriptions.size >= MAX_SUBSCRIPTIONS) {
       send(socket, { type: 'error', code: 'CAPACITY', sub });
     } else {
-      const scope = this.consume(frame.ticket);
+      const access = this.tickets.consume(frame.ticket);
 
-      if (!scope) {
+      if (!access) {
         return send(socket, { type: 'error', code: 'DENIED', sub });
       }
 
-      this.listen(socket, client, sub, scope);
+      this.subscribe(socket, client, sub, access);
     }
   }
 
-  private channel(scope: EventAccess) {
-
-    const existing = this.channels.get(scope.id);
-
-    if (existing) {
-      return existing;
-    }
-
-    // Recheck the deadline after a sender renewal.
-    const listeners: Channel['listeners'] = new Set();
-
-    const schedule = () => setTimeout(expire, Math.min(scope.expiresAt - Date.now(), MAX_DELAY_MS));
-
-    function expire() {
-
-      if (scope.expiresAt > Date.now()) {
-        channel.expiry = schedule();
-      } else {
-        listeners.forEach((notify) => notify(true));
-      }
-    }
-
-    const channel: Channel = { listeners, expiry: schedule() };
-
-    this.channels.set(scope.id, channel);
-
-    return channel;
-  }
-
-  private listen(socket: WebSocket, client: Client, sub: string, scope: EventAccess) {
+  private subscribe(socket: WebSocket, client: Client, sub: string, access: EventAccess) {
 
     this.stopWaiting(client);
 
-    const channel = this.channel(scope);
+    const { channel } = access;
 
-    const { epoch } = scope;
+    const { epoch, kind } = channel;
 
-    let rev = scope.revision;
+    let rev = channel.revision;
 
-    const remove = () => {
+    const detach = channel.subscribe(() => {
 
-      channel.listeners.delete(notify);
-
-      if (!channel.listeners.size) {
-        clearTimeout(channel.expiry);
-
-        if (channel.pending) {
-          clearImmediate(channel.pending);
-        }
-
-        this.channels.delete(scope.id);
+      if (!access.active()) {
+        send(socket, { type: 'scope.ended', sub, epoch, rev: channel.revision });
+        this.unsubscribe(socket, client, sub);
+      } else if (channel.revision > rev) {
+        rev = channel.revision;
+        send(socket, { type: `${kind}.changed`, sub, epoch, rev });
       }
+    });
 
-      client.subscriptions.delete(sub);
-
-      if (!client.subscriptions.size && this.clients.has(socket)) {
-        this.waitForSubscription(socket, client);
-      }
-    };
-
-    const notify = (ended: boolean) => {
-
-      if (ended || !scope.writable()) {
-        send(socket, { type: 'scope.ended', sub, epoch, rev: scope.revision });
-        remove();
-
-        return;
-      }
-
-      if (scope.revision > rev) {
-        rev = scope.revision;
-        send(socket, { type: `${scope.kind}.changed`, sub, epoch, rev });
-      }
-    };
-
-    client.subscriptions.set(sub, remove);
-
-    channel.listeners.add(notify);
+    client.subscriptions.set(sub, detach);
 
     send(socket, { type: 'subscribed', sub, epoch, rev });
   }
 
+  private unsubscribe(socket: WebSocket, client: Client, sub: string) {
+
+    const detach = client.subscriptions.get(sub);
+
+    if (!detach) {
+      return;
+    }
+
+    detach();
+
+    client.subscriptions.delete(sub);
+
+    if (!client.subscriptions.size) {
+      this.waitForSubscription(socket, client);
+    }
+  }
+
   onModuleDestroy() {
-
-    this.changes.unsubscribe();
-
-    this.tickets.forEach((ticket) => clearTimeout(ticket.timer));
-    this.tickets.clear();
 
     this.clients.forEach((_, socket) => {
 

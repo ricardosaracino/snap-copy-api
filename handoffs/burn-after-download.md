@@ -8,6 +8,9 @@ Depends on the receipt contract and server-enforced exclusive claims.
 
 Related handoffs — [Transfer receipts](transfer-receipts.md)
 
+[Reverse Copy](reverse-copy.md) uses the same burn and confirmation routes. The scanned writer
+can edit eligible files until the receive deadline. Download claims follow file availability.
+
 ## Delivery requirements
 
 Burn defaults off. A sender can toggle **Burn all** and individual fire icons. Apply the setting before publication for queued files. Lock changes during a claim. Explain that only a confirmed download removes the server copy. Web confirms after validation, any local decryption and browser dispatch. A later cancelled save can still burn the original. Clients without claim support must decline protected originals.

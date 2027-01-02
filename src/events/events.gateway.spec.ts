@@ -1,19 +1,15 @@
 import { EventEmitter } from 'node:events';
-import { Subject } from 'rxjs';
 import type { WebSocket } from 'ws';
-import type { ReceiveService } from '../transfer/receive.service.js';
+import type { TransferService } from '../transfer/transfer.service.js';
+import { EventChannel } from './event-channel.js';
+import { EventTickets } from './event-tickets.js';
 import { EventsGateway } from './events.gateway.js';
 
 describe('EventsGateway', () => {
-  const changes = new Subject<string>();
-  const scope = {
-    kind: 'receive' as const,
-    id: 'uuid',
-    epoch: 'first',
-    writable: () => scope.expiresAt > Date.now(),
-    revision: 0,
-    expiresAt: 0,
-  };
+  const scope = { kind: 'receive', mode: 'standard', id: 'uuid' } as const;
+  let expiresAt: number;
+  let channel: EventChannel;
+  let tickets: EventTickets;
   let events: EventsGateway;
   let client: WebSocket;
   const send = vi.fn();
@@ -23,9 +19,13 @@ describe('EventsGateway', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.clearAllMocks();
-    scope.revision = 0;
-    scope.expiresAt = Date.now() + 60_000;
-    events = new EventsGateway({ changes, eventScope: () => scope } as unknown as ReceiveService);
+    expiresAt = Date.now() + 60_000;
+    channel = new EventChannel('receive', 'first', () => expiresAt);
+    const access = channel.access(() => true);
+    tickets = new EventTickets({
+      standard: { runReceive: vi.fn().mockResolvedValue(access) },
+    } as unknown as TransferService);
+    events = new EventsGateway(tickets);
     client = Object.assign(new EventEmitter(), {
       readyState: 1,
       bufferedAmount: 0,
@@ -38,18 +38,19 @@ describe('EventsGateway', () => {
 
   afterEach(() => {
     events.onModuleDestroy();
+    tickets.onModuleDestroy();
     vi.useRealTimers();
   });
 
   async function subscribe(sub = 'client') {
-    const { ticket } = await events.issue('standard', scope.id, 'Bearer mock', scope.kind);
+    const { ticket } = await tickets.issue(scope, 'Bearer mock');
     events.message(client, { v: 1, type: 'subscribe', sub, ticket });
   }
 
   it('expires an unused ticket without ending the receive session', async () => {
     events.handleDisconnect(client);
-    const { ticket, expiresAt } = await events.issue('standard', scope.id, 'Bearer mock', scope.kind);
-    expect(Date.parse(expiresAt)).toBe(Date.now() + 30_000);
+    const { ticket, expiresAt: deadline } = await tickets.issue(scope, 'Bearer mock');
+    expect(Date.parse(deadline)).toBe(Date.now() + 30_000);
     vi.advanceTimersByTime(30_000);
     expect(vi.getTimerCount()).toBe(0);
 
@@ -60,25 +61,62 @@ describe('EventsGateway', () => {
     expect(JSON.parse(send.mock.lastCall![0])).toMatchObject({ type: 'subscribed', sub: 'client' });
   });
 
+  it('bounds tickets by the channel deadline and keeps rejected duplicates unused', async () => {
+    expiresAt = Date.now() + 2_000;
+    await subscribe();
+    const { ticket, expiresAt: deadline } = await tickets.issue(scope);
+    expect(Date.parse(deadline)).toBe(expiresAt);
+    events.message(client, { v: 1, type: 'subscribe', sub: 'client', ticket });
+    expect(JSON.parse(send.mock.lastCall![0])).toMatchObject({ code: 'DUPLICATE' });
+    events.message(client, { v: 1, type: 'subscribe', sub: 'second', ticket });
+    expect(JSON.parse(send.mock.lastCall![0])).toMatchObject({ type: 'subscribed', sub: 'second' });
+    vi.advanceTimersByTime(2000);
+    expect(send.mock.calls.slice(-2).map(([raw]) => JSON.parse(raw))).toEqual(
+      ['client', 'second'].map(sub => ({ v: 1, type: 'scope.ended', epoch: 'first', sub, rev: 0 })),
+    );
+  });
+
   it('coalesces changes outside publication and ignores unrelated or disconnected clients', async () => {
     await subscribe();
-    scope.revision++;
-    changes.next('other');
+    const other = new EventChannel('receive', 'first', () => expiresAt);
+    other.changed();
     vi.advanceTimersByTime(1);
     expect(send).toHaveBeenCalledTimes(1);
-    changes.next(scope.id);
-    scope.revision++;
-    changes.next(scope.id);
+    channel.changed();
+    channel.changed();
     expect(send).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(1);
     expect(send).toHaveBeenCalledTimes(2);
     expect(JSON.parse(send.mock.lastCall![0])).toMatchObject({ type: 'receive.changed', rev: 2 });
-    scope.revision++;
-    changes.next(scope.id);
+    channel.changed();
     events.handleDisconnect(client);
     vi.advanceTimersByTime(1);
     expect(send).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('cancels queued changes on the last unsubscribe and can immediately resubscribe', async () => {
+    await subscribe();
+    channel.changed();
+    events.message(client, { v: 1, type: 'unsubscribe', sub: 'client' });
+    await subscribe();
+    expect(JSON.parse(send.mock.lastCall![0])).toMatchObject({ type: 'subscribed', rev: 1 });
+    channel.changed();
+    vi.advanceTimersByTime(1);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(send.mock.lastCall![0])).toMatchObject({ type: 'receive.changed', rev: 2 });
+  });
+
+  it('cancels outstanding tickets, heartbeats, expiry and pending changes on shutdown', async () => {
+    await subscribe();
+    const { ticket } = await tickets.issue(scope);
+    channel.changed();
+    events.onModuleDestroy();
+    tickets.onModuleDestroy();
+    expect(tickets.consume(ticket)).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(client.listenerCount('pong')).toBe(0);
+    expect(terminate).toHaveBeenCalledOnce();
   });
 
   it('removes only its own heartbeat listener and deadline on disconnect', async () => {
@@ -97,8 +135,7 @@ describe('EventsGateway', () => {
     send.mockImplementationOnce(() => {
       throw new Error('disconnected');
     });
-    scope.revision++;
-    changes.next(scope.id);
+    channel.changed();
     vi.advanceTimersByTime(1);
     expect(terminate).toHaveBeenCalledOnce();
   });
@@ -106,16 +143,16 @@ describe('EventsGateway', () => {
   it('caps long timers and rechecks a renewed deadline before ending the scope', async () => {
     const timers = vi.spyOn(globalThis, 'setTimeout');
     try {
-      scope.expiresAt = Date.now() + 30 * 86_400_000;
+      expiresAt = Date.now() + 30 * 86_400_000;
       await subscribe();
       expect(timers).toHaveBeenLastCalledWith(expect.any(Function), 2_147_483_647);
-      vi.setSystemTime(scope.expiresAt);
+      vi.setSystemTime(expiresAt);
       const expire = timers.mock.lastCall![0] as () => void;
-      scope.expiresAt += 60_000;
+      expiresAt += 60_000;
       expire();
       expect(timers).toHaveBeenLastCalledWith(expire, 60_000);
       expect(send).toHaveBeenCalledOnce();
-      vi.setSystemTime(scope.expiresAt);
+      vi.setSystemTime(expiresAt);
       expire();
       expect(JSON.parse(send.mock.lastCall![0])).toMatchObject({ type: 'scope.ended' });
     } finally {
@@ -128,8 +165,7 @@ describe('EventsGateway', () => {
     const timers = vi.getTimerCount();
     await subscribe('second');
     expect(vi.getTimerCount()).toBe(timers);
-    scope.revision++;
-    changes.next(scope.id);
+    channel.changed();
     vi.advanceTimersByTime(1);
     expect(vi.getTimerCount()).toBe(timers);
     events.message(client, { v: 1, type: 'unsubscribe', sub: 'first' });
