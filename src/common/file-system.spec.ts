@@ -131,6 +131,11 @@ describe('file access error handling', () => {
     await expect(streamRegularFile('file')).rejects.toBe(failure);
   });
 
+  it('stops at the advertised length without a second read for EOF', async () => {
+    await streamRegularFile('file');
+    expect(createReadStream).toHaveBeenCalledWith({ end: 41 });
+  });
+
   it('closes the handle if creating the stream fails', async () => {
     const failure = new Error('cannot create stream');
     createReadStream.mockImplementation(() => {

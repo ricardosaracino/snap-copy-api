@@ -1,5 +1,6 @@
 ## Release 2.2.0
 
+- Confirm fast downloads more reliably in both sharing modes.
 - See which files transferred and turn on burn when sending from a phone to a computer.
 - Refresh the sender page to keep managing uploaded files. Keep the address private. Earlier copies stop working after a refresh.
 - Enter your original Secure Copy key to unlock your files again.

@@ -13,6 +13,18 @@ Run `git status --short` and review the relevant diff before editing. Preserve u
 | Receive events | Check [receive access](src/transfer/receive.controller.ts) and the [event gateway](src/events/events.gateway.ts) together when changing subscriptions.                                      |
 | Verification   | Use [local development](README.md#local-development) and `npm run check` with isolated test storage. Keep database initialization separate from ordinary startup.                           |
 
+## Current contract and clean deployments
+
+- No backward compatibility and no migrations. Keep one current API, event protocol, client
+  format and complete database schema. Remove superseded code, adapters and examples.
+  Update tests and affected documentation in the same change. Never negotiate a legacy format.
+- Coordinate breaking changes across the suite. Every API deployment or rollback starts
+  with empty transfer storage and the target schema. Follow the
+  [Ops reset procedure](https://github.com/ricardosaracino/snap-copy-ops/blob/main/handoffs/sqlite-wal.md).
+  Ordinary restarts reuse the current store. Never reset on startup or erase users’ saved copies.
+- Avoid Angular `@defer` and RxJS `defer()`. Keep cancellation, cleanup and retry behavior
+  covered by tests.
+
 ## Git permissions
 
 - Leave edits unstaged for review by default. A request to commit authorizes staging and committing the requested work. A request to push also authorizes the necessary commit and a normal push to the requested branch, including `main` when specified.
@@ -51,7 +63,7 @@ For a new brief, use `handoffs/<topic>.md`. Record the goal, owning component, c
 ## Storage changes
 
 - Always assume a clean installation. Transfer data is short-lived and disposable.
-  Skip backups and migrations unless explicitly requested. Never add legacy readers.
+  Never back up or migrate transfer data. Never add legacy readers.
 - A request to reset or reinstall local storage covers the database and all transfer files.
   Stop the API and verify the configured local paths. Empty both Standard and Secure upload
   directories, including thumbnails and temporary uploads. Remove the SQLite database, its
@@ -223,7 +235,7 @@ Maintain two changelog files in the project root.
 - Maintain a comprehensive history without character limits.
 - Include features, improvements, bug fixes, performance optimizations, security updates, breaking changes, dependency updates, and technical improvements.
 - Include relevant architectural, infrastructure, and build changes.
-- Document required migration or upgrade steps.
+- Document clean deployment and coordinated release steps.
 - Use descriptive Markdown bullet points.
 - Group changes under the following headings, omitting empty sections.
   - `### Added`

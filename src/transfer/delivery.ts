@@ -95,7 +95,7 @@ export class Delivery {
 
   private readonly epoch = randomUUID();
 
-  private readonly channels = new WeakMap<Transfer, Record<DeliveryKind, EventChannel>>();
+  private readonly channels = new WeakMap<Transfer, Partial<Record<DeliveryKind, EventChannel>>>();
 
   constructor(private readonly manager: TransferManager) {
   }
@@ -125,11 +125,11 @@ export class Delivery {
 
     const channels = this.channels.get(transfer);
 
-    channels?.receipt.changed();
+    channels?.receipt?.changed();
 
     if (publicChange) {
       transfer.receive?.channel.changed();
-      channels?.transfer.changed();
+      channels?.transfer?.changed();
     }
   }
 
@@ -142,20 +142,15 @@ export class Delivery {
       let channels = this.channels.get(transfer);
 
       if (!channels) {
-        const expiresAt = () => transfer.expiresAt;
-
-        channels = {
-          receipt: new EventChannel(
-            'receipt',
-            this.epoch,
-            () => transfer.receive?.expiresAt ?? transfer.expiresAt,
-          ),
-          transfer: new EventChannel('transfer', this.epoch, expiresAt),
-        };
+        channels = {};
         this.channels.set(transfer, channels);
       }
 
-      return channels[kind].access(() => !transfer.removedPath && allowed());
+      const channel = (channels[kind] ??= new EventChannel(kind, this.epoch, () =>
+        kind === 'receipt' && transfer.receive ? transfer.receive.expiresAt : transfer.expiresAt,
+      ));
+
+      return channel.access(() => !transfer.removedPath && allowed());
     });
   }
 

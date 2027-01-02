@@ -346,6 +346,10 @@ Using the closed token for a file operation returns `401`.
 
 ### Receive events
 
+A sender needs only the `receipt` scope. Its private status includes files and receipts,
+so a deletion also sends `receipt.changed`. A separate public subscription would duplicate
+refreshes. The API allocates each channel on its first authorized request.
+
 Call `POST /event-tickets` with the bearer token and `{"kind":"receive","mode":"standard","id":"<uuid>"}`.
 The ticket expires within 30 seconds. Send it once inside a JSON text frame on
 `wss://snapcopy.cc/api/v2/events`. Keep credentials out of API URLs, logs and subprotocols.
@@ -850,28 +854,27 @@ npm run check
 npm audit
 ```
 
-| Command                | Purpose                                                                                               |
-| ---------------------- | ----------------------------------------------------------------------------------------------------- |
-| `npm run check`        | Run all local checks and build the application.                                                       |
-| `npm start`            | Compile and start the application.                                                                    |
-| `npm run start:dev`    | Compile and restart on changes.                                                                       |
-| `npm run start:debug`  | Start watch mode with the Node debugger.                                                              |
-| `npm run build`        | Compile `dist/main.js` and copy the OpenAPI contract to `dist/openapi.yaml`.                          |
-| `npm run db:init`      | Create a fresh SQLite database and identity after building the API. Run once per installation.        |
-| `npm run start:prod`   | Run the compiled app. Build it first.                                                                 |
-| `npm run typecheck`    | Check TypeScript, including unused locals and parameters, without emitting JavaScript.                |
-| `npm test`             | Run unit tests once.                                                                                  |
-| `npm run test:watch`   | Run unit tests in watch mode.                                                                         |
-| `npm run test:e2e`     | Run HTTP and WebSocket end-to-end tests.                                                              |
-| `npm run test:cov`     | Run unit tests with coverage.                                                                         |
-| `npm run test:debug`   | Run unit tests with the Node debugger.                                                                |
-| `npm run lint`         | Run type-aware Oxlint on the application, tests, helpers, scripts and Vitest configurations.          |
-| `npm run lint:fix`     | Apply available Oxlint fixes. Review the changes before committing.                                   |
-| `npm run format`       | Format all supported project files with Prettier, respecting the project ignore rules.                |
-| `npm run format:check` | Check formatting without writing files.                                                               |
-| `npm run deploy`       | Invoke the Nest CLI's Mau deployment workflow. See [Droplet deployment](#droplet-deployment) instead. |
+| Command                | Purpose                                                                                        |
+| ---------------------- | ---------------------------------------------------------------------------------------------- |
+| `npm run check`        | Run all local checks and build the application.                                                |
+| `npm start`            | Compile and start the application.                                                             |
+| `npm run start:dev`    | Compile and restart on changes.                                                                |
+| `npm run start:debug`  | Start watch mode with the Node debugger.                                                       |
+| `npm run build`        | Compile `dist/main.js` and copy the OpenAPI contract to `dist/openapi.yaml`.                   |
+| `npm run db:init`      | Create a fresh SQLite database and identity after building the API. Run once per installation. |
+| `npm run start:prod`   | Run the compiled app. Build it first.                                                          |
+| `npm run typecheck`    | Check TypeScript, including unused locals and parameters, without emitting JavaScript.         |
+| `npm test`             | Run unit tests once.                                                                           |
+| `npm run test:watch`   | Run unit tests in watch mode.                                                                  |
+| `npm run test:e2e`     | Run HTTP and WebSocket end-to-end tests.                                                       |
+| `npm run test:cov`     | Run unit tests with coverage.                                                                  |
+| `npm run test:debug`   | Run unit tests with the Node debugger.                                                         |
+| `npm run lint`         | Run type-aware Oxlint on the application, tests, helpers, scripts and Vitest configurations.   |
+| `npm run lint:fix`     | Apply available Oxlint fixes. Review the changes before committing.                            |
+| `npm run format`       | Format all supported project files with Prettier, respecting the project ignore rules.         |
+| `npm run format:check` | Check formatting without writing files.                                                        |
 
-The `overrides` in [package.json](./package.json) replace specific transitive versions used by the Nest CLI, Mau and the WebSocket adapter. Recheck them when upgrading those tools. Use `npm audit --omit=dev` to check just the production tree.
+The `overrides` in [package.json](./package.json) replace specific transitive versions used by the Nest CLI and the WebSocket adapter. Recheck them when upgrading those tools. Use `npm audit --omit=dev` to check just the production tree.
 
 Vitest runs feature tests beside the code under `src/` and checks the formatting plugin under `scripts/`. The HTTP suites use [createTestApp](./test/create-test-app.ts) to apply the same [HTTP setup](./src/configure-http.ts) as the server, with temporary storage and a mock mail sender. The production build excludes tests and helpers. Prettier respects [.prettierignore](./.prettierignore), including the test and fixture exclusions.
 
@@ -889,6 +892,11 @@ npm.cmd run test:e2e
 On Linux or macOS, use `FFMPEG_PATH=/path/to/ffmpeg npm run test:e2e`, or leave it unset when FFmpeg is on PATH.
 
 ## Droplet deployment
+
+Use the [Ops guide](https://github.com/ricardosaracino/snap-copy-ops#deploy-the-api)
+with this build. Deploy `dist/openapi.yaml` with the server and installer. Verify schema 4
+before reopening traffic. The production install skips lifecycle scripts. Scarf installation
+analytics are disabled in [package.json](package.json).
 
 Deploy the API and its clients together. The API supports only the current contract. Keep the `/api/v2`
 prefix, the sender authorization header and [WebSocket upgrades](#receive-events) for

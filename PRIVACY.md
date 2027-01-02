@@ -1,6 +1,6 @@
 # Snap Copy API Privacy Policy
 
-Last updated: 2026-12-29
+Last updated: 2027-01-02
 
 You can use Snap Copy to share files by link or QR code without creating an account.
 Keep both private. Anyone who receives a link or QR code can pass it on.
@@ -38,7 +38,9 @@ file and preview sizes, creation times and expiry times. It also holds the Rever
 identifier and Secure Copy encryption details when applicable. Secure Copy filenames stay
 encrypted in the database.
 
-For transfers with receipts we store hashes of the receipt and recovery tokens. The sender
+For sender-created transfers we store hashes of the receipt and recovery tokens. Reverse
+Copy keeps its separate receipt credential in memory while receiving is open and has no
+recovery token. Single-use event tickets expire within 30 seconds. The Web sender
 page address includes a private token in the part after the # sign. Your browser may keep it
 in history. Anyone with that address can take control of the transfer and delete files.
 Reopening the address replaces all three sender tokens. Secure Copy still requires the original

@@ -265,7 +265,8 @@ export async function streamRegularFile(path: string, limit = Infinity, minimum 
 
   try {
 
-    return { size, stream: file.createReadStream() };
+    // Bound reads to the advertised size. A separate EOF read can race a fast confirmation.
+    return { size, stream: file.createReadStream({ end: Math.max(0, size - 1) }) };
 
   } catch (error) {
 

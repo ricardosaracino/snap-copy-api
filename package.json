@@ -5,12 +5,17 @@
   "private": true,
   "license": "MIT",
   "type": "module",
+  "allowScripts": {
+    "@scarf/scarf": false
+  },
+  "scarfSettings": {
+    "enabled": false
+  },
   "scripts": {
     "build": "nest build",
     "postbuild": "node -e \"require('node:fs').copyFileSync('openapi.yaml', 'dist/openapi.yaml')\"",
     "db:init": "node --env-file-if-exists=.env dist/database/install.js",
     "check": "npm run format:check && npm run lint && npm run typecheck && npm test && npm run test:e2e && npm run build",
-    "deploy": "nest deploy",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "start": "nest start",
@@ -51,17 +56,12 @@
     "@nestjs/cli": {
       "minimatch@11.0.9": "11.0.25"
     },
-    "@nestjs/mau": {
-      "inquirer@8.2.6": "8.2.7",
-      "undici@6.20.1": "6.29.2"
-    },
     "@nestjs/platform-ws": {
       "ws@8.23.0": "$ws"
     }
   },
   "devDependencies": {
     "@nestjs/cli": "^12.0.0",
-    "@nestjs/mau": "^0.2.6",
     "@nestjs/schematics": "^12.0.0",
     "@nestjs/testing": "^12.0.1",
     "@types/express": "^5.0.0",

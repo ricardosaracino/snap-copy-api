@@ -112,6 +112,21 @@ describe.each(['standard', 'secure'] as const)('%s transfer events', mode => {
     await issue().expect(404);
   });
 
+  it('invalidates the private snapshot on deletion without a separate listing subscription', async () => {
+    const { body } = await request(server).get('/receive/' + id).query({ mode })
+      .auth(writer, { type: 'bearer' }).expect(200);
+    const { body: file } = await uploadToReceiver(server, prefix, id, writer).expect(200);
+    const client = await connect();
+    await subscribe(client, await senderTicket(id, 'receipt', body.receiptToken));
+    const removed = read(client);
+    await request(server).delete(prefix + '/upload/' + id + '/' + file.uuid)
+      .auth(writer, { type: 'bearer' }).expect(204);
+    expect(await removed).toMatchObject({ type: 'receipt.changed' });
+    const status = await request(server).get(prefix + '/transfer/' + id + '/status')
+      .auth(body.receiptToken, { type: 'bearer' }).expect(200);
+    expect(status.body).toMatchObject({ files: [], receipts: [] });
+  });
+
   it('refreshes the QR sender on confirmation and ends private events on stop', async () => {
     const receive = '/receive/' + id;
     const { body } = await request(server).get(receive).query({ mode }).auth(writer, { type: 'bearer' }).expect(200);
