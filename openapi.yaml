@@ -1589,7 +1589,7 @@ components:
       name: uuid
       in: path
       required: true
-      description: Transfer UUID. The API uses lowercase UUIDs for storage and preview URLs.
+      description: Transfer UUID v4. The API uses lowercase UUIDs for storage and preview URLs.
       schema:
         $ref: '#/components/schemas/Uuid'
 
@@ -1791,7 +1791,7 @@ components:
     Uuid:
       type: string
       format: uuid
-      pattern: '^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$'
+      pattern: '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-4[0-9A-Fa-f]{3}-[89abAB][0-9A-Fa-f]{3}-[0-9A-Fa-f]{12}$'
       example: 71910067-a7f1-41bd-a84a-3b9e1ad2a8a7
 
     EncryptedFilename:

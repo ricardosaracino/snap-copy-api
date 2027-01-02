@@ -27,6 +27,8 @@
 
 ### Technical Changes
 
+- Require transfer UUID v4, share heartbeat timers across sockets and finalize claims on response finish or disconnect. Test receipt notifications for both upload and removal.
+
 - Bound original and preview streams to the validated size so a fast confirmation can follow the final byte. Allocate listing and receipt channels independently. Remove the unused Mau deployment workflow and disable Scarf install analytics.
 - Share single-use WebSocket tickets and per-transfer event channels across receive, listing and receipt subscriptions. Remove global change forwarding and cancel queued notifications when the last listener leaves.
 - Give every delivery operation a unique OpenAPI ID and document mode-specific sender snapshots, credentials, limits and response headers.

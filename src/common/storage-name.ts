@@ -3,9 +3,7 @@ import { win32 } from 'node:path';
 import { z } from 'zod';
 import { FilenameTooLongException } from './upload-errors.js';
 
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-
-export const groupId = z.string().toLowerCase().regex(UUID);
+export const groupId = z.uuidv4().toLowerCase();
 
 export function requireGroupId(value: string): string {
 

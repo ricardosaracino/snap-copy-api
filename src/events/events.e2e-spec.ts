@@ -115,13 +115,15 @@ describe.each(['standard', 'secure'] as const)('%s transfer events', mode => {
   it('invalidates the private snapshot on deletion without a separate listing subscription', async () => {
     const { body } = await request(server).get('/receive/' + id).query({ mode })
       .auth(writer, { type: 'bearer' }).expect(200);
-    const { body: file } = await uploadToReceiver(server, prefix, id, writer).expect(200);
     const client = await connect();
     await subscribe(client, await senderTicket(id, 'receipt', body.receiptToken));
+    const added = read(client);
+    const { body: file } = await uploadToReceiver(server, prefix, id, writer).expect(200);
+    expect(await added).toMatchObject({ type: 'receipt.changed', rev: 1 });
     const removed = read(client);
     await request(server).delete(prefix + '/upload/' + id + '/' + file.uuid)
       .auth(writer, { type: 'bearer' }).expect(204);
-    expect(await removed).toMatchObject({ type: 'receipt.changed' });
+    expect(await removed).toMatchObject({ type: 'receipt.changed', rev: 2 });
     const status = await request(server).get(prefix + '/transfer/' + id + '/status')
       .auth(body.receiptToken, { type: 'bearer' }).expect(200);
     expect(status.body).toMatchObject({ files: [], receipts: [] });

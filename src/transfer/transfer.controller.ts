@@ -166,7 +166,10 @@ export abstract class TransferController {
     const { claim } = file;
 
     if (claim) {
-      const onClose = () => {
+      const finishClaim = () => {
+
+        response.off('finish', finishClaim);
+        response.off('close', finishClaim);
 
         const complete =
           response.writableFinished && file.stream.readableEnded && response.statusCode === 200;
@@ -180,9 +183,11 @@ export abstract class TransferController {
       // The client can disconnect while we are opening the stream and reserving the file.
       if (response.destroyed) {
         file.stream.destroy();
-        onClose();
+        finishClaim();
       } else {
-        response.once('close', onClose);
+        // Queue the update at flush, even if the connection stays open.
+        response.once('finish', finishClaim);
+        response.once('close', finishClaim);
         response.set(claimHeader, claim.token);
 
         if (claim.burn) {

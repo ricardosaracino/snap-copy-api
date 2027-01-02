@@ -270,6 +270,8 @@ Use [openapi.yaml](./openapi.yaml) to generate a client or look up request and e
 
 ### Swagger UI
 
+[![Swagger UI for Snap Copy through a local Nginx proxy](docs/screenshots/swagger.png)](docs/screenshots/swagger.png)
+
 | Server     | Interactive reference                         | OpenAPI download                                        |
 | ---------- | --------------------------------------------- | ------------------------------------------------------- |
 | Local      | [Swagger UI](http://localhost:3000/docs)      | [openapi.yaml](http://localhost:3000/openapi.yaml)      |
@@ -894,12 +896,10 @@ On Linux or macOS, use `FFMPEG_PATH=/path/to/ffmpeg npm run test:e2e`, or leave 
 
 ## Droplet deployment
 
-Use the [Ops guide](https://github.com/ricardosaracino/snap-copy-ops#deploy-the-api)
-with this build. Deploy `dist/openapi.yaml` with the server and installer. Verify schema 4
-before reopening traffic. The production install skips lifecycle scripts. Scarf installation
-analytics are disabled in [package.json](package.json).
-
-Deploy the API and its clients together. The API supports only the current contract. Keep the `/api/v2`
+Use the [Ops procedure](https://github.com/ricardosaracino/snap-copy-ops#deploy-the-api).
+Stage `dist/main.js`, `dist/openapi.yaml`, `dist/database/install.js` and `dist/database/sqlite.worker.js`
+together. Install production dependencies from the matching lockfile. The current contract
+requires v4 transfer and file UUIDs. Deploy the API and clients together. Keep the `/api/v2`
 prefix, the sender authorization header and [WebSocket upgrades](#receive-events) for
 `/api/v2/events`. Preserve the original HTTPS scheme, `X-Snap-Copy-Claim` and `X-Snap-Copy-Burn` through the proxy.
 Verify each client uses the full sender grant, listing flag and returned file UUIDs.
@@ -908,18 +908,18 @@ the same proxy. Verify [Swagger UI](https://snapcopy.cc/api/v2/docs) can execute
 `GET /api/v2/environment` and the [served contract](https://snapcopy.cc/api/v2/openapi.yaml)
 matches the deployed build.
 
-**Start with empty upload roots and a fresh database.** Schema 4 requires a clean install.
-There is no import or fallback for earlier databases or filesystem metadata. Provision the private directory for `DATABASE_PATH`
-outside replaceable builds. Run [first installation](#local-development) once before starting
-the service. Verify the startup log reports the embedded SQLite version, schema and WAL mode.
+**Every API rollout ends all active transfers.** This includes redeployments and rollbacks.
+Keep traffic closed and stop the service. Follow the [offline reset](https://github.com/ricardosaracino/snap-copy-ops/blob/main/handoffs/sqlite-wal.md)
+to empty both upload roots and the dedicated database directory. Run the target build's
+installer once. The current build creates schema 4. Ordinary restarts reuse the existing store. Verify the startup log reports the embedded SQLite version, schema and WAL mode.
 Test both modes across a restart, including manifest retrieval, download and deletion.
 Monitor database and WAL growth, available space, transaction failures and cleanup errors.
-Never delete active SQLite WAL or shared-memory files. If restoring a backup, stop the
-API and restore the matching database directory and upload roots together.
+Never delete active SQLite WAL or shared-memory files. Back up builds and configuration only.
+Never back up, migrate or restore transfer data.
 
 [Snap Copy Ops](https://github.com/ricardosaracino/snap-copy-ops) maintains the production configuration for the API and web app.
 
-- Review [upgrade compatibility](https://github.com/ricardosaracino/snap-copy-ops#production-layout) and the [API environment](https://github.com/ricardosaracino/snap-copy-ops#api-environment) before changing storage paths or retention.
+- Review [release requirements](https://github.com/ricardosaracino/snap-copy-ops#production-layout) and the [API environment](https://github.com/ricardosaracino/snap-copy-ops#api-environment) before changing storage paths or retention.
 - Configure [Nginx](https://github.com/ricardosaracino/snap-copy-ops#nginx-reference-configuration) for both sharing modes, including upload limits and transfer headers.
 - Follow the [API deployment steps](https://github.com/ricardosaracino/snap-copy-ops#deploy-the-api) and [verification and rollback guide](https://github.com/ricardosaracino/snap-copy-ops#verify-and-roll-back).
 
@@ -930,6 +930,6 @@ and deletion work, and what Snap Copy records when cleanup fails.
 
 ## License
 
-[MIT License](LICENSE) · Copyright © 2026 Ricardo Saracino
+[MIT License](LICENSE) · Copyright © 2026–2027 Ricardo Saracino
 
 Third-party dependencies retain their own licenses and copyright notices. The application license does not change the ownership or licensing of files uploaded through Snap Copy.

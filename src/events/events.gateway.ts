@@ -43,38 +43,10 @@ type ServerFrame =
 interface Client {
   subscriptions: Map<string, () => void>;
   idle?: NodeJS.Timeout;
-  stopHeartbeat: () => void;
+  awaitingPong: boolean;
+  onPong: () => void;
   window: number;
   frames: number;
-}
-
-function startHeartbeat(socket: WebSocket) {
-
-  let timeout: NodeJS.Timeout | undefined;
-
-  const onPong = () => clearTimeout(timeout);
-
-  socket.on('pong', onPong);
-
-  const interval = setInterval(() => {
-
-    if (socket.readyState !== WebSocket.OPEN) {
-      return;
-    }
-
-    timeout = setTimeout(() => socket.terminate(), PONG_TIMEOUT_MS);
-
-    socket.ping();
-  }, HEARTBEAT_INTERVAL_MS);
-
-  return () => {
-
-    socket.off('pong', onPong);
-
-    clearInterval(interval);
-
-    clearTimeout(timeout);
-  };
 }
 
 function send(socket: WebSocket, frame: ServerFrame) {
@@ -111,6 +83,32 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
   private readonly clients = new Map<WebSocket, Client>();
 
   private idle = 0;
+
+  private heartbeat?: NodeJS.Timeout;
+
+  private pongDeadline?: NodeJS.Timeout;
+
+  // One pair of timers serves all sockets, including multiplexed subscriptions.
+  private readonly ping = () => {
+
+    this.clients.forEach((client, socket) => {
+
+      if (socket.readyState === WebSocket.OPEN) {
+        client.awaitingPong = true;
+        socket.ping();
+      }
+    });
+
+    this.pongDeadline = setTimeout(() => {
+
+      this.clients.forEach((client, socket) => {
+
+        if (client.awaitingPong) {
+          socket.terminate();
+        }
+      });
+    }, PONG_TIMEOUT_MS);
+  };
 
   constructor(private readonly tickets: EventTickets) {
   }
@@ -149,10 +147,20 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
       subscriptions: new Map(),
       window: Date.now(),
       frames: 0,
-      stopHeartbeat: startHeartbeat(socket),
+      awaitingPong: false,
+      onPong: () => {
+
+        client.awaitingPong = false;
+      },
     };
 
+    socket.on('pong', client.onPong);
+
     this.clients.set(socket, client);
+
+    if (this.clients.size === 1) {
+      this.heartbeat = setInterval(this.ping, HEARTBEAT_INTERVAL_MS);
+    }
 
     this.waitForSubscription(socket, client);
   }
@@ -163,7 +171,13 @@ export class EventsGateway implements OnGatewayConnection, OnGatewayDisconnect, 
 
     if (client) {
       this.clients.delete(socket);
-      client.stopHeartbeat();
+      socket.off('pong', client.onPong);
+
+      if (!this.clients.size) {
+        clearInterval(this.heartbeat);
+        clearTimeout(this.pongDeadline);
+      }
+
       this.stopWaiting(client);
       client.subscriptions.forEach((remove) => remove());
     }

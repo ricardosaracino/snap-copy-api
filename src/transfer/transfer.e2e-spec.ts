@@ -54,6 +54,13 @@ describe('Shared transfer rules', () => {
     await closeTestApp(startup, root);
   });
 
+  it('requires UUID v4 for transfer creation in both modes', async () => {
+    await start();
+    for (const prefix of ['', '/secure']) {
+      await request(server).put(prefix + '/transfer/00000000-0000-1000-8000-000000000001').expect(400);
+    }
+  });
+
   const layout = (mode: string) => paths(join(root, mode ? 'secure' : 'standard'), uuid);
 
   const access = (mode: string) => storedAccess(app, uuid, mode ? 'secure' : 'standard');

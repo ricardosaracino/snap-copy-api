@@ -130,6 +130,29 @@ describe('EventsGateway', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('shares heartbeat timers and terminates only unresponsive sockets', async () => {
+    await subscribe();
+    const count = vi.getTimerCount();
+    const other = Object.assign(new EventEmitter(), {
+      readyState: 1, bufferedAmount: 0, send, ping: vi.fn(), terminate: vi.fn(),
+    });
+    const socket = other as unknown as WebSocket;
+    events.handleConnection(socket);
+    const { ticket } = await tickets.issue(scope);
+    events.message(socket, { v: 1, type: 'subscribe', sub: 'other', ticket });
+    expect(vi.getTimerCount()).toBe(count);
+    vi.advanceTimersByTime(25_000);
+    expect(vi.getTimerCount()).toBe(count + 1);
+    expect(other.ping).toHaveBeenCalledOnce();
+    client.emit('pong');
+    vi.advanceTimersByTime(10_000);
+    expect(other.terminate).toHaveBeenCalledOnce();
+    expect(terminate).not.toHaveBeenCalled();
+    events.handleDisconnect(socket);
+    events.handleDisconnect(client);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('terminates the connection when a change cannot be published', async () => {
     await subscribe();
     send.mockImplementationOnce(() => {
