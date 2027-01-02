@@ -214,8 +214,9 @@ the download and deletes the transfer. The examples keep credentials out of the 
 The upload response includes `"filename": "LICENSE"`, a new file UUID and `"burn": false`.
 Confirmation returns `{ "burned": false }`. Deletion returns HTTP `204` with an empty body.
 
-This local API trace adds a recipient listing and a private status check. Paths use `:uuid` and
-`:fileUuid` in place of the generated identifiers. Credentials are omitted.
+This local trace runs through Nginx. The public listing contains only `files`. The sender
+reads receipts from the private status endpoint after the recipient confirms the download.
+Paths use `:uuid` and `:fileUuid` in place of generated identifiers. Credentials are omitted.
 
 ![Standard upload of LICENSE, matching listing, verified download, confirmation, sender status and deletion](./docs/screenshots/standard-upload.png)
 
@@ -371,9 +372,9 @@ subscription. All three kinds can share a connection. An `unsubscribe` or `scope
 affects only the named `sub`. Event payloads omit file names, credentials and receipt details.
 
 This trace shows the events from a Standard session. After `receive.changed`, the receiver
-checks that the file is readable and stops uploads. The final download succeeds after
-`scope.ended`. Each WebSocket row shows the event, subscription and revision. Credentials
-are omitted.
+checks that the file is readable and stops uploads. The recipient downloads the file after
+`scope.ended`, verifies the bytes and confirms the claim. Each WebSocket row shows the
+event, subscription and revision. Credentials are omitted.
 
 ![Reverse Copy subscription, upload notification, stop request and successful file download](./docs/screenshots/receive-events.png)
 
